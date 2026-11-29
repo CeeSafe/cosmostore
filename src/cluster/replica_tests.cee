@@ -676,3 +676,54 @@ fn snapshotsFaultsTorn() -> Result<void, TestFailure> => sweepSnapshots("snapsho
 
 @test
 fn snapshotsFaultsCrash() -> Result<void, TestFailure> => sweepSnapshots("snapshot-crash", SweepMode.Crash);
+
+/// `clusterOpen`, every replica's store expiring uploads after a millisecond.
+fn clusterOpenExpiring(root: StringView, seed: u64) -> Result<Cluster, StoreError> {
+    var replicas = Vector<TestReplica>.create();
+    for (i in 1..4) {
+        let id = truncate<u32>(i);
+        let dir = replicaDir(root, id);
+        var config = replicaConfig(id, seed, false);
+        config.store.uploadExpiryMillis = 1;
+        replicas.push(TestReplica.open(dir.view(), config)?)?;
+    }
+    return Ok(Cluster { replicas: replicas, net: Vector<RaftMessage>.create(), cut: [false; 3], upkeep: false });
+}
+
+/// An upload older than the store's expiry is aborted by the leader's upkeep, as a write every replica applies, as
+/// `serve`'s upkeep aborts one (ADR-0140 §1): so an upload a cluster's replica copy left behind does not stay. A newer
+/// one stays.
+@test
+fn expiredUploadsAbortedOnEveryReplica() -> Result<void, TestFailure> {
+    let root = scratchDirectory("cluster-upload-expiry");
+    {
+        var c = clusterOpen(root.view(), 11)!;
+        let at = awaitLeader(mut c)!!;
+        let before = c.replicas[at].beginWrite()!;
+        c.replicas[at].store.createBucket("parts")!;
+        let _ = c.replicas[at].store.createUpload("parts", "big", "application/octet-stream")!;
+        writeAndApply(mut c, at, before)?;
+        for (i in 0..3) { Check.equalU64(1, c.replicas[i].store.uploadCount() as u64)?; }
+        // Within the expiry (7 days by default): kept.
+        c.replicas[at].maintain()!;
+        for (round in 0..20) { clusterStep(mut c)!; }
+        for (i in 0..3) { Check.equalU64(1, c.replicas[i].store.uploadCount() as u64)?; }
+    }
+    // Opened again with an expiry of a millisecond: the leader aborts it, and every replica applies the abort.
+    var c = clusterOpenExpiring(root.view(), 11)!;
+    let leads = awaitLeader(mut c)!!;
+    var gone = false;
+    for (round in 0..300) {
+        c.replicas[leads].maintain()!;
+        c.replicas[leads].drain(mut c.net)!;
+        clusterStep(mut c)!;
+        if (c.replicas[0].store.uploadCount() == 0 && c.replicas[1].store.uploadCount() == 0 &&
+            c.replicas[2].store.uploadCount() == 0) {
+            gone = true;
+            break;
+        }
+    }
+    Check.isTrue(gone, "the expired upload aborted on every replica")?;
+    removeTree(root.view());
+    return Ok();
+}

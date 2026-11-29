@@ -8,49 +8,81 @@
 // - Every request carries `x-cosmo-replica-table`, signed, and the node's stamp: the front passes it only then, and only
 //   with it does a replica's shard take a write into its warehouse, or a `_replica` call (ADR-0138 §4).
 // - The source's status and its ask are written behind its shard's gate, as one step each.
-// - A file over the front's 64 MiB request limit fails the copy, with its reason, for now (its parts are not sent yet).
+// - A file over 16 MiB goes as an upload of 16 MiB parts, under the front's 64 MiB request limit (ADR-0140 §1).
 import web_core;
 import web_transport;
 import web_http;
 import web_client;
 
-/// A file the front takes in one request, at most.
-const REPLICA_CLUSTER_FILE_MAX: u64 = 67108864;
+/// A file larger than this goes as an upload of parts this size (ADR-0140 §1), under the front's 64 MiB request limit.
+const REPLICA_PART_BYTES: u64 = 16777216;
 
-/// A source file's plaintext as a request's body, read a piece at a time off the store.
-struct PlainBody {
-    stream: PlainStream;
-    size: u64;
+/// A replica file's bytes as requests' bodies: a source file's plaintext read off the store a piece at a time, or a
+/// rewritten file's bytes. At most `left` of them go in the request being sent, one PUT's or one part's.
+struct ReplicaFileBody {
+    /// Null for a rewritten file, whose bytes are `bytes`.
+    stream: PlainStream?;
+    bytes: Vector<u8>;
+    sent: usize;
     buffer: Vector<u8>;
     filled: usize;
     at: usize;
+    left: u64;
 }
 
-fn readPlainPiece(stream: borrow mut PlainStream, buffer: borrow mut Vector<u8>) -> Result<usize?, StoreError> {
+fn readPlainPiece(stream: borrow mut (PlainStream?), buffer: borrow mut Vector<u8>) -> Result<usize?, StoreError> {
     buffer.resize(REPLICA_COPY_PIECE, 0)?;
-    return stream.read(buffer.viewMut());
+    return match (stream.asBorrowMut()) {
+        Some(s) => s.read(buffer.viewMut()),
+        null => Ok(Some(0)),
+    };
 }
 
-impl BodySource for PlainBody {
+/// A rewritten file's bytes as its body.
+fn rewrittenBody(bytes: Vector<u8>) -> ReplicaFileBody => ReplicaFileBody {
+    stream: null,
+    bytes: bytes,
+    sent: 0,
+    buffer: Vector<u8>.create(),
+    filled: 0,
+    at: 0,
+    left: 0,
+};
+
+impl BodySource for ReplicaFileBody {
     @effects()
-    fn length(borrow this) -> u64? => Some(this.size);
+    fn length(borrow this) -> u64? => Some(this.left);
 
     async fn read(borrow mut this, into: SliceMut<u8>) -> Result<usize, NetError> {
-        if (into.length == 0) { return Ok(0); }
-        if (this.at == this.filled) {
-            let n = match (await Async.blocking(() => readPlainPiece(mut this.stream, mut this.buffer))) {
-                Ok(Some(n)) => n,
-                _ => { return Err(NetError.Closed); }
-            };
-            if (n == 0) { return Ok(0); }
-            this.filled = n;
-            this.at = 0;
+        if (into.length == 0 || this.left == 0) { return Ok(0); }
+        var n: usize = 0;
+        if (this.stream.isSome()) {
+            if (this.at == this.filled) {
+                let got = match (await Async.blocking(() => readPlainPiece(mut this.stream, mut this.buffer))) {
+                    Ok(Some(k)) => k,
+                    _ => { return Err(NetError.Closed); }
+                };
+                // The file ended before its size: the request fails, not a short replica.
+                if (got == 0) { return Err(NetError.Closed); }
+                this.filled = got;
+                this.at = 0;
+            }
+            n = this.filled - this.at;
+        } else {
+            n = this.bytes.length - this.sent;
+            if (n == 0) { return Err(NetError.Closed); }
         }
-        var n = this.filled - this.at;
         if (n > into.length) { n = into.length; }
+        if (n as u64 > this.left) { n = truncate<usize>(this.left); }
         let dest = borrow mut into[0..n];
-        dest.copyFrom(this.buffer.view()[this.at..this.at + n]);
-        this.at += n;
+        if (this.stream.isSome()) {
+            dest.copyFrom(this.buffer.view()[this.at..this.at + n]);
+            this.at += n;
+        } else {
+            dest.copyFrom(this.bytes.view()[this.sent..this.sent + n]);
+            this.sent += n;
+        }
+        this.left -= n as u64;
         return Ok(n);
     }
 
@@ -82,6 +114,78 @@ async fn putReplicaThroughFront(
     let headers = replicaCopyHeaders(true)?;
     let a = await remoteCall(client, t, Method.Put, path.view(), "".bytes(), headers.view(), body)?;
     return Ok(a.status == 200 || a.status == 412);
+}
+
+/// A replica's file of `size` bytes through the front (ADR-0140 §1): one PUT when it is at most a part, else an upload
+/// of parts completed with `If-None-Match: *`. Done when written, or already there (412; or, for a large file, a HEAD
+/// finding it at its size). A part or a completion refused aborts the upload, so its parts are not left there.
+async fn sendReplicaFile(
+    client: borrow Client,
+    t: borrow ReplicationTarget,
+    hidden: Slice<u8>,
+    key: Slice<u8>,
+    size: u64,
+    body: borrow mut ReplicaFileBody,
+) -> Result<bool, AllocError> {
+    if (size <= REPLICA_PART_BYTES) {
+        body.left = size;
+        return await putReplicaThroughFront(client, t, hidden, key, body);
+    }
+    var path = Vector<u8>.create();
+    remotePath(hidden, key, mut path)?;
+    let plain = replicaCopyHeaders(false)?;
+    // A copy taken up again: a large file already there is not sent again.
+    var nothing = NoBody {};
+    let there = await remoteCall(client, t, Method.Head, path.view(), "".bytes(), plain.view(), mut nothing)?;
+    if (there.status == 200 && there.length == Some(size)) { return Ok(true); }
+    var none = NoBody {};
+    let created = await remoteCall(client, t, Method.Post, path.view(), "uploads=".bytes(), plain.view(), mut none)?;
+    if (created.status != 200) { return Ok(false); }
+    let uploadId = copyBytes(elementText(created.body.view(), "UploadId") ?? { return Ok(false); })?;
+    var upload = copyBytes("uploadId=".bytes())?;
+    appendUriEncoded(mut upload, uploadId.view(), false)?;
+    var complete = copyBytes("<CompleteMultipartUpload>".bytes())?;
+    var sent: u64 = 0;
+    var number: u64 = 0;
+    var ok = true;
+    while (sent < size) {
+        number += 1;
+        let piece = if (size - sent > REPLICA_PART_BYTES) REPLICA_PART_BYTES else size - sent;
+        body.left = piece;
+        var text = Vector<u8>.create();
+        appendDecimal(mut text, number)?;
+        var query = copyBytes("partNumber=".bytes())?;
+        query.extend(text.view())?;
+        query.push('&')?;
+        query.extend(upload.view())?;
+        let a = await remoteCall(client, t, Method.Put, path.view(), query.view(), plain.view(), body)?;
+        if (a.status != 200 || a.etag.length == 0) {
+            ok = false;
+            break;
+        }
+        complete.extend("<Part><PartNumber>".bytes())?;
+        complete.extend(text.view())?;
+        complete.extend("</PartNumber><ETag>".bytes())?;
+        appendXmlEscaped(mut complete, a.etag.view())?;
+        complete.extend("</ETag></Part>".bytes())?;
+        sent += piece;
+    }
+    if (ok) {
+        complete.extend("</CompleteMultipartUpload>".bytes())?;
+        var xml = match (BytesBody.of(complete.view())) {
+            Ok(b) => b,
+            Err(_) => { return Ok(false); }
+        };
+        let conditional = replicaCopyHeaders(true)?;
+        let done = await remoteCall(client, t, Method.Post, path.view(), upload.view(), conditional.view(), mut xml)?;
+        // A completion may answer 200 with an error in its body.
+        if (done.status == 200 && findBytes(done.body.view(), "<Error>".bytes(), 0).isNull()) { return Ok(true); }
+        // Already there (a copy taken up again): done, and this upload is not needed.
+        ok = done.status == 412;
+    }
+    var none2 = NoBody {};
+    let _ = await remoteCall(client, t, Method.Delete, path.view(), upload.view(), plain.view(), mut none2)?;
+    return Ok(ok);
 }
 
 /// A `_replica` call to the destination's shard through the front: its answer's JSON, or null when it did not answer.
@@ -159,10 +263,6 @@ fn prepareSourcePlain(
         }
         Err(e) => { return Err(tablesStoreFail(e)); }
     };
-    if (info.size > REPLICA_CLUSTER_FILE_MAX) {
-        failCopy(c, "A file is larger than a cluster's copy sends yet (64 MiB).")?;
-        return Ok(null);
-    }
     return match (preparePlain(store, catalogText(c.srcHidden.view()), catalogText(srcKey), 0, info.size, keys)) {
         Ok(Some(r)) => Ok(Some(r)),
         Ok(null) => {
@@ -337,8 +437,16 @@ async fn copyReplicaOnCluster(
                     break;
                 }
             };
-            var body = PlainBody { stream: stream, size: size, buffer: Vector<u8>.create(), filled: 0, at: 0 };
-            match (await putReplicaThroughFront(client, t, c.dstHidden.view(), key.view(), mut body)) {
+            var body = ReplicaFileBody {
+                stream: Some(stream),
+                bytes: Vector<u8>.create(),
+                sent: 0,
+                buffer: Vector<u8>.create(),
+                filled: 0,
+                at: 0,
+                left: size,
+            };
+            match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), size, mut body)) {
                 Ok(true) => {}
                 _ => { let _ = failCopy(mut c, "A file could not be copied to the replica."); }
             }
@@ -348,16 +456,14 @@ async fn copyReplicaOnCluster(
             let _ = failCopy(mut c, "A delete file could not be rewritten.");
             break;
         };
-        var body = match (BytesBody.of(rewritten.view())) {
-            Ok(b) => b,
-            Err(_) => { return Err(NodeFault.OutOfMemory); }
-        };
-        match (await putReplicaThroughFront(client, t, c.dstHidden.view(), key.view(), mut body)) {
+        let length = rewritten.length as u64;
+        var body = rewrittenBody(rewritten);
+        match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), length, mut body)) {
             Ok(true) => {
                 if (noteRewritten(
                     borrow c,
                     files[i].path.view(),
-                    truncate<i64>(rewritten.length as u64),
+                    truncate<i64>(length),
                     mut sizes,
                 ).isErr()) {
                     return Err(NodeFault.OutOfMemory);
@@ -399,17 +505,15 @@ async fn copyReplicaOnCluster(
                 let _ = failCopy(mut c, "A manifest could not be rewritten.");
                 break;
             };
-            var body = match (BytesBody.of(bytes.view())) {
-                Ok(b) => b,
-                Err(_) => { return Err(NodeFault.OutOfMemory); }
-            };
-            match (await putReplicaThroughFront(client, t, c.dstHidden.view(), key.view(), mut body)) {
+            let length = bytes.length as u64;
+            var body = rewrittenBody(bytes);
+            match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), length, mut body)) {
                 Ok(true) => {
                     if (!isList &&
                         noteRewritten(
                             borrow c,
                             paths[i].view(),
-                            truncate<i64>(bytes.length as u64),
+                            truncate<i64>(length),
                             mut manifestSizes,
                         ).isErr()) {
                         return Err(NodeFault.OutOfMemory);

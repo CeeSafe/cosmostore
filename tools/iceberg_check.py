@@ -444,6 +444,30 @@ replica = tables.get_table(tableBucketARN=dst_arn, namespace="rs", name="t")
 check("the replica managed by replication", replica.get("managedByService"), "replication.s3tables.amazonaws.com")
 check("its source named", replica["managedTableInformation"]["replicationInformation"]["sourceTableARN"], source_arn)
 check("its warehouse its own", dst_cat.load_table("rs.t").location().startswith(replica["warehouseLocation"]), True)
+# A data file over the 64 MiB a request through a cluster's front may hold: sent as an upload of parts (ADR-0140 §1).
+# Its row groups are 16 MiB: a cluster's front answers at most 64 MiB a read (ADR-0061 §5), and PyIceberg reads a row
+# group's column in one.
+big_schema = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("blob", pa.binary())])
+big = src_cat.create_table("rs.big", schema=big_schema, properties={"write.parquet.row-group-limit": "16"})
+big_arn = tables.get_table(tableBucketARN=src_arn, namespace="rs", name="big")["tableARN"]
+blobs = [os.urandom(1 << 20) for _ in range(96)]
+big.append(pa.table({"id": list(range(96)), "blob": blobs}, schema=big_schema))
+big = src_cat.load_table("rs.big")
+sizes = [f.file.file_size_in_bytes for f in big.scan().plan_files()]
+check("the large table's one data file over 64 MiB", (len(sizes), sizes[0] > 64 << 20), (1, True))
+for _ in range(240):
+    d = tables.get_table_replication_status(tableArn=big_arn)["destinations"][0]
+    if d["replicationStatus"] in ("completed", "failed"):  # of the source's current metadata
+        break
+    time.sleep(0.5)
+check("the large table replicated", (d["replicationStatus"], d.get("failureMessage")), ("completed", None))
+got = dst_cat.load_table("rs.big").scan().to_arrow().sort_by("id")
+check("its replica's bytes", got.column("blob").to_pylist() == blobs, True)
+del blobs, got
+big_replica = tables.get_table(tableBucketARN=dst_arn, namespace="rs", name="big")["tableARN"]
+tables.disassociate_table_replication(tableArn=big_replica)
+src_cat.purge_table("rs.big")
+dst_cat.purge_table("rs.big")
 source = src_cat.load_table("rs.t")
 source.delete("id == 2")
 source = src_cat.load_table("rs.t")

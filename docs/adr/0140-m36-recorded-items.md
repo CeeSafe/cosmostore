@@ -29,16 +29,20 @@
 
 1. **Large files sent in parts** (slice 1, B1):
    - **CompleteMultipartUpload takes `If-None-Match: *`,** as AWS's does since 2024: 412 when the key exists, the
-     upload left to its caller. A completion is one step, so the check is in it.
+     upload left to its caller. A completion is one step, so the check is in it. (Found built, ADR-0014's
+     conditions: `putConditionOf` and `completeWith`.)
    - **A file over 16 MiB goes as an upload** of 16 MiB parts (the last smaller), at most 10,000 (156 GiB); a file
-     of 16 MiB or less as one PUT, as now. A source file streams off the store a piece at a time (`PlainBody`); a
+     of 16 MiB or less as one PUT, as now. A source file streams off the store a piece at a time (`ReplicaFileBody`); a
      rewritten one is sent from its bytes, a part a slice.
    - **Its completion carries `If-None-Match: *`:** a 412 is a file already there (a copy taken up again), done, and
      its upload aborted. Before a large file, a HEAD of its key skips one already there of its size.
    - **A failed part or completion aborts the upload,** as S3's replicas do, and fails the copy with its reason; the
      next maintenance pass copies again.
-   - **An upload left behind** (its leader gone between a part and the abort) is aborted by the warehouse's
-     maintenance pass once it is a day old: uploads under a replica's id with no copy running.
+   - **An upload left behind** (its leader gone between a part and the abort) is aborted by the store's upload
+     expiry, 7 days, as on `serve` (`--upload-expiry-hours`). A cluster's shards did not apply that expiry, only
+     lifecycle rules, and no table bucket takes those: each shard's leader now applies it as a write, so every
+     replica applies the aborts. (Proposed first as a one-day sweep of a replica's uploads; the expiry `serve`
+     already has covers it, and every other upload a cluster left, with no new rule.)
    - **The finish's check** compares each large file's size at the destination with the source's.
    - **`serve` is unchanged:** its copy writes into its own store, with no request limit.
 2. **Tables found by id without a scan** (slice 2, B3):
@@ -64,21 +68,52 @@
      properties, so after its disassociation an engine writes under the replica's own location.
    - **B6: kept.** A Put's `status` and `managedByService` stay as chosen: the model gives no value to compare.
 4. **The checks** (slice 4, with B7's tests):
-   - **unit:** a file sent in parts and taken up again (412 on completion, HEAD skip); a part refused, its upload
-     aborted; a left upload aborted after a day; hints after a rename, a drop and a purge; the role checked; the
-     paths dropped; mutation-checked where they guard data (the completion's condition, the size check, the hint's
+   - **unit:** an expired upload aborted on every replica of a shard; hints after a rename, a drop and a purge; the
+     role checked; the paths dropped; mutation-checked where they guard data (the expiry, the size check, the hint's
      verification);
    - **B7:** two concurrent copies of different versions on a cluster (the older finish refused); a client outside
      the cluster sending `x-cosmo-replica-table` or `_replica/*` (stripped by the front, then AccessDenied); a real
      engine's position deletes (Iceberg Java writing a v2 table's merge-on-read delete), replicated and read;
-   - **the cluster S3 smoke:** a table with a 96 MiB data file replicated across shards, read by PyIceberg, in CI;
+   - **the cluster S3 smoke:** a table with a 96 MiB data file replicated across shards, read by PyIceberg, in CI
+     (sent in parts; a copy taken up again finds its file there);
    - **measured once, recorded:** a 1 GiB data file through a cluster; the replication calls on a table bucket of
      10,000 tables, their longest hold against today's.
 5. **The exit review** (slice 5), by an independent reader.
+6. **Answers streamed through a cluster's front** (slice 1b, added below): a whole GET past 64 MiB, through any node.
+   - **A GET naming a bucket is streamed** (`routeStreamed`, `src/cluster/front.cee`): routed as a read is, its
+     answer's head and then its body sent to the client as the shard's S3 server sends them, a piece at a time.
+   - **From this node as the shard's leader:** its linearizable read's wait (`readReady`, split from `leadRead`), then
+     the shard's S3 server's answer, piped.
+   - **From the leader's node:** the peer `/s3` request carries `x-cosmo-stream` (outside the peer signature: it
+     changes only the answer's framing); the leader answers 200 with that field, a 4-byte length, the answer's head
+     encoded, then its body as it arrives (`leadStreamed`). An answer without the field is read whole, as before, so a
+     node not yet upgraded is still read.
+   - **Tried again as a read is** until its head is sent to the client; after that a failure cuts the transfer short
+     (the connection closes before its Content-Length), never a short success.
+   - **Everything else is as before:** requests are held whole (64 MiB), and HEADs, writes, ListBuckets, S3 Tables'
+     and S3 Control's calls are answered whole.
+
+## Found in slice 1: a cluster's answers past 64 MiB
+
+- **A cluster's front holds an answer whole,** at most 64 MiB (ADR-0061 §5, the runbook's limits): a whole GET of a
+  larger object fails, a plain bucket's as much as a replica's. Ranged GETs, the AWS CLI's and the SDKs' way for large
+  objects, read any size. Measured here: 40 MiB read whole through every node; 72 and 100 MiB not.
+- **ADR-0061 says such a GET is refused with EntityTooLarge;** it is not. A client gets 503 (ServiceUnavailable) and
+  retries for about 70 s, or 500 (InternalError).
+- **PyIceberg reads a row group's column in one request,** so on a cluster it reads no table whose row groups are over
+  64 MiB, a source's or a replica's. A replica with a file of 100 MB in 16 MiB row groups reads; the PyIceberg check
+  writes its large table so.
+- **Added to M37, slice 1b** (the owner: "Go ahead add M37"): the front streams an answer to its client as the
+  shard sends it, past 64 MiB, so a whole GET of any size reads through any node, and PyIceberg reads a table whatever
+  its row groups. Requests stay held whole (64 MiB, ADR-0060 §8): large writes are uploads of parts. ADR-0061 §5's
+  refusal goes with the limit.
 
 ## Done when
 
-- A table whose data files are over 64 MiB replicates across a cluster's shards, and PyIceberg reads the replica;
+- A table whose data files are over 64 MiB replicates across a cluster's shards, and PyIceberg reads the replica (its
+  row groups under 64 MiB, above);
+- a whole GET of a 1 GiB object reads through every node of a cluster, and PyIceberg reads a table whose row groups
+  are over 64 MiB;
 - the replication calls' hold does not grow with the catalog, measured on 10,000 tables;
 - B1 to B7 are each fixed with a test or kept with their reason.
 
@@ -93,5 +128,5 @@ The defaults above are chosen; each can be changed:
 ## Consequences
 
 - **Replication on a cluster serves real tables,** whatever their files' sizes.
-- **CompleteMultipartUpload's `If-None-Match`** is new to S3 clients here too, as AWS answers it.
+- **A cluster's shards expire uploads** after `serve`'s 7 days, as `serve` does.
 - **Recorded:** the role's policies not evaluated (B2's rest), and B4's configuration window.

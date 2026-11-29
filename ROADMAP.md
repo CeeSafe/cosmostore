@@ -6792,3 +6792,21 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - slice 4, the checks with B7's tests (a 96 MiB file across shards in CI, 1 GiB and 10,000 tables measured);
   - slice 5, the exit review.
 - **Defaults for the owner to change or keep:** the part size (16 MiB), and B4's configuration window kept.
+
+### 30 Nov 2026: M37 slice 1, a cluster's replica files sent in parts (ADR-0140 §1, M36's B1)
+
+- **The owner:** "go", with ADR-0140's defaults (16 MiB parts; B4's configuration window kept).
+- **Built:**
+  - a cluster's copy sends a file over 16 MiB as an upload of 16 MiB parts through the node's front, completed with
+    `If-None-Match: *` (CompleteMultipartUpload had it already, ADR-0014's conditions); a HEAD skips a large file
+    already there at its size; a refused part or completion aborts the upload. Rewritten files (delete files,
+    manifests, lists) go the same way. The 64 MiB refusal is gone;
+  - a cluster's shard leaders now expire uploads after the store's 7 days, as `serve`'s upkeep does, as a write every
+    replica applies: an upload a copy left behind goes so. (ADR-0140 proposed a one-day sweep of a replica's uploads;
+    the expiry covers it, and every upload a cluster left.)
+- **Found:** a cluster's front holds an answer whole, so a whole GET past 64 MiB failed (with 503 or 500, not the
+  EntityTooLarge ADR-0061 §5 says), and PyIceberg read no table with row groups past 64 MiB. **The owner:** "Go ahead
+  add M37": slice 1b streams a GET's answer.
+- **Checks:** `expiredUploadsAbortedOnEveryReplica` (mutation-checked: without the leader's expiry it fails); the
+  PyIceberg check's large table (one 96 MiB data file in 16 MiB row groups) replicated and its bytes read back, on
+  `serve` and across a cluster's shards (80 checks each); 571 unit tests; the S3 smoke; the cluster S3 smoke (214).
