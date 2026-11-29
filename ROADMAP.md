@@ -6779,3 +6779,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **B,** S3 Tables' migrations (six calls);
   - **C,** v3's remaining parts.
 - **Next:** the owner's choice.
+
+### 30 Nov 2026: M37 decided, ADR-0140 proposed (M36's recorded items, large files first)
+
+- **The owner:** "A", after asking which was recommended.
+- **ADR-0140 proposes:**
+  - slice 1, B1: a cluster's replica files over 16 MiB sent as uploads of 16 MiB parts, CompleteMultipartUpload
+    taking `If-None-Match: *`, a failed upload aborted and a left one aborted after a day;
+  - slice 2, B3: tables found by id through verified in-memory hints, a miss scanned off the hold;
+  - slice 3: the cluster's finish checking the files in its own step (B4), a known role (B2), `write.*.path` outside
+    the source dropped (B5); B4's configuration window and B6 kept with their reasons;
+  - slice 4, the checks with B7's tests (a 96 MiB file across shards in CI, 1 GiB and 10,000 tables measured);
+  - slice 5, the exit review.
+- **Defaults for the owner to change or keep:** the part size (16 MiB), and B4's configuration window kept.

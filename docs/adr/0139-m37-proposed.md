@@ -1,6 +1,9 @@
 # ADR-0139: M37, after table replication (proposed)
 
-**Status:** proposed, 30 Nov 2026, after M36 was closed (the owner: "continue").
+**Status:** decided, 30 Nov 2026. The owner chose A, M36's recorded items with B1 first ("A", after asking which
+was recommended); its design is ADR-0140.
+
+Proposed the same day, after M36 was closed (the owner: "continue").
 
 ## Context
 
