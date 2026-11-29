@@ -6769,3 +6769,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - M36's other recorded items (an index of tables by id, the narrow races, the role's check);
   - Iceberg v3's remaining parts (ADR-0137's C);
   - S3 Tables' migrations.
+
+### 30 Nov 2026: M37 proposed (ADR-0139)
+
+- **The owner:** "continue", after M36 was closed.
+- **ADR-0139 proposes three items:**
+  - **A, M36's recorded items, B1 first** (recommended): a cluster's replica files over 64 MiB sent in parts, tables
+    found by id through an index, the finish's races closed, the missing tests;
+  - **B,** S3 Tables' migrations (six calls);
+  - **C,** v3's remaining parts.
+- **Next:** the owner's choice.
