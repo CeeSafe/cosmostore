@@ -6810,3 +6810,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Checks:** `expiredUploadsAbortedOnEveryReplica` (mutation-checked: without the leader's expiry it fails); the
   PyIceberg check's large table (one 96 MiB data file in 16 MiB row groups) replicated and its bytes read back, on
   `serve` and across a cluster's shards (80 checks each); 571 unit tests; the S3 smoke; the cluster S3 smoke (214).
+
+### 30 Nov 2026: M37 slice 1b, a GET's answer streamed through a cluster's front (ADR-0140 §6)
+
+- **The owner:** "Go ahead add M37", after slice 1 found a whole GET past 64 MiB failing on a cluster.
+- **Built** (`src/cluster/front.cee`, `node.cee`):
+  - a GET naming a bucket goes to its client as the shard's S3 server sends it, a piece at a time (`routeStreamed`):
+    from this node as the shard's leader (`readReady`, split from `leadRead`), or from the leader's node, whose `/s3`
+    answer to `x-cosmo-stream` is its head framed and then its body as it arrives (`leadStreamed`); an unframed answer
+    is read whole, as before;
+  - tried again as a read is until its head is sent; after, a failure cuts the transfer short, never a short success;
+  - requests are still held whole (64 MiB), and every other answer too. ADR-0061 §5 and the runbook say so.
+- **Measured:** 72 MiB, 100 MiB and 1 GiB objects read whole through each node of a three-node cluster (1 GiB in
+  about 2 s), their bytes the same; PyIceberg reads a replica whose one row group is 100 MB.
+- **Checks:** the cluster S3 smoke reads the 72 MiB replica in one GET through each node (217); the PyIceberg check's
+  large table back to one 96 MiB row group, on `serve` and a cluster (80 each); 571 unit tests; the S3 smoke.

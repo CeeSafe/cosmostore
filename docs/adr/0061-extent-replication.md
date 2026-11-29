@@ -40,7 +40,8 @@ recommended"), asked for by the owner ("Go ahead and start", after item 4); buil
 5. **Bodies:** the front holds a request and a response whole (ADR-0060 §8), so a single request moves at most 64 MiB:
    a PUT of up to 64 MiB, any object by multipart upload (each part a request), and any object by ranged GETs, as the
    AWS CLI and SDKs download large objects. A whole GET of an object larger than 64 MiB is refused (EntityTooLarge)
-   until the front streams.
+   until the front streams. (Since ADR-0140 §6, 30 Nov 2026, it does: a GET's answer goes to its client as the shard
+   sends it, of any length. The refusal was never built so: such a GET answered 503 or 500 after a client's retries.)
 
 ## As built (15 Nov 2026)
 
@@ -53,7 +54,7 @@ recommended"), asked for by the owner ("Go ahead and start", after item 4); buil
   `POST /extent-fetch` on the peer port; `fetchForever` every two seconds, each fetched file checked against its
   manifest's length and CRC32C before it is installed.
 - **A whole GET past 64 MiB** fails with an error (the front cannot hold the answer); ranged GETs, which the AWS CLI
-  and SDKs use for large objects, work.
+  and SDKs use for large objects, work. (Until ADR-0140 §6: a GET's answer is streamed since 30 Nov 2026.)
 - **Tests:** `raftStoreKeepsAndRepairsExtents` (the extents of an unapplied entry survive an open and the sweep, a
   missing one is listed and installed, a wrong one refused), which fails if the sweep at open comes back or the
   Raft sweep stops sparing the unapplied tail; `tools/cluster_s3_smoke.sh` with a follower down during a 20 MB PUT

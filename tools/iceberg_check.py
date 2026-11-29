@@ -445,10 +445,9 @@ check("the replica managed by replication", replica.get("managedByService"), "re
 check("its source named", replica["managedTableInformation"]["replicationInformation"]["sourceTableARN"], source_arn)
 check("its warehouse its own", dst_cat.load_table("rs.t").location().startswith(replica["warehouseLocation"]), True)
 # A data file over the 64 MiB a request through a cluster's front may hold: sent as an upload of parts (ADR-0140 §1).
-# Its row groups are 16 MiB: a cluster's front answers at most 64 MiB a read (ADR-0061 §5), and PyIceberg reads a row
-# group's column in one.
+# Its one row group is 96 MiB, read in one request: a cluster's front streams a GET's answer (ADR-0140 §6).
 big_schema = pa.schema([pa.field("id", pa.int64(), nullable=False), pa.field("blob", pa.binary())])
-big = src_cat.create_table("rs.big", schema=big_schema, properties={"write.parquet.row-group-limit": "16"})
+big = src_cat.create_table("rs.big", schema=big_schema)
 big_arn = tables.get_table(tableBucketARN=src_arn, namespace="rs", name="big")["tableARN"]
 blobs = [os.urandom(1 << 20) for _ in range(96)]
 big.append(pa.table({"id": list(range(96)), "blob": blobs}, schema=big_schema))

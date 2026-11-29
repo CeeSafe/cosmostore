@@ -15,6 +15,10 @@ const FRONT_COMMIT_MS: u64 = 5000;
 const FRONT_POLL_MS: u64 = 1;
 /// The largest request or response body the front holds: inline objects only, until item 5.
 const FRONT_MAX_BODY: usize = 67108864;
+/// A peer's `/s3` request asking for its answer as a stream (ADR-0140 §6): a 4-byte length, the answer's head encoded,
+/// then its body as the shard's S3 server sends it. Set by a node, outside the peer signature: it changes only the
+/// answer's framing.
+const STREAM_FIELD: StringView = "x-cosmo-stream";
 
 /// A request or a response, as bytes: what goes to a shard's S3 server, or between nodes.
 struct RawMessage {
@@ -292,6 +296,25 @@ fn frontClient() -> Client? {
     };
 }
 
+/// A client for an answer streamed (ADR-0140 §6): 30 s to its first byte, as `frontClient`'s, and no deadline for the
+/// whole, which takes as long as its client reads.
+fn streamClient() -> Client? {
+    var options = ClientOptions.defaults();
+    options.totalMs = 0;
+    options.retry = RetryPolicy.never();
+    return match (Client.create(options, null)) {
+        Ok(c) => Some(c),
+        Err(_) => null,
+    };
+}
+
+/// A shard's answer as it arrives (ADR-0140 §6): its status and headers, its body still to read from `response`.
+struct ShardStream {
+    client: Client;
+    response: ClientResponse;
+    head: RawMessage;
+}
+
 /// Sends `raw` to `url` (a shard's S3 server, or a node's peer port with `signed` headers), and reads the response
 /// whole. The client's own `host` goes with it: its signature covers it.
 async fn exchangeRaw(
@@ -301,7 +324,25 @@ async fn exchangeRaw(
     signedPath: StringView?,
     body: Slice<u8>,
 ) -> Result<RawMessage, NodeFault> {
-    let client = match (frontClient()) {
+    var s = await openRaw(shared, url, raw, signedPath, body, false)?;
+    if ((await s.response.readToEnd(mut s.head.body, FRONT_MAX_BODY)).isErr()) { return Err(NodeFault.Net); }
+    let _ = await s.response.finish(borrow s.client);
+    await s.client.shutdown();
+    return Ok(s.head);
+}
+
+/// `exchangeRaw`'s request, its answer's head read and its body not: `streamed` asks a peer for its answer framed as a
+/// stream (`STREAM_FIELD`), with no deadline for the whole of it.
+async fn openRaw(
+    shared: borrow NodeShared,
+    url: StringView,
+    raw: borrow RawMessage,
+    signedPath: StringView?,
+    body: Slice<u8>,
+    streamed: bool,
+) -> Result<ShardStream, NodeFault> {
+    let made = if (streamed) streamClient() else frontClient();
+    let client = match (made) {
         Some(c) => c,
         null => { return Err(NodeFault.OutOfMemory); }
     };
@@ -333,6 +374,7 @@ async fn exchangeRaw(
             )) {
                 return Err(NodeFault.OutOfMemory);
             }
+            if (streamed && request.header(STREAM_FIELD, "1".bytes()).isErr()) { return Err(NodeFault.Net); }
         }
         null => {
             for (i in 0..raw.names.length) {
@@ -367,10 +409,7 @@ async fn exchangeRaw(
     for (i in 0..fields.count()) {
         if (out.addHeader(fields.name(i), fields.value(i)).isErr()) { return Err(NodeFault.OutOfMemory); }
     }
-    if ((await response.readToEnd(mut out.body, FRONT_MAX_BODY)).isErr()) { return Err(NodeFault.Net); }
-    let _ = await response.finish(borrow client);
-    await client.shutdown();
-    return Ok(out);
+    return Ok(ShardStream { client: client, response: response, head: out });
 }
 
 fn statusOnly(status: u16) -> RawMessage {
@@ -795,6 +834,15 @@ async fn entryTermOf(slot: borrow ShardSlot, index: u64) -> Result<u64, NodeFaul
 
 /// A read on the leader (ADR-0060 §6): a ReadIndex round, the apply it names, then the shard's S3 server.
 async fn leadRead(shared: borrow NodeShared, at: usize, raw: borrow RawMessage) -> Result<RawMessage, NodeFault> {
+    let ready = await readReady(shared, at)?;
+    if (ready != 0) { return Ok(statusOnly(ready)); }
+    let slot = borrow shared.slots[at];
+    return await exchangeRaw(shared, slot.s3url.view(), raw, null, raw.body.view());
+}
+
+/// Waits until this node, as the shard's leader, may answer a read linearizably (its read index applied): 0 then, or
+/// the status to answer instead (421 when it no longer leads, 503 when it could not in time).
+async fn readReady(shared: borrow NodeShared, at: usize) -> Result<u16, NodeFault> {
     let slot = borrow shared.slots[at];
     let id = shared.readIds.fetchAdd(1) + 1;
     var waited = 0u64;
@@ -809,7 +857,7 @@ async fn leadRead(shared: borrow NodeShared, at: usize, raw: borrow RawMessage) 
                 Err(_) => { return Err(NodeFault.Net); }
             };
             let r = guard.data();
-            if (!r.core.isLeader()) { return Ok(statusOnly(421)); }
+            if (!r.core.isLeader()) { return Ok(421); }
             taken = match (r.core.readIndex(id)) {
                 Ok(t) => t,
                 Err(_) => { return Err(NodeFault.OutOfMemory); }
@@ -825,13 +873,13 @@ async fn leadRead(shared: borrow NodeShared, at: usize, raw: borrow RawMessage) 
                     Ok(out) => { await enqueue(shared, slot.shard, out)?; }
                     Err(e) => {
                         await noteFailure(slot, e);
-                        return Ok(statusOnly(503));
+                        return Ok(503);
                     }
                 }
             }
         }
         if (taken) { break; }
-        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(statusOnly(503)); }
+        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
         waited += FRONT_POLL_MS;
     }
     // The round's answer, and the index it names.
@@ -856,19 +904,19 @@ async fn leadRead(shared: borrow NodeShared, at: usize, raw: borrow RawMessage) 
                 k += 1;
             }
             if (found) { break; }
-            if (!r.core.isLeader()) { return Ok(statusOnly(421)); }
+            if (!r.core.isLeader()) { return Ok(421); }
         }
-        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(statusOnly(503)); }
+        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
         waited += FRONT_POLL_MS;
     }
     waited = 0;
     while (true) {
         let v = await viewOf(slot)?;
         if (v.applied >= index) { break; }
-        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(statusOnly(503)); }
+        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
         waited += FRONT_POLL_MS;
     }
-    return await exchangeRaw(shared, slot.s3url.view(), raw, null, raw.body.view());
+    return Ok(0);
 }
 
 /// Methods are case-sensitive tokens (RFC 9110 §9.1): a write is PUT, POST or DELETE exactly.
@@ -1327,6 +1375,11 @@ impl Handler<FrontApp> for FrontHandler {
         // STS (ADR-0078 §2): a POST to the service, answered by any shard's S3 server (shard 0's), since a session
         // token is sealed, not stored.
         let method = Methods.parse(raw.method.view());
+        // A GET's answer streamed as it arrives, of any length (ADR-0140 §6): a whole GET past 64 MiB reads through
+        // any node.
+        if (method == Method.Get && bucket.length > 0) {
+            return await routeStreamed(shared, shardOfBucket(borrow shared.file, routed), borrow raw, exchange);
+        }
         let answered = if (bucket.length == 0) {
             if (method == Method.Get) await listAllBuckets(
                 shared,
@@ -1394,6 +1447,265 @@ async fn relay(exchange: borrow mut Exchange, m: RawMessage, head: bool) -> Resu
         }
     }
     return await exchange.send(statusOf(m.status), m.body.view());
+}
+
+// ---- Answers streamed (ADR-0140 §6) ----
+
+/// A shard's answer's Content-Length, if it gives one.
+fn declaredLength(m: borrow RawMessage) -> u64? {
+    for (i in 0..m.names.length) {
+        if (Ascii.equalsIgnoringCase(m.names[i].view(), "content-length")) {
+            return (StringView.fromUtf8(m.values[i].view()) ?? "").parseInt<u64>();
+        }
+    }
+    return null;
+}
+
+/// A shard's answer's head to the client, as `relay` sends it: its status, its headers but the framing ones, and the
+/// length its body will have.
+fn relayHead(exchange: borrow mut Exchange, m: borrow RawMessage) -> Result<void, HandlerError> {
+    for (i in 0..m.names.length) {
+        let n = m.names[i].view();
+        let framing = Ascii.equalsIgnoringCase(n, "content-length") ||
+            Ascii.equalsIgnoringCase(n, "transfer-encoding") || Ascii.equalsIgnoringCase(n, "connection") ||
+            Ascii.equalsIgnoringCase(n, "keep-alive") || Ascii.equalsIgnoringCase(n, "date") ||
+            Ascii.equalsIgnoringCase(n, "server");
+        if (framing) { continue; }
+        exchange.header(StringView.fromUtf8(n) ?? "", m.values[i].view())?;
+    }
+    exchange.setStatus(statusOf(m.status));
+    match (declaredLength(m)) {
+        Some(n) => { exchange.setContentLength(n); }
+        null => {}
+    }
+    return Ok();
+}
+
+/// The rest of a shard's answer to the client as it arrives, a piece at a time. A failure cuts the client's transfer
+/// short (its connection closes before the length it was told), never a short success.
+async fn pipeBody(s: borrow mut ShardStream, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+    var buf = Vector<u8>.create();
+    if (buf.resize(262144, 0).isErr()) { return Err(HandlerError.Internal); }
+    while (true) {
+        let n = match (await s.response.read(buf.viewMut())) {
+            Ok(n) => n,
+            Err(_) => { return Err(HandlerError.Internal); }
+        };
+        if (n == 0) { break; }
+        await exchange.write(buf.view()[0..n])?;
+    }
+    let _ = await s.response.finish(borrow s.client);
+    await s.client.shutdown();
+    return Ok();
+}
+
+/// A shard's answer streamed to the client: as `shownOf` shows it when it is the shard's 421 or 503 with no body.
+async fn relayStreamed(exchange: borrow mut Exchange, s: borrow mut ShardStream) -> Result<void, HandlerError> {
+    let empty = (declaredLength(borrow s.head) ?? 0) == 0;
+    if ((s.head.status == 503 && empty) || s.head.status == 421) {
+        return await relay(exchange, frontError("ServiceUnavailable", 503), false);
+    }
+    relayHead(exchange, borrow s.head)?;
+    return await pipeBody(s, exchange);
+}
+
+/// `n` bytes of a response's body, or null when it ends first.
+async fn readExactly(r: borrow mut ClientResponse, n: usize) -> Result<Vector<u8>?, AllocError> {
+    var out = Vector<u8>.create();
+    out.resize(n, 0)?;
+    var at = 0usize;
+    while (at < n) {
+        let got = match (await r.read(mut out.viewMut()[at..n])) {
+            Ok(g) => g,
+            Err(_) => { return Ok(null); }
+        };
+        if (got == 0) { return Ok(null); }
+        at += got;
+    }
+    return Ok(Some(out));
+}
+
+/// A peer's answer to a streamed `/s3` read: the shard's answer's head, framed before its body (`STREAM_FIELD`), or,
+/// from a peer that does not frame, its whole answer encoded, as `routeRequest` reads it. Null when it is neither.
+async fn peerAnswerHead(s: borrow mut ShardStream) -> Result<RawMessage?, AllocError> {
+    var framed = false;
+    for (i in 0..s.head.names.length) {
+        if (Ascii.equalsIgnoringCase(s.head.names[i].view(), STREAM_FIELD)) { framed = true; }
+    }
+    if (!framed) {
+        var whole = Vector<u8>.create();
+        if ((await s.response.readToEnd(mut whole, FRONT_MAX_BODY)).isErr()) { return Ok(null); }
+        return Ok(decodeRaw(whole.view()).ok());
+    }
+    let size = match (await readExactly(mut s.response, 4)?) {
+        Some(b) => b.view().readLE<u32>(0) as usize,
+        null => { return Ok(null); }
+    };
+    if (size > 1048576) { return Ok(null); }
+    let head = match (await readExactly(mut s.response, size)?) {
+        Some(h) => h,
+        null => { return Ok(null); }
+    };
+    return Ok(decodeRaw(head.view()).ok());
+}
+
+/// A GET routed as `routeRequest` routes a read, its answer streamed to the client as the shard's S3 server sends it
+/// (ADR-0140 §6), so of any length: from this node's own replica as the shard's leader, or from the leader's node,
+/// framed (`STREAM_FIELD`). Tried again as a read is until its head is sent; after that, a failure cuts the client's
+/// transfer short.
+async fn routeStreamed(
+    shared: borrow NodeShared,
+    shard: u32,
+    raw: borrow RawMessage,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    var waited = 0u64;
+    var body = Vector<u8>.create();
+    if (body.pushLE(shard).isErr() || encodeRaw(mut body, raw).isErr()) { return Err(HandlerError.Internal); }
+    let placed = match (shared.file.placement(shard)) {
+        Ok(p) => p,
+        Err(_) => { return Err(HandlerError.Internal); }
+    };
+    var turn = 0usize;
+    while (true) {
+        var target = 0u32;
+        match (slotOf(shared, shard)) {
+            Some(at) => {
+                let leader = match (await leaderOf(borrow shared.slots[at])) {
+                    Ok(l) => l,
+                    Err(_) => { return Err(HandlerError.Internal); }
+                };
+                if (leader == shared.id) {
+                    var ready = 503u16;
+                    if (shared.slots[at].failed.load() == 0) {
+                        ready = match (await readReady(shared, at)) {
+                            Ok(r) => r,
+                            Err(_) => 503,
+                        };
+                    }
+                    if (ready == 0) {
+                        let url = shared.slots[at].s3url.view();
+                        match (await openRaw(shared, url, raw, null, raw.body.view(), true)) {
+                            Ok(opened) => {
+                                var s = opened;
+                                return await relayStreamed(exchange, mut s);
+                            }
+                            Err(_) => {}
+                        }
+                    } else if (ready != 421) {
+                        return await relay(exchange, shownOf(statusOnly(ready)), false);
+                    }
+                } else if (leader != 0) {
+                    target = leader;
+                } else {
+                    let n = borrow shared.file.nodes[turn % shared.file.nodes.length];
+                    turn += 1;
+                    if (n.id != shared.id) { target = n.id; }
+                }
+            }
+            null => {
+                target = placed[turn % placed.length];
+                turn += 1;
+            }
+        }
+        if (target != 0) {
+            match (shared.file.node(target)) {
+                Some(n) => {
+                    var url = textOf("http://");
+                    if (appendPeerAddress(mut url, n.peer).isErr() || url.append("/s3").isErr()) {
+                        return Err(HandlerError.Internal);
+                    }
+                    let empty = RawMessage.empty();
+                    match (await openRaw(shared, url.view(), borrow empty, Some("/s3"), body.view(), true)) {
+                        Ok(opened) => {
+                            var s = opened;
+                            if (s.head.status == 200) {
+                                let head = match (await peerAnswerHead(mut s)) {
+                                    Ok(h) => h,
+                                    Err(_) => { return Err(HandlerError.Internal); }
+                                };
+                                match (head) {
+                                    Some(h) => {
+                                        if (h.status != 421) {
+                                            s.head = h;
+                                            return await relayStreamed(exchange, mut s);
+                                        }
+                                    }
+                                    null => {}
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        if (waited >= FRONT_WAIT_MS || !(await frontPause(20))) {
+            return await relay(exchange, frontError("ServiceUnavailable", 503), false);
+        }
+        waited += 20;
+    }
+    return await relay(exchange, frontError("ServiceUnavailable", 503), false);
+}
+
+/// A peer's `/s3` read asked for as a stream (`STREAM_FIELD`), on this node as the shard's leader (ADR-0140 §6): 421
+/// when it does not lead; else 200 marked with `STREAM_FIELD`, its body the answer's head (a 4-byte length, then
+/// encoded) and then the answer's body as the shard's S3 server sends it.
+async fn leadStreamed(
+    shared: borrow NodeShared,
+    shard: u32,
+    raw: borrow RawMessage,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let at = match (slotOf(shared, shard)) {
+        Some(i) => i,
+        null => { return await exchange.send(statusOf(421), "".bytes()); }
+    };
+    var ready = 503u16;
+    if (shared.slots[at].failed.load() == 0) {
+        ready = match (await readReady(shared, at)) {
+            Ok(r) => r,
+            Err(_) => 503,
+        };
+    }
+    if (ready == 421) { return await exchange.send(statusOf(421), "".bytes()); }
+    var opened: ShardStream? = null;
+    if (ready == 0) {
+        let url = shared.slots[at].s3url.view();
+        opened = (await openRaw(shared, url, raw, null, raw.body.view(), true)).ok();
+    }
+    var head = match (opened.asBorrow()) {
+        Some(s) => RawMessage {
+            method: Vector<u8>.create(),
+            target: Vector<u8>.create(),
+            status: s.head.status,
+            names: cloneVectors(borrow s.head.names).ok() ?? { return Err(HandlerError.Internal); },
+            values: cloneVectors(borrow s.head.values).ok() ?? { return Err(HandlerError.Internal); },
+            body: Vector<u8>.create(),
+        },
+        null => statusOnly(if (ready == 0) 503 else ready),
+    };
+    var encoded = Vector<u8>.create();
+    if (encodeRaw(mut encoded, borrow head).isErr()) { return Err(HandlerError.Internal); }
+    var prefix = Vector<u8>.create();
+    if (prefix.pushLE(truncate<u32>(encoded.length)).isErr() || prefix.extend(encoded.view()).isErr()) {
+        return Err(HandlerError.Internal);
+    }
+    exchange.header(STREAM_FIELD, "1".bytes())?;
+    exchange.setStatus(Status.ok());
+    match (opened) {
+        Some(s) => {
+            var st = s;
+            match (declaredLength(borrow head)) {
+                Some(n) => { exchange.setContentLength(prefix.length as u64 + n); }
+                null => {}
+            }
+            await exchange.write(prefix.view())?;
+            return await pipeBody(mut st, exchange);
+        }
+        null => { return await exchange.send(Status.ok(), prefix.view()); }
+    }
 }
 
 /// The bucket an `x-amz-copy-source` names: `bucket/key` or `/bucket/key`, the bucket before the first `/`.

@@ -276,6 +276,12 @@ check "the same status through every node" "$(status_of 1 r/multi.bin) $(status_
 check "a multipart ETag" "$(on 1 s3api head-object --bucket "$rdst" --key r/multi.bin --query ETag --output text 2>&1 | grep -c -- '-2"')" 1
 check "the multipart replica's bytes" "$(on 3 s3 cp "s3://$rdst/r/multi.bin" - 2>/dev/null | cmp -s - r2.bin && echo same)" same
 check "the 72 MiB replica's bytes" "$(on 1 s3 cp "s3://$rdst/r/large.bin" - 2>/dev/null | cmp -s - r3.bin && echo same)" same
+# Read whole in one GET through each node, past the 64 MiB a request may hold: a GET's answer is streamed (ADR-0140 §6).
+for n in 1 2 3; do
+    rm -f whole.bin
+    on "$n" s3api get-object --bucket "$rdst" --key r/large.bin whole.bin > /dev/null 2>&1
+    check "the 72 MiB replica in one GET through node $n" "$(cmp -s whole.bin r3.bin && echo same)" same
+done
 check "its second part, by number" "$(on 2 s3api head-object --bucket "$rdst" --key r/multi.bin --part-number 2 --query ContentLength --output text 2>&1)" 1048576
 marker=$(on 2 s3api delete-object --bucket rsrc --key r/small.txt --query VersionId --output text 2>&1)
 for i in $(seq 1 40); do
