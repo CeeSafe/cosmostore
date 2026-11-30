@@ -7054,3 +7054,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - M38's recorded items;
   - Iceberg v3's remaining parts (ADR-0137's C);
   - a Glue Data Catalog, the first half of S3 Tables' migrations (ADR-0141).
+
+### 30 Nov 2026: M40 proposed (ADR-0145)
+
+- **The owner:** "Go ahead start M40", after M39 was closed.
+- **ADR-0145 proposes four items:**
+  - A: a copy's data outside its shard's gate, lifting M39's 64 MiB cap;
+  - B: M38's and M39's smaller recorded items;
+  - C: Iceberg v3's remaining parts;
+  - D: a Glue Data Catalog.
+- **Measured** (three nodes on one machine, load average about 11): a PUT of 60 MiB 3.5 to 4.8 s; a copy of 60 MiB
+  2.4 s, within a bucket or between two shards; a GET of 200 MiB 1.3 s. M39's slower copies were measured under a
+  load average past 100.
+- **Recommended:** A. Waiting for the owner's choice.
