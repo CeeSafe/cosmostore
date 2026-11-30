@@ -6978,3 +6978,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - M38's recorded items (an old leader's whole answer bounded overall, the two tests not written);
   - Iceberg v3's remaining parts (ADR-0137's C);
   - S3 Tables' migrations, which need a Glue Data Catalog first (ADR-0141).
+
+### 30 Nov 2026: M39 proposed (ADR-0143)
+
+- **The owner:** "Go ahead start M39", after M38 was closed.
+- **ADR-0143 proposes four items:**
+  - A: copies between buckets of two shards on a cluster, refused since M6 (ADR-0060's "later work");
+  - B: M38's recorded items;
+  - C: Iceberg v3's remaining parts;
+  - D: a Glue Data Catalog, the first half of migrations.
+- **Recommended:** A. On a cluster most copies between two buckets fail today, `aws s3 sync` between buckets among
+  them. Waiting for the owner's choice.
