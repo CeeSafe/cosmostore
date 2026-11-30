@@ -74,6 +74,30 @@ a Glue Data Catalog.
    - **B7 traced:** read CeeSafe.Web's `Client` and `ClientResponse` drops, and record the answer. If a dropped
      response leaves its connection open, the gap is logged in `CEESAFE_GAPS.md`, and the test above shows whether it
      leaks.
+   - **As built** (slice 2):
+     - `tools/cluster_stream_smoke.sh` runs three nodes, each node's peer port behind `tools/stall_proxy.py`.
+     - CI runs it twice: on current nodes, then with node 2 built from `c9d2f0b`. That binary is built once and cached
+       by commit.
+     - **The mixed run reads 40 MiB, not 72:** an old leader answers a peer whole, up to 64 MiB (B1).
+     - **The tests found three gaps the review had not.** Each is fixed and mutation-checked:
+       - **A peer silent before its head held a GET for the length of a pause count.**
+         - `routeStreamed` counted only its 20 ms pauses toward `FRONT_WAIT_MS`, so 100 tries.
+         - Each try waited out its idle limit, about 50 minutes at 30 s.
+         - It now counts the time since it began.
+       - **The wait for a streamed answer's first byte was the client's default 30 s,** whatever the body's limit.
+         `streamClient` now takes the idle limit for both.
+       - **An old leader's whole answer was read with no limit on each read** (`readToEnd`). It is now read by
+         `readToEndWithin`, with the same idle limit.
+     - **`--stream-idle-ms`** (100 to 600000) sets the idle limit; `STREAM_IDLE_MS` (30 s) is the default.
+     - **B7, traced:** CeeSafe.Web's `ClientResponse`, when dropped before `finish`, closes its connection, as its own
+       documentation says. The smoke shows it: 50 clients gone after 1 MiB each, and node 1's open files are 54
+       before and after.
+     - **The proxy closes a connection that dropped bytes once the stall ends,** since its stream is no longer whole.
+       A silent stall also cuts the shards' own traffic, so the next read is retried for up to 15 s.
+     - **Checks:**
+       - 12 on current nodes, and 12 with an old node 2;
+       - three mutations, each failing it: the pause count back, the body's idle limit at 600 s, and the old leader's
+         read at 600 s.
 3. **B6, the copy's paths** (slice 3), each a unit test where the store allows it, or else in the PyIceberg check on
    a cluster:
    - **the HEAD skip:** a copy taken up again finds a large file already there with its length, and does not send it

@@ -365,6 +365,15 @@ A cluster of nodes replicates each shard over Raft (ADR-0056 to ADR-0061) and se
 object's extents are on a majority of its shard's replicas before its write is answered; a replica that missed some
 (down, or behind a snapshot) fetches them within seconds. A request's body is at most 64 MiB: a PUT of up to 64 MiB,
 and any object by multipart upload. A GET's answer is streamed, whole or ranged, of any size (ADR-0140 §6).
+A streamed answer whose shard's node sends nothing for 30 s (its first byte, or the next bytes of its body) is cut
+short, and the client's transfer ends before its length: the client retries. `--stream-idle-ms` changes the 30 s, for
+tests (ADR-0142 §2).
+
+- **While nodes are being upgraded to M37 or later,** a whole GET past 64 MiB fails through a node not yet upgraded,
+  or from a shard whose leader is one: upgrade every node, or read in ranges until then (the M37 exit review's B1).
+- **A role made through IAM** is seen by every node within 2 s and the IAM shard's replication: a table
+  replication's Put that names it may be refused as unknown in that window. Retry, as for AWS's IAM, whose new roles
+  may not work at once (ADR-0142 §4).
 
 - **The cluster file** is the same on every node: `cluster` (16 hex digits), `shards`, `replicas`, `secret-file`,
   and a `node <id> peer=<address:port> domain=<rack>` line per node (ADR-0059 §1). Make the secret with

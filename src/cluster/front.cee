@@ -166,6 +166,8 @@ struct NodeS3Setup {
     tablesDayMs: u64;
     /// `--tables-copy-pause-ms`, a test option (ADR-0110 §7): a wait between a bin's copy and its put.
     tablesCopyPauseMs: u64;
+    /// `--stream-idle-ms` (ADR-0142 §2).
+    streamIdleMs: u64;
     /// `--tables-compactions` (ADR-0128 §4).
     tablesCompactions: u64;
     /// `--restore-hour-seconds` (ADR-0102 §6), in ms.
@@ -299,10 +301,11 @@ fn frontClient() -> Client? {
     };
 }
 
-/// A client for an answer streamed (ADR-0140 §6): 30 s to its first byte, as `frontClient`'s, and no deadline for the
-/// whole, which takes as long as its client reads.
-fn streamClient() -> Client? {
+/// A client for an answer streamed (ADR-0140 §6): `idleMs` to its first byte, the wait each read of its body has
+/// (ADR-0142 §2), and no deadline for the whole, which takes as long as its client reads.
+fn streamClient(idleMs: u64) -> Client? {
     var options = ClientOptions.defaults();
+    options.firstByteMs = idleMs;
     options.totalMs = 0;
     options.retry = RetryPolicy.never();
     return match (Client.create(options, null)) {
@@ -316,6 +319,8 @@ struct ShardStream {
     client: Client;
     response: ClientResponse;
     head: RawMessage;
+    /// How long each read of the body waits for its next bytes (`NodeShared.streamIdleMs`).
+    idleMs: u64;
 }
 
 /// Sends `raw` to `url` (a shard's S3 server, or a node's peer port with `signed` headers), and reads the response
@@ -344,7 +349,7 @@ async fn openRaw(
     body: Slice<u8>,
     streamed: bool,
 ) -> Result<ShardStream, NodeFault> {
-    let made = if (streamed) streamClient() else frontClient();
+    let made = if (streamed) streamClient(shared.streamIdleMs) else frontClient();
     let client = match (made) {
         Some(c) => c,
         null => { return Err(NodeFault.OutOfMemory); }
@@ -412,7 +417,7 @@ async fn openRaw(
     for (i in 0..fields.count()) {
         if (out.addHeader(fields.name(i), fields.value(i)).isErr()) { return Err(NodeFault.OutOfMemory); }
     }
-    return Ok(ShardStream { client: client, response: response, head: out });
+    return Ok(ShardStream { client: client, response: response, head: out, idleMs: shared.streamIdleMs });
 }
 
 fn statusOnly(status: u16) -> RawMessage {
@@ -1490,7 +1495,7 @@ async fn pipeBody(s: borrow mut ShardStream, exchange: borrow mut Exchange) -> R
     var buf = Vector<u8>.create();
     if (buf.resize(262144, 0).isErr()) { return Err(HandlerError.Internal); }
     while (true) {
-        let read: Result<usize, u8> = await Async.timeout(STREAM_IDLE_MS, 1u8, async () => {
+        let read: Result<usize, u8> = await Async.timeout(s.idleMs, 1u8, async () => {
             return match (await s.response.read(buf.viewMut())) {
                 Ok(n) => Ok(n),
                 Err(_) => Err(0u8),
@@ -1527,12 +1532,12 @@ async fn relayStreamed(exchange: borrow mut Exchange, s: borrow mut ShardStream)
 }
 
 /// `n` bytes of a response's body, or null when it ends first.
-async fn readExactly(r: borrow mut ClientResponse, n: usize) -> Result<Vector<u8>?, AllocError> {
+async fn readExactly(r: borrow mut ClientResponse, n: usize, idleMs: u64) -> Result<Vector<u8>?, AllocError> {
     var out = Vector<u8>.create();
     out.resize(n, 0)?;
     var at = 0usize;
     while (at < n) {
-        let read: Result<usize, u8> = await Async.timeout(STREAM_IDLE_MS, 1u8, async () => {
+        let read: Result<usize, u8> = await Async.timeout(idleMs, 1u8, async () => {
             return match (await r.read(mut out.viewMut()[at..n])) {
                 Ok(g) => Ok(g),
                 Err(_) => Err(0u8),
@@ -1544,6 +1549,30 @@ async fn readExactly(r: borrow mut ClientResponse, n: usize) -> Result<Vector<u8
         };
         if (got == 0) { return Ok(null); }
         at += got;
+    }
+    return Ok(Some(out));
+}
+
+/// A response's whole body, at most `max` bytes, each read waiting at most `idleMs` for its next bytes; null when it is
+/// longer, a read fails, or one waits longer.
+async fn readToEndWithin(r: borrow mut ClientResponse, max: usize, idleMs: u64) -> Result<Vector<u8>?, AllocError> {
+    var out = Vector<u8>.create();
+    var buf = Vector<u8>.create();
+    buf.resize(262144, 0)?;
+    while (true) {
+        let read: Result<usize, u8> = await Async.timeout(idleMs, 1u8, async () => {
+            return match (await r.read(buf.viewMut())) {
+                Ok(g) => Ok(g),
+                Err(_) => Err(0u8),
+            };
+        });
+        let got = match (read) {
+            Ok(g) => g,
+            Err(_) => { return Ok(null); }
+        };
+        if (got == 0) { break; }
+        if (out.length + got > max) { return Ok(null); }
+        out.extend(buf.view()[0..got])?;
     }
     return Ok(Some(out));
 }
@@ -1563,19 +1592,19 @@ async fn peerAnswerHead(s: borrow mut ShardStream) -> Result<PeerHead?, AllocErr
         if (Ascii.equalsIgnoringCase(s.head.names[i].view(), STREAM_FIELD)) { framed = true; }
     }
     if (!framed) {
-        var whole = Vector<u8>.create();
-        if ((await s.response.readToEnd(mut whole, FRONT_MAX_BODY)).isErr()) { return Ok(null); }
+        // Read with the same wait for each piece as a framed answer's (ADR-0142 §2): a stalled old leader ends it.
+        let whole = await readToEndWithin(mut s.response, FRONT_MAX_BODY, s.idleMs)? ?? { return Ok(null); };
         return Ok(match (decodeRaw(whole.view())) {
             Ok(h) => Some(PeerHead { head: h, whole: true }),
             Err(_) => null,
         });
     }
-    let size = match (await readExactly(mut s.response, 4)?) {
+    let size = match (await readExactly(mut s.response, 4, s.idleMs)?) {
         Some(b) => b.view().readLE<u32>(0) as usize,
         null => { return Ok(null); }
     };
     if (size > 1048576) { return Ok(null); }
-    let head = match (await readExactly(mut s.response, size)?) {
+    let head = match (await readExactly(mut s.response, size, s.idleMs)?) {
         Some(h) => h,
         null => { return Ok(null); }
     };
@@ -1595,7 +1624,9 @@ async fn routeStreamed(
     raw: borrow RawMessage,
     exchange: borrow mut Exchange,
 ) -> Result<void, HandlerError> {
-    var waited = 0u64;
+    // The time every try took counts, not only the pauses between them (ADR-0142 §2): a peer that stalls before the
+    // head costs a try its idle limit, so the loop gives up after one or two of them, not after a pause's count.
+    let began = Clock.monotonicNanos();
     var body = Vector<u8>.create();
     if (body.pushLE(shard).isErr() || encodeRaw(mut body, raw).isErr()) { return Err(HandlerError.Internal); }
     let placed = match (shared.file.placement(shard)) {
@@ -1679,10 +1710,10 @@ async fn routeStreamed(
                 null => {}
             }
         }
+        let waited = (Clock.monotonicNanos() - began) / 1000000;
         if (waited >= FRONT_WAIT_MS || !(await frontPause(20))) {
             return await relay(exchange, frontError("ServiceUnavailable", 503), false);
         }
-        waited += 20;
     }
     return await relay(exchange, frontError("ServiceUnavailable", 503), false);
 }

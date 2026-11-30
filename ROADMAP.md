@@ -6926,3 +6926,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Checked:** `missingIdsNotedUntilATableIsMade` (mutation-checked twice). Measured at 2,000 tables: an absent id's
   first lookup 6.8 ms, each after it at most 1 µs; at 10,000 by hand, 40 ms and 2 µs.
 
+### 30 Nov 2026: M38 slice 2, the streamed answers' tests (ADR-0142 §2, M37's B6 and B7)
+
+- **Built:**
+  - `tools/cluster_stream_smoke.sh`, with every node's peer port behind `tools/stall_proxy.py`, in CI twice: on
+    current nodes, and with node 2 built from `c9d2f0b`;
+  - `--stream-idle-ms`, so the test can use a short idle limit;
+  - `s3_raw.py timed-get`.
+- **The tests found three gaps,** each fixed and mutation-checked:
+  - a peer silent before its head held a GET for 100 tries of its idle limit, because only the pauses were counted;
+  - a streamed answer's first byte waited the client's default 30 s;
+  - an old leader's whole answer had no limit on each read.
+- **B7, traced:** a dropped `ClientResponse` closes its connection; 50 clients gone mid-answer leave node 1's open
+  files where they were.
+- **The runbook** now covers the idle limit, the upgrade window (B1) and a role made through IAM (B4).

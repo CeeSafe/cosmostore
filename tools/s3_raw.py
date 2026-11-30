@@ -5,6 +5,10 @@ usage:
   s3_raw.py chunked-put  ENDPOINT BUCKET KEY FILE [CHUNK]   signed aws-chunked PUT (STREAMING-AWS4-HMAC-SHA256-PAYLOAD)
   s3_raw.py bad-chunk    ENDPOINT BUCKET KEY FILE           the same with one data byte changed: expects 403
   s3_raw.py abort-get    ENDPOINT BUCKET KEY BYTES          reads BYTES of a GET, then drops the connection
+  s3_raw.py timed-get    ENDPOINT BUCKET KEY SECONDS OUT  a GET read to its end, or until the connection closes or
+                                                            goes SECONDS without a byte: prints its status, the body's
+                                                            bytes got and its content-length, and the seconds taken;
+                                                            the body goes to OUT
   s3_raw.py put-with     ENDPOINT BUCKET KEY TEXT NAME:VALUE...
                                                             a PUT of TEXT with these fields, signed: prints its status
                                                             and version id (`-` for none)
@@ -133,18 +137,59 @@ def chunked_put(endpoint, bucket, key, path, chunk=65536, corrupt=False):
 
 def abort_get(endpoint, bucket, key, nbytes):
     s, host = connect(endpoint)
+    s.settimeout(30)
     target = "/" + bucket + "/" + urllib.parse.quote(key, safe="/~")
     headers, *_ = authorize("GET", host, target, {}, hashlib.sha256(b"").hexdigest())
     request = f"GET {target} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
     s.sendall(request.encode())
     got = b""
-    while len(got) < nbytes:
-        chunk = s.recv(16384)
-        if not chunk:
-            break
-        got += chunk
+    try:
+        while len(got) < nbytes:
+            chunk = s.recv(16384)
+            if not chunk:
+                break
+            got += chunk
+    except socket.timeout:
+        pass
     s.close()
     return got[:12]
+
+
+def timed_get(endpoint, bucket, key, idle, out):
+    import time
+    start = time.time()
+    s, host = connect(endpoint)
+    s.settimeout(idle)
+    target = "/" + bucket + "/" + urllib.parse.quote(key, safe="/~")
+    headers, *_ = authorize("GET", host, target, {}, hashlib.sha256(b"").hexdigest())
+    request = f"GET {target} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
+    s.sendall(request.encode())
+    data = b""
+    status, length, got = 0, -1, 0
+    with open(out, "wb") as f:
+        try:
+            while b"\r\n\r\n" not in data:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            head, _, rest = data.partition(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            status = int(lines[0].split()[1]) if lines and len(lines[0].split()) > 1 else 0
+            fields = {l.split(":", 1)[0].lower(): l.split(":", 1)[1].strip() for l in lines[1:] if ":" in l}
+            length = int(fields.get("content-length", "-1"))
+            f.write(rest)
+            got = len(rest)
+            while length < 0 or got < length:
+                chunk = s.recv(262144)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+        except (socket.timeout, OSError):
+            pass
+    s.close()
+    return status, got, length, time.time() - start
 
 
 def presign(endpoint, method, bucket, key, seconds, subresource=None):
@@ -219,6 +264,9 @@ def main():
     elif cmd == "express":
         status, text = express(*sys.argv[2:])
         print(status, text if status < 300 else "")
+    elif cmd == "timed-get":
+        status, got, length, took = timed_get(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]), sys.argv[6])
+        print(status, got, length, "%.1f" % took)
     elif cmd == "abort-get":
         print(abort_get(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])))
     else:
