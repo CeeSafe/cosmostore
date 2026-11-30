@@ -7126,3 +7126,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - M38's and M39's smaller recorded items;
   - Iceberg v3's remaining parts (ADR-0137's C);
   - a Glue Data Catalog, the first half of S3 Tables' migrations (ADR-0141).
+
+### 30 Nov 2026: M41 proposed (ADR-0147)
+
+- **The owner:** "Go ahead start M41", after M40 was closed.
+- **ADR-0147 proposes four items:**
+  - A: a long copy's answer kept alive, as AWS keeps it (200 early, whitespace, an error in its body);
+  - B: the smaller recorded items of M38 to M40;
+  - C: Iceberg v3's remaining parts;
+  - D: a Glue Data Catalog.
+- **Recommended:** A, the one place an SDK used as shipped fails here where it works against AWS. Waiting for the
+  owner's choice.
