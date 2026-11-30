@@ -19,6 +19,9 @@ const FRONT_MAX_BODY: usize = 67108864;
 /// then its body as the shard's S3 server sends it. Set by a node, outside the peer signature: it changes only the
 /// answer's framing.
 const STREAM_FIELD: StringView = "x-cosmo-stream";
+/// A streamed answer's longest wait for its next bytes (ADR-0140 §6, the M37 exit review's M1): a shard's server or a
+/// peer that stalls mid-answer cuts the client's transfer short then, not holding it for ever.
+const STREAM_IDLE_MS: u64 = 30000;
 
 /// A request or a response, as bytes: what goes to a shard's S3 server, or between nodes.
 struct RawMessage {
@@ -1487,7 +1490,13 @@ async fn pipeBody(s: borrow mut ShardStream, exchange: borrow mut Exchange) -> R
     var buf = Vector<u8>.create();
     if (buf.resize(262144, 0).isErr()) { return Err(HandlerError.Internal); }
     while (true) {
-        let n = match (await s.response.read(buf.viewMut())) {
+        let read: Result<usize, u8> = await Async.timeout(STREAM_IDLE_MS, 1u8, async () => {
+            return match (await s.response.read(buf.viewMut())) {
+                Ok(n) => Ok(n),
+                Err(_) => Err(0u8),
+            };
+        });
+        let n = match (read) {
             Ok(n) => n,
             Err(_) => { return Err(HandlerError.Internal); }
         };
@@ -1501,7 +1510,15 @@ async fn pipeBody(s: borrow mut ShardStream, exchange: borrow mut Exchange) -> R
 
 /// A shard's answer streamed to the client: as `shownOf` shows it when it is the shard's 421 or 503 with no body.
 async fn relayStreamed(exchange: borrow mut Exchange, s: borrow mut ShardStream) -> Result<void, HandlerError> {
-    let empty = (declaredLength(borrow s.head) ?? 0) == 0;
+    // Empty: a length of 0, or none and not chunked (a status with no body), as `shownOf` decides on the body.
+    var chunked = false;
+    for (i in 0..s.head.names.length) {
+        if (Ascii.equalsIgnoringCase(s.head.names[i].view(), "transfer-encoding")) { chunked = true; }
+    }
+    let empty = match (declaredLength(borrow s.head)) {
+        Some(n) => n == 0,
+        null => !chunked,
+    };
     if ((s.head.status == 503 && empty) || s.head.status == 421) {
         return await relay(exchange, frontError("ServiceUnavailable", 503), false);
     }
@@ -1515,7 +1532,13 @@ async fn readExactly(r: borrow mut ClientResponse, n: usize) -> Result<Vector<u8
     out.resize(n, 0)?;
     var at = 0usize;
     while (at < n) {
-        let got = match (await r.read(mut out.viewMut()[at..n])) {
+        let read: Result<usize, u8> = await Async.timeout(STREAM_IDLE_MS, 1u8, async () => {
+            return match (await r.read(mut out.viewMut()[at..n])) {
+                Ok(g) => Ok(g),
+                Err(_) => Err(0u8),
+            };
+        });
+        let got = match (read) {
             Ok(g) => g,
             Err(_) => { return Ok(null); }
         };
@@ -1525,9 +1548,16 @@ async fn readExactly(r: borrow mut ClientResponse, n: usize) -> Result<Vector<u8
     return Ok(Some(out));
 }
 
+/// A peer's answer to a streamed `/s3` read, its head: `whole` when the peer does not frame (a node not yet upgraded)
+/// and `head` holds the shard's whole answer, body and all, to relay as it is.
+struct PeerHead {
+    head: RawMessage;
+    whole: bool;
+}
+
 /// A peer's answer to a streamed `/s3` read: the shard's answer's head, framed before its body (`STREAM_FIELD`), or,
 /// from a peer that does not frame, its whole answer encoded, as `routeRequest` reads it. Null when it is neither.
-async fn peerAnswerHead(s: borrow mut ShardStream) -> Result<RawMessage?, AllocError> {
+async fn peerAnswerHead(s: borrow mut ShardStream) -> Result<PeerHead?, AllocError> {
     var framed = false;
     for (i in 0..s.head.names.length) {
         if (Ascii.equalsIgnoringCase(s.head.names[i].view(), STREAM_FIELD)) { framed = true; }
@@ -1535,7 +1565,10 @@ async fn peerAnswerHead(s: borrow mut ShardStream) -> Result<RawMessage?, AllocE
     if (!framed) {
         var whole = Vector<u8>.create();
         if ((await s.response.readToEnd(mut whole, FRONT_MAX_BODY)).isErr()) { return Ok(null); }
-        return Ok(decodeRaw(whole.view()).ok());
+        return Ok(match (decodeRaw(whole.view())) {
+            Ok(h) => Some(PeerHead { head: h, whole: true }),
+            Err(_) => null,
+        });
     }
     let size = match (await readExactly(mut s.response, 4)?) {
         Some(b) => b.view().readLE<u32>(0) as usize,
@@ -1546,7 +1579,10 @@ async fn peerAnswerHead(s: borrow mut ShardStream) -> Result<RawMessage?, AllocE
         Some(h) => h,
         null => { return Ok(null); }
     };
-    return Ok(decodeRaw(head.view()).ok());
+    return Ok(match (decodeRaw(head.view())) {
+        Ok(h) => Some(PeerHead { head: h, whole: false }),
+        Err(_) => null,
+    });
 }
 
 /// A GET routed as `routeRequest` routes a read, its answer streamed to the client as the shard's S3 server sends it
@@ -1573,7 +1609,7 @@ async fn routeStreamed(
             Some(at) => {
                 let leader = match (await leaderOf(borrow shared.slots[at])) {
                     Ok(l) => l,
-                    Err(_) => { return Err(HandlerError.Internal); }
+                    Err(_) => { return await relay(exchange, frontError("InternalError", 500), false); }
                 };
                 if (leader == shared.id) {
                     var ready = 503u16;
@@ -1626,8 +1662,10 @@ async fn routeStreamed(
                                 };
                                 match (head) {
                                     Some(h) => {
-                                        if (h.status != 421) {
-                                            s.head = h;
+                                        if (h.head.status != 421) {
+                                            // A node not yet upgraded answered whole (the M37 exit review's H1).
+                                            if (h.whole) { return await relay(exchange, shownOf(h.head), false); }
+                                            s.head = h.head;
                                             return await relayStreamed(exchange, mut s);
                                         }
                                     }
@@ -1692,6 +1730,8 @@ async fn leadStreamed(
     if (prefix.pushLE(truncate<u32>(encoded.length)).isErr() || prefix.extend(encoded.view()).isErr()) {
         return Err(HandlerError.Internal);
     }
+    // Its shard's server not reached: not framed, so the front tries again as it does a read (the M37 exit review's L3).
+    if (ready == 0 && opened.isNull()) { return await exchange.send(statusOf(500), "".bytes()); }
     exchange.header(STREAM_FIELD, "1".bytes())?;
     exchange.setStatus(Status.ok());
     match (opened) {

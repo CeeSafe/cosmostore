@@ -6867,3 +6867,21 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Checks:** the PyIceberg check (85, on `serve` and a cluster); the Java check (64, and 67 on KMS); the S3 smoke; the
   cluster S3 smoke (217).
 - **Next:** slice 5, the exit review.
+
+### 30 Nov 2026: M37 slice 5, the exit review (`docs/m37-exit-review.md`)
+
+- **The review:** an independent agent, reading only. Nothing loses or corrupts stored data; one High, two Mediums,
+  four Lows, all in what M37 built.
+- **Fixed:**
+  - High: a GET through a new node whose shard's leader was not yet upgraded lost its body (the leader's unframed
+    answer was read whole, then the drained stream piped). It is relayed whole now; checked by hand on a cluster of
+    new and old (`c9d2f0b`) nodes;
+  - Medium: a stalled shard server or peer held a streamed GET for ever; each read now waits at most 30 s;
+  - Medium: `write.folder-storage.path` is dropped too;
+  - Lows: a write path's warehouse matched at a `/`; the id hints bounded and a miss's hint let go; a peer that cannot
+    reach its shard answers so the front tries again; a large file of another size at its key fails the copy; a
+    chunked 503 keeps its body.
+- **Recorded:** B1 to B7, first a mixed cluster's whole GETs past 64 MiB through or from an old node.
+- **Checks:** 575 unit tests, the S3 smoke, the cluster S3 smoke (217), the PyIceberg check (85), the Java check (64,
+  and 67 on KMS).
+- **Waiting:** ADR-0140's acceptance and M37's close, the owner's.
