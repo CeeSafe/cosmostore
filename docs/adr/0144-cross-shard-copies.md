@@ -1,6 +1,7 @@
 # ADR-0144: copies between buckets of two shards on a cluster (M39)
 
-**Status:** proposed, 30 Nov 2026; the owner took its defaults ("Go ahead."). M39 is ADR-0143's item A (the owner:
+**Status:** accepted, 30 Nov 2026 (the owner: "Yes, I accept ADR-0144 and close M39"), with the cap the owner chose
+after the exit review ("Cap at 64 MiB"). Proposed the same day; the owner took its defaults ("Go ahead."). M39 is ADR-0143's item A (the owner:
 "Go ahead with A").
 
 ## Context

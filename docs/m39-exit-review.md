@@ -1,6 +1,7 @@
 # M39 exit review: copies between buckets of two shards (30 Nov 2026)
 
-**Waiting:** ADR-0144's acceptance and M39's close, the owner's.
+**M39 closed, 30 Nov 2026** (the owner: "Yes, I accept ADR-0144 and close M39"), with ADR-0144 accepted and B1 to
+B9 recorded below.
 
 **M39's exit (ADR-0143 item A; ADR-0144, with the owner's defaults, and the cap they chose after this review):**
 - a cluster serves CopyObject and UploadPartCopy whose source is another shard's bucket;

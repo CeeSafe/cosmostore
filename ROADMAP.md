@@ -7042,3 +7042,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Recorded:** B1 to B9, first a copy's data written outside the gate, which would lift the cap.
 - **Checks:** 580 unit tests, the S3 smoke with PyIceberg (85), the cluster S3 smoke (239), the stream smokes.
 - **Waiting:** ADR-0144's acceptance and M39's close, the owner's.
+
+### 30 Nov 2026: M39 closed
+
+- **The owner:** "Yes, I accept ADR-0144 and close M39". ADR-0144 is accepted, and M39's B1 to B9 are recorded in
+  `docs/m39-exit-review.md`.
+- **A cluster now copies between any two buckets:** one copy of at most 64 MiB, a larger object by multipart copy.
+- **Next:** M40, when the owner asks. The candidates on record:
+  - M39's recorded items, first a copy's data written outside its shard's write gate (which would lift the cap), and
+    a cluster's slow copy writes;
+  - M38's recorded items;
+  - Iceberg v3's remaining parts (ADR-0137's C);
+  - a Glue Data Catalog, the first half of S3 Tables' migrations (ADR-0141).
