@@ -30,6 +30,8 @@ printf 'sts1 %s\n' "$(head -c 32 /dev/urandom | base64)" > "$work/sts.keys"
 cat > "$work/roles" <<'ROLES'
 # name, max session seconds, policy
 reader 3600 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::smoke","arn:aws:s3:::smoke/*"]}]}
+# The role table replication names (ADR-0140 §3): one this server has.
+replicator 3600 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3tables:*","Resource":"*"}]}
 ROLES
 # SSE-KMS's keys (ADR-0055): the first is the default.
 printf 'app-default %s\norders %s\n' "$(head -c 32 /dev/urandom | base64)" "$(head -c 32 /dev/urandom | base64)" > "$work/kms.keys"
@@ -915,7 +917,7 @@ check "while the new role's session lists" "$(asrole aws s3api list-objects-v2 -
 aws iam delete-role-policy --role-name deployer --policy-name list > /dev/null 2>&1
 aws iam delete-role --role-name deployer > /dev/null 2>&1
 aws iam delete-role --role-name locked > /dev/null 2>&1
-check "the API's roles gone, the file's listed" "$(aws iam list-roles --query 'Roles[].RoleName' --output text 2>&1)" reader
+check "the API's roles gone, the file's listed" "$(aws iam list-roles --query 'Roles[].RoleName' --output text 2>&1)" "reader	replicator"
 # Managed policies (ADR-0108 §3): made, versioned and attached; a user may do what their default versions allow.
 pol1='{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::smoke"}}'
 pol2='{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":["s3:ListBucket","s3:PutObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::smoke","arn:aws:s3:::smoke/mp.txt"]}}'
@@ -1634,7 +1636,11 @@ rtoken=$(aws s3tables put-table-bucket-replication --table-bucket-arn "$carn" --
 check "put-table-bucket-replication" "$(aws s3tables get-table-bucket-replication --table-bucket-arn "$carn" --query 'configuration.rules[0].destinations[0].destinationTableBucketARN' --output text 2>&1)" "$rarn"
 check "its version token" "$(aws s3tables get-table-bucket-replication --table-bucket-arn "$carn" --query versionToken --output text 2>&1)" "$rtoken"
 check "a stale token refused" "$(code s3tables put-table-bucket-replication --table-bucket-arn "$carn" --configuration "$rconf" --version-token 1)" ConflictException
-check "to itself refused" "$(code s3tables put-table-bucket-replication --table-bucket-arn "$carn" --configuration "{\"role\":\"arn:aws:iam::000000000000:role/r\",\"rules\":[{\"destinations\":[{\"destinationTableBucketARN\":\"$carn\"}]}]}")" BadRequestException
+check "to itself refused" "$(code s3tables put-table-bucket-replication --table-bucket-arn "$carn" --configuration "{\"role\":\"arn:aws:iam::000000000000:role/replicator\",\"rules\":[{\"destinations\":[{\"destinationTableBucketARN\":\"$carn\"}]}]}")" BadRequestException
+# Its role one this server has (ADR-0140 §3, M36's B2): a role the roles file and IAM do not hold, or another
+# account's, refused.
+check "a role it does not have refused" "$(code s3tables put-table-bucket-replication --table-bucket-arn "$carn" --configuration "${rconf/role\/replicator/role\/nobody}")" BadRequestException
+check "another account's role refused" "$(code s3tables put-table-replication --table-arn "$ctarn" --configuration "${rconf/000000000000/123456789012}")" BadRequestException
 aws s3tables put-table-replication --table-arn "$ctarn" --configuration "$rconf" > /dev/null 2>&1 && pass "put-table-replication" || fail "put-table-replication"
 check "get-table-replication" "$(aws s3tables get-table-replication --table-arn "$ctarn" --query configuration.role --output text 2>&1)" "arn:aws:iam::000000000000:role/replicator"
 ttoken=$(aws s3tables get-table-replication --table-arn "$ctarn" --query versionToken --output text 2>&1)

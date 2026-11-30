@@ -81,6 +81,8 @@ printf 'sse1 %s\n' "$(head -c 32 /dev/urandom | base64)" > sse.keys
 printf 'app-default %s\norders %s\n' "$(head -c 32 /dev/urandom | base64)" "$(head -c 32 /dev/urandom | base64)" > kms.keys
 cat > roles <<'ROLES'
 reader 3600 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:ListBucket"],"Resource":["arn:aws:s3:::alpha","arn:aws:s3:::alpha/*"]}]}
+# The role table replication names (ADR-0140 §3): one this server has.
+replicator 3600 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3tables:*","Resource":"*"}]}
 ROLES
 start() {
     mkdir -p "d$1"

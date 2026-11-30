@@ -16,8 +16,11 @@ echo "$AWS_ACCESS_KEY_ID $AWS_SECRET_ACCESS_KEY" > "$work/credentials"
 # SSE's keys, for ENCRYPTED=1's KMS table bucket (ADR-0126 §5).
 printf 'k1 %s\n' "$(head -c 32 /dev/urandom | base64)" > "$work/sse.keys"
 printf 'orders %s\n' "$(head -c 32 /dev/urandom | base64)" > "$work/kms.keys"
+# The role table replication names (ADR-0140 §3): one this server has, in a roles file, which needs STS's keys.
+printf 'sts1 %s\n' "$(head -c 32 /dev/urandom | base64)" > "$work/sts.keys"
+printf '%s\n' 'replicator 3600 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3tables:*","Resource":"*"}]}' > "$work/roles"
 "$bin" serve "$work/store" "$port" "$work/credentials" localhost --tables-day-seconds 12 --sse-key-file "$work/sse.keys" \
-    --kms-key-file "$work/kms.keys" 2>> "$work/serve.log" &
+    --kms-key-file "$work/kms.keys" --sts-key-file "$work/sts.keys" --roles-file "$work/roles" 2>> "$work/serve.log" &
 server=$!
 i=0
 while ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && [ $i -lt 120 ]; do sleep 0.5; i=$((i + 1)); done

@@ -188,6 +188,14 @@ async fn sendReplicaFile(
     return Ok(ok);
 }
 
+/// A file sent to the replica, `{"key", "size"}`, for its finish to check (ADR-0140 §3).
+fn noteSent(sent: borrow mut Json, key: Slice<u8>, size: u64) -> Result<void, AllocError> {
+    var f = jsonObject();
+    jsonSet(mut f, "key", jsonString(key)?)?;
+    jsonSet(mut f, "size", jsonInteger(truncate<i64>(size))?)?;
+    return jsonPush(sent, f);
+}
+
 /// A `_replica` call to the destination's shard through the front: its answer's JSON, or null when it did not answer.
 async fn replicaCallThroughFront(
     client: borrow Client,
@@ -382,7 +390,9 @@ async fn copyReplicaOnCluster(
             let _ = failCopy(mut c, "A manifest could not be read.");
         }
     }
-    // Files first, each once: sent as they are, or rewritten here and sent.
+    // Files first, each once: sent as they are, or rewritten here and sent. Each one sent, with its size, for the
+    // finish to check on the replica's shard (ADR-0140 §3).
+    var sent = jsonArray();
     var done = Vector<Vector<u8>>.create();
     var sizes = Vector<RewrittenSize>.create();
     for (i in 0..files.length) {
@@ -447,7 +457,9 @@ async fn copyReplicaOnCluster(
                 left: size,
             };
             match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), size, mut body)) {
-                Ok(true) => {}
+                Ok(true) => {
+                    if (noteSent(mut sent, key.view(), size).isErr()) { return Err(NodeFault.OutOfMemory); }
+                }
                 _ => { let _ = failCopy(mut c, "A file could not be copied to the replica."); }
             }
             continue;
@@ -460,6 +472,7 @@ async fn copyReplicaOnCluster(
         var body = rewrittenBody(rewritten);
         match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), length, mut body)) {
             Ok(true) => {
+                if (noteSent(mut sent, key.view(), length).isErr()) { return Err(NodeFault.OutOfMemory); }
                 if (noteRewritten(
                     borrow c,
                     files[i].path.view(),
@@ -509,6 +522,7 @@ async fn copyReplicaOnCluster(
             var body = rewrittenBody(bytes);
             match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), length, mut body)) {
                 Ok(true) => {
+                    if (noteSent(mut sent, key.view(), length).isErr()) { return Err(NodeFault.OutOfMemory); }
                     if (!isList &&
                         noteRewritten(
                             borrow c,
@@ -521,27 +535,6 @@ async fn copyReplicaOnCluster(
                 }
                 _ => { let _ = failCopy(mut c, "A manifest could not be copied to the replica."); }
             }
-        }
-    }
-    // Every file it names still there (the M36 exit review's M2), asked through the front.
-    for (i in 0..c.replicaKeys.length) {
-        if (c.failure.length > 0) { break; }
-        var path = Vector<u8>.create();
-        if (remotePath(
-            c.dstHidden.view(),
-            c.replicaKeys[i].view(),
-            mut path,
-        ).isErr()) { return Err(NodeFault.OutOfMemory); }
-        let headers = match (replicaCopyHeaders(false)) {
-            Ok(h) => h,
-            Err(_) => { return Err(NodeFault.OutOfMemory); }
-        };
-        var nothing = NoBody {};
-        match (await remoteCall(client, t, Method.Head, path.view(), "".bytes(), headers.view(), mut nothing)) {
-            Ok(a) => {
-                if (a.status != 200) { let _ = failCopy(mut c, "A file of the replica went while it was copied."); }
-            }
-            Err(_) => { return Err(NodeFault.OutOfMemory); }
         }
     }
     // The replica's metadata and record on its shard, while the source's replication still names it.
@@ -561,7 +554,8 @@ async fn copyReplicaOnCluster(
             Ok(m) => m,
             Err(_) => { return Err(NodeFault.OutOfMemory); }
         };
-        if (swapEveryPath(mut m, borrow c.swap).isErr() || jsonSet(mut m, "metadata-log", jsonArray()).isErr()) {
+        if (swapEveryPath(mut m, borrow c.swap).isErr() || dropForeignWritePaths(mut m, borrow c.swap).isErr() ||
+            jsonSet(mut m, "metadata-log", jsonArray()).isErr()) {
             return Err(NodeFault.OutOfMemory);
         }
         var body = match (replicaCallBody(borrow c)) {
@@ -575,7 +569,7 @@ async fn copyReplicaOnCluster(
             Json.Text(copyBytes(c.dstId.view()).ok() ?? Vector<u8>.create()),
         ).isOk() &&
             jsonSet(mut body, "version", jsonInteger(if (version >= 0) version else 0).ok() ?? Json.Null).isOk() &&
-            jsonSet(mut body, "metadata", m).isOk();
+            jsonSet(mut body, "metadata", m).isOk() && jsonSet(mut body, "files", sent).isOk();
         if (!added) { return Err(NodeFault.OutOfMemory); }
         match (await replicaCallThroughFront(client, t, "finish", dstBucket, borrow body)) {
             Ok(Some(answer)) => {

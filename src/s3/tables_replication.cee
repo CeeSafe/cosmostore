@@ -445,6 +445,39 @@ fn replicaCopyCall(req: borrow S3Request, caller: borrow TablesCaller) -> bool =
     caller.cluster && caller.user.length == 0 && !caller.role && headerOf(req, REPLICA_TABLE_FIELD).isSome() &&
         headerSigned(req, REPLICA_TABLE_FIELD);
 
+/// Whether each of a finish's `files` (`[{"key", "size"}]`) is in the replica's warehouse at its size; else false, with
+/// the reason in `failure`. A finish without them (a node not yet upgraded) checks none.
+fn replicaFilesThere(
+    store: borrow ObjectStore,
+    hidden: Slice<u8>,
+    files: borrow Json?,
+    failure: borrow mut Vector<u8>,
+) -> Result<bool, TablesError> {
+    let items = match (files) {
+        Some(Json.Array(items)) => items,
+        Some(_) => { return Err(TablesError.BadRequest); }
+        null => { return Ok(true); }
+    };
+    for (i in 0..items.length) {
+        let key = jsonMemberText(borrow items[i], "key") ?? { return Err(TablesError.BadRequest); };
+        let size = jsonMemberI64(borrow items[i], "size") ?? { return Err(TablesError.BadRequest); };
+        match (store.headObject(catalogText(hidden), catalogText(key))) {
+            Ok(info) => {
+                if (checkedTruncate<u64>(size) != Some(info.size)) {
+                    failure.extend("A file of the replica is not the size it was sent at.".bytes())?;
+                    return Ok(false);
+                }
+            }
+            Err(StoreError.NoSuchKey) => {
+                failure.extend("A file of the replica went while it was copied.".bytes())?;
+                return Ok(false);
+            }
+            Err(e) => { return Err(tablesStoreFail(e)); }
+        }
+    }
+    return Ok(true);
+}
+
 /// A cluster's copy's call on its destination's shard (`POST /_replica/start` or `/_replica/finish`, ADR-0138 §4):
 /// `replicaDestinationStart` or `replicaDestinationFinish`, for the source table and replica its body names.
 fn replicaDestinationCall(
@@ -480,6 +513,13 @@ fn replicaDestinationCall(
         let version = jsonMemberI64(borrow j, "version") ?? 0;
         let m = jsonMember(borrow j, "metadata") ?? { return Err(TablesError.BadRequest); };
         var failure = Vector<u8>.create();
+        // Every file the copy sent still there at its size, checked in the finish's own step (ADR-0140 §3, M36's B4):
+        // one a copy found there, left by a copy that failed, may have been deleted since as unreferenced.
+        let dstHidden = tableWarehouseBucket(dst.view())?;
+        if (!replicaFilesThere(store, dstHidden.view(), jsonMember(borrow j, "files"), mut failure)?) {
+            jsonSet(mut answer, "failure", Json.Text(failure))?;
+            return tablesJson(borrow answer);
+        }
         match (replicaDestinationFinish(
             store,
             dst.view(),

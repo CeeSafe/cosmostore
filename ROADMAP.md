@@ -6837,3 +6837,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   in CI, 7 ms and 4 µs.
 - **Checks:** `tablesFoundByIdThroughHints` (a rename, another table at the old key, a removal; mutation-checked:
   trusting the hint unread fails it); 573 unit tests; the S3 smoke; the cluster S3 smoke (217).
+
+### 30 Nov 2026: M37 slice 3, a cluster's finish checks its files; a known role; foreign write paths dropped (ADR-0140 §3)
+
+- **B4, the files:** `_replica/finish` carries each file the copy sent, `{key, size}`, and the replica's shard checks
+  them in the finish's own step (`replicaFilesThere`); the HEADs through the front are gone. A finish without them
+  (a node not yet upgraded) checks none.
+- **B2, a known role:** a replication configuration's Put names a role this server has, found as AssumeRole finds one
+  (`roleAt`: the roles file's or IAM's, this account's), else BadRequestException. Copies still run as the server:
+  no policy of the role is evaluated (recorded).
+- **B5:** a replica's `write.data.path`, `write.metadata.path` and `write.object-storage.path` that still name a
+  place outside its own warehouse once swapped are left out (`dropForeignWritePaths`), on `serve` and a cluster.
+- **Kept, as ADR-0140 says:** B4's configuration window and B6.
+- **Checks:** `replicaFinishChecksItsFiles` and `replicaForeignWritePathsDropped` (each mutation-checked); the S3
+  smoke refuses an unknown role and another account's; the smokes and the Java check name a `replicator` role their
+  servers have; 575 unit tests; the S3 smoke; the cluster S3 smoke (217); the Java check (60, and 63 on KMS).

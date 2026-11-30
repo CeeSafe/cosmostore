@@ -74,6 +74,11 @@
      `write.object-storage.path` that name a place outside the source's own warehouse are left out of the replica's
      properties, so after its disassociation an engine writes under the replica's own location.
    - **B6: kept.** A Put's `status` and `managedByService` stay as chosen: the model gives no value to compare.
+   - **As built** (slice 3): `_replica/finish` carries `files`, each `{key, size}` the copy sent (or found there), and
+     `replicaFilesThere` checks them in the finish's call on the replica's shard, before its metadata is written; a
+     finish without them (a node not yet upgraded) checks none. The role is checked in `serveTables`, before the call,
+     by `roleAt` as AssumeRole finds one (the roles file's and IAM's, by its last name part), BadRequestException
+     otherwise. `dropForeignWritePaths` runs after the paths' swap, on `serve` and a cluster.
 4. **The checks** (slice 4, with B7's tests):
    - **unit:** an expired upload aborted on every replica of a shard; hints after a rename, a drop and a purge; the
      role checked; the paths dropped; mutation-checked where they guard data (the expiry, the size check, the hint's
