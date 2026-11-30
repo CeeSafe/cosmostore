@@ -1,6 +1,7 @@
 # ADR-0140: M36's recorded items, large files first (M37)
 
-**Status:** proposed, 30 Nov 2026. M37 is ADR-0139's item A (the owner: "A", after asking which was recommended).
+**Status:** accepted, 30 Nov 2026 (the owner: "Accept", asked whether they accept ADR-0140 and close M37).
+Proposed 30 Nov 2026. M37 is ADR-0139's item A (the owner: "A", after asking which was recommended).
 
 ## Context
 

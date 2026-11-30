@@ -1,6 +1,7 @@
 # M37 exit review: M36's recorded items, large files first (30 Nov 2026)
 
-**Waiting:** ADR-0140's acceptance and M37's close, the owner's.
+**M37 closed, 30 Nov 2026** (the owner: "Accept", asked whether they accept ADR-0140 and close M37), with ADR-0140
+accepted and B1 to B7 recorded below.
 
 **M37's exit (ADR-0139 item A; ADR-0140, with the owner's defaults and slice 1b added):** a cluster's replica files
 of any size sent in parts; a GET's answer streamed through a cluster's front, of any size; tables found by id
@@ -75,4 +76,4 @@ An independent agent, reading only, given the diff `08dd9dd..0a0716a` (`src`, `t
 ## After the review's fixes
 
 - **Checks:** 575 unit tests; the S3 smoke; the cluster S3 smoke (217); the PyIceberg check (85, on `serve` and a
-  cluster); the Java check (64, and 67 on KMS). CI is green for slices 1 to 4 (`c9d2f0b` to `0a0716a`).
+  cluster); the Java check (64, and 67 on KMS). CI is green for slices 1 to 5 (`c9d2f0b` to `13dc5be`).

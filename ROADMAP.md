@@ -6885,3 +6885,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Checks:** 575 unit tests, the S3 smoke, the cluster S3 smoke (217), the PyIceberg check (85), the Java check (64,
   and 67 on KMS).
 - **Waiting:** ADR-0140's acceptance and M37's close, the owner's.
+
+### 30 Nov 2026: M37 closed
+
+- **The owner:** "Accept", asked whether they accept ADR-0140 and close M37. ADR-0140 is accepted, and M37's B1 to B7
+  are recorded in `docs/m37-exit-review.md`. CI is green for every M37 commit (`c9d2f0b` to `13dc5be`).
+- **Next:** M38, when the owner asks. The candidates on record:
+  - M37's recorded items (a negative id hint, the role's policies evaluated, a mixed cluster in CI, the tests not
+    written);
+  - Iceberg v3's remaining parts (ADR-0137's C);
+  - S3 Tables' migrations.
