@@ -1,6 +1,7 @@
 # ADR-0148: a long copy's answer kept alive (M41)
 
-**Status:** proposed, 30 Nov 2026; the owner took its defaults ("go ahead"). M41 is ADR-0147's item A (the owner:
+**Status:** accepted, 1 Dec 2026 (the owner: "Yes, I accept ADR-0148 and close M41"). Proposed 30 Nov 2026; the
+owner took its defaults ("go ahead"). M41 is ADR-0147's item A (the owner:
 "Go ahead with A").
 
 ## Context

@@ -1,6 +1,7 @@
 # M41 exit review: a long copy's answer kept alive (1 Dec 2026)
 
-**Waiting:** ADR-0148's acceptance and M41's close, the owner's.
+**M41 closed, 1 Dec 2026** (the owner: "Yes, I accept ADR-0148 and close M41"), with ADR-0148 accepted and B1 to
+B6 recorded below.
 
 **M41's exit (ADR-0147 item A; ADR-0148, with the owner's defaults):** a CopyObject or an UploadPartCopy still
 running after 10 seconds answers 200, sends the XML declaration and a space every 10 seconds, then its result or an

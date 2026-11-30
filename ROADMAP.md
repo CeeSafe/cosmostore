@@ -7183,3 +7183,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Recorded:** B1 to B6.
 - **Checks:** 582 unit tests, the S3 smoke with PyIceberg (85), the cluster S3 smoke (249), the stream smokes.
 - **Waiting:** ADR-0148's acceptance and M41's close, the owner's.
+
+### 1 Dec 2026: M41 closed
+
+- **The owner:** "Yes, I accept ADR-0148 and close M41". ADR-0148 is accepted, and M41's B1 to B6 are recorded in
+  `docs/m41-exit-review.md`.
+- **A long copy's answer is kept alive,** as AWS keeps it, on `serve` and on a cluster: an SDK's default timeouts copy
+  a large object in one CopyObject, once.
+- **Next:** M42, when the owner asks. The candidates on record:
+  - M41's recorded items (a 200 sent early without the shard's headers, a shard's leader changing mid-copy under a
+    heavy load);
+  - M38 to M40's smaller recorded items;
+  - Iceberg v3's remaining parts (ADR-0137's C);
+  - a Glue Data Catalog, the first half of S3 Tables' migrations (ADR-0141).
