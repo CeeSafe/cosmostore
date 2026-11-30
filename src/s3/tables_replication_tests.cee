@@ -631,6 +631,57 @@ fn tablesFoundByIdThroughHints() -> Result<void, TestFailure> {
     return Ok();
 }
 
+/// An id a scan found missing is answered missing without a scan while no table record is installed (ADR-0142 §1),
+/// and found once a table holding it is made: by a write, or by a rename's move. The store counts table records under
+/// the catalog's own prefix.
+@test
+fn missingIdsNotedUntilATableIsMade() -> Result<void, TestFailure> {
+    Check.isTrue(CATALOG_RECORD_PREFIX == CATALOG_TABLES, "the store counts the catalog's table records")?;
+    let d = scratchDirectory("table-id-missing");
+    deletesStore(d.view().bytes(), storeConfig());
+    var s = ObjectStore.open(d.view(), storeConfig())!;
+    let hidden = "compact--table-s3".bytes();
+    let later = "0f0f0f0f-1111-4222-8333-555555555555".bytes();
+    let missing = missingHintName(hidden, later)!;
+    Check.isTrue(lookupNotFound(tableKeyOfId(mut s, hidden, later)), "missing, by a scan")?;
+    Check.isTrue(s.lookupHint(missing.view())!.isSome(), "noted missing")?;
+    Check.isTrue(lookupNotFound(tableKeyOfId(mut s, hidden, later)), "missing, by its note")?;
+    // A data file's write is not a table record's: the note holds.
+    let before = s.catalogInstalls();
+    let _ = s.putObject(
+        catalogText(hidden),
+        "data/x.parquet",
+        "application/octet-stream",
+        "x".bytes(),
+        PutCondition.None,
+    )!;
+    Check.isTrue(s.catalogInstalls() == before, "a data file not counted")?;
+    // A table made with the id after the note: found.
+    let atV = catalogKey(CATALOG_TABLES, "ns".bytes(), "v".bytes())!;
+    var rec = jsonObject();
+    jsonSet(mut rec, "id", jsonString(later)!)!;
+    let _ = writeRecord(mut s, hidden, atV.view(), borrow rec, PutCondition.None)!;
+    Check.isTrue(tableKeyOfId(mut s, hidden, later)!.view() == atV.view(), "found once made")?;
+    Check.isTrue(s.lookupHint(missing.view())!.isNull(), "its missing note let go")?;
+    // Gone again, noted missing, then back by a rename's move to another key: found.
+    let _ = s.deleteObject(catalogText(hidden), catalogText(atV.view()))!;
+    let atW = catalogKey(CATALOG_TABLES, "ns".bytes(), "w".bytes())!;
+    Check.isTrue(lookupNotFound(tableKeyOfId(mut s, hidden, later)), "missing once deleted")?;
+    let _ = writeRecord(mut s, hidden, atV.view(), borrow rec, PutCondition.None)!;
+    Check.isTrue(
+        renameTableIn(mut s, "compact".bytes(), "ns".bytes(), "v".bytes(), "{\"newName\":\"w\"}".bytes(), false).isOk(),
+        "renamed",
+    )?;
+    Check.isTrue(tableKeyOfId(mut s, hidden, later)!.view() == atW.view(), "found after its rename")?;
+    removeTree(d.view());
+    return Ok();
+}
+
+fn lookupNotFound(r: Result<Vector<u8>, TablesError>) -> bool => match (r) {
+    Err(TablesError.NotFound) => true,
+    _ => false,
+};
+
 /// Tables in the catalog of the measured lookup: 2,000 in CI; 10,000 measured by hand (ADR-0140 §2).
 const ID_HINT_TABLES: usize = 2000;
 
@@ -667,6 +718,19 @@ fn tableLookupByIdMeasured() -> Result<void, TestFailure> {
         if (took > longest) { longest = took; }
     }
     let restNs = Clock.monotonicNanos() - rest;
+    // An id no table holds (ADR-0142 §1): its first lookup a scan, every one after it a note's read.
+    var absent = Vector<u8>.create();
+    newUuid(mut absent)!;
+    let firstMiss = Clock.monotonicNanos();
+    Check.isTrue(tableKeyOfId(mut s, hidden.view(), absent.view()).isErr(), "an absent id missing")?;
+    let missScanNs = Clock.monotonicNanos() - firstMiss;
+    var longestMiss: u64 = 0;
+    for (i in 0..100) {
+        let one = Clock.monotonicNanos();
+        Check.isTrue(tableKeyOfId(mut s, hidden.view(), absent.view()).isErr(), "still missing")?;
+        let took = Clock.monotonicNanos() - one;
+        if (took > longestMiss) { longestMiss = took; }
+    }
     var line = copyBytes("tables: ".bytes())!;
     appendDecimal(mut line, ID_HINT_TABLES as u64)!;
     line.extend("; the first lookup (a scan): ".bytes())!;
@@ -675,9 +739,14 @@ fn tableLookupByIdMeasured() -> Result<void, TestFailure> {
     appendDecimal(mut line, restNs / 1000)!;
     line.extend(" us, the longest ".bytes())!;
     appendDecimal(mut line, longest / 1000)!;
+    line.extend(" us; an absent id's first (a scan): ".bytes())!;
+    appendDecimal(mut line, missScanNs / 1000)!;
+    line.extend(" us, the longest of 100 more ".bytes())!;
+    appendDecimal(mut line, longestMiss / 1000)!;
     line.extend(" us".bytes())!;
     Console.writeLine(StringView.fromUtf8(line.view()) ?? "");
     Check.isTrue(longest * 20 < scanNs, "a hinted lookup is a small part of a scan")?;
+    Check.isTrue(longestMiss * 20 < missScanNs, "a noted miss is a small part of a scan")?;
     removeTree(dir.view());
     return Ok();
 }

@@ -1,6 +1,6 @@
 # ADR-0142: M37's recorded items (M38)
 
-**Status:** proposed, 30 Nov 2026. M38 is ADR-0141's item A. The owner chose "Switch to A" after B was found to need
+**Status:** proposed, 30 Nov 2026; the owner took its defaults ("Go ahead"). M38 is ADR-0141's item A. The owner chose "Switch to A" after B was found to need
 a Glue Data Catalog.
 
 ## Context
@@ -49,6 +49,17 @@ a Glue Data Catalog.
        10,000 by hand;
      - a test creates a table with the noted id after the note, and the lookup finds it (mutation-checked: without
        the count, it fails).
+   - **As built** (slice 1):
+     - `StoreState.catalogInstalls` is raised in `installVersion` for a key under `CATALOG_RECORD_PREFIX`;
+     - `tableKeyOfId` notes a missing id under `missingHintName` (the hidden bucket, a 1, the id), with the count in
+       decimal, and drops that note when the id is found;
+     - a store is opened again for a raft snapshot (`installSnapshot`), so its count and its notes start over
+       together.
+     - **Tests:** `missingIdsNotedUntilATableIsMade` covers a data file's write not counted, a table made after the
+       note, and a rename's move. It is mutation-checked twice: a note trusted without its count fails it, and so
+       does a count never raised.
+     - **Measured** (`tableLookupByIdMeasured`): at 2,000 tables, an absent id's first lookup takes 6.8 ms and each
+       one after it at most 1 µs. At 10,000 tables, by hand and with other tests running, they take 40 ms and 2 µs.
 2. **B6 and B7, the streamed answers' tests** (slice 2), with no hook added to the server:
    - **A mixed cluster in CI.** The cluster S3 smoke's large read runs a second time, with one node running the last
      commit before slice 1b (`c9d2f0b`). CI builds that binary as the perf gate builds its base, cached by commit.

@@ -6917,3 +6917,12 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   4. the exit review.
 - **Kept, with reasons:** B1, B3, B4 and B5.
 - **Waiting:** the owner's word on the design's defaults.
+
+### 30 Nov 2026: M38 slice 1, a missing table id noted (ADR-0142 §1, M37's B2)
+
+- **The owner:** "Go ahead", taking ADR-0142's defaults.
+- **Built:** the store counts the table records it installs (`catalogInstalls`). A lookup that scans and finds an id
+  missing notes it with that count, and answers NotFound without a scan while the count holds.
+- **Checked:** `missingIdsNotedUntilATableIsMade` (mutation-checked twice). Measured at 2,000 tables: an absent id's
+  first lookup 6.8 ms, each after it at most 1 µs; at 10,000 by hand, 40 ms and 2 µs.
+
