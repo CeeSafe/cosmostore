@@ -7137,3 +7137,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - D: a Glue Data Catalog.
 - **Recommended:** A, the one place an SDK used as shipped fails here where it works against AWS. Waiting for the
   owner's choice.
+
+### 30 Nov 2026: M41 decided: a long copy's answer kept alive (ADR-0147 A); ADR-0148 proposed
+
+- **The owner:** "Go ahead with A".
+- **ADR-0148:**
+  - a copy past 10 seconds answers 200, sends the XML declaration and a space every 10 seconds, then its result or an
+    `<Error>`;
+  - on `serve` its S3 server does it, and on a cluster the client's node's front;
+  - a 200 started early leaves out `x-amz-version-id`;
+  - M40's B2 and B5 are kept.
+- **Slices:** 1, `serve`; 2, a cluster's front; 3, the exit review.
+- **Waiting:** the owner's word on the defaults.

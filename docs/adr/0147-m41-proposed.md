@@ -1,6 +1,9 @@
 # ADR-0147: M41, after M40 (proposed)
 
-**Status:** proposed, 30 Nov 2026, after M40 was closed (the owner: "Go ahead start M41").
+**Status:** decided, 30 Nov 2026. The owner chose A, a long copy's answer kept alive ("Go ahead with A"); its design
+is ADR-0148.
+
+Proposed the same day, after M40 was closed (the owner: "Go ahead start M41").
 
 ## Context
 
