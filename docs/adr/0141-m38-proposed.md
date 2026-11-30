@@ -1,6 +1,9 @@
 # ADR-0141: M38, after M37 (proposed)
 
-**Status:** proposed, 30 Nov 2026, after M37 was closed (the owner: "Go ahead start M38").
+**Status:** decided, 30 Nov 2026: A, M37's recorded items. The owner first chose B ("Go ahead with B."). What was
+found after that choice (below) was put back to them, and they chose "Switch to A". A's design is ADR-0142.
+
+Proposed the same day, after M37 was closed (the owner: "Go ahead start M38").
 
 ## Context
 
@@ -73,3 +76,42 @@
 - **One design ADR follows the choice,** with its slices.
 - **If B is chosen,** S3 Tables' API is served here in full.
 - **If A is chosen,** M37's recorded items are closed, or kept with their reasons.
+
+## Found after the choice: what AWS's migrations are
+
+Read from AWS's current S3 Tables model (botocore's `s3tables/2018-05-10/service-2.json`, 64 operations; the AWS CLI
+2.34.13 here has 49 and no migration calls):
+
+- **The six calls:**
+
+  | Call | Method and path | Answer |
+  |---|---|---|
+  | StartTableMigration | `POST /start-table-migration` | 202 |
+  | SyncTableMigration | `POST /sync-table-migration` | 202 |
+  | GetTableMigration | `GET /get-table-migration` | 200 |
+  | ListTableMigrations | `GET /list-table-migrations` | 200 |
+  | UpdateTableMigration | `POST /update-table-migration` | 200 |
+  | CompleteTableMigration | `POST /complete-table-migration` | 204 |
+
+- **The source is an AWS Glue Data Catalog table,** `sourceType` `glueTable` its only value: an external Apache Hive
+  table whose data is Parquet in a general purpose bucket of the same account. CosmoStore has no Glue Data Catalog,
+  so no source a migration can name exists here.
+- **A migration rewrites the data,** it does not reference it in place:
+  - it infers an Iceberg schema from the source (or takes one);
+  - it writes new Parquet files at a target size (64 to 512 MB), codec and sort order;
+  - it follows policies for unmatched fields and incompatible values;
+  - it moves through nine states (`new`, `planning`, `pendingReview`, `queued`, `migrating`, `succeeded`, `failed`,
+    `cancelling`, `cancelled`);
+  - it writes three reports (table compatibility, object compatibility, object migration) to a general purpose
+    bucket;
+  - it runs as a role that S3 Tables assumes.
+- **So B is not bounded as this ADR said** ("six calls on catalog code that M30 to M37 built"). As AWS defines it, B
+  needs:
+  - a Glue Data Catalog, at least its databases, tables and partitions as Hive tables are registered;
+  - an engine that converts a Hive table's Parquet into an Iceberg table;
+  - the reports.
+
+  Without the Glue catalog, the calls could only be answered with every migration failing (`resourceNotFound`).
+
+- **The owner's answer:** "Switch to A". B, if it is taken up, needs a Glue Data Catalog first, as a milestone of its
+  own.

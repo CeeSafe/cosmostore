@@ -6904,3 +6904,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - B: S3 Tables' migrations;
   - C: Iceberg v3's remaining parts.
 - **Recommended:** B, the last of S3 Tables' API not served. Waiting for the owner's choice.
+
+### 30 Nov 2026: M38 decided: M37's recorded items (ADR-0141 A); ADR-0142 proposed
+
+- **The owner** chose B ("Go ahead with B."). AWS's model showed that a migration's source is a Glue Data Catalog
+  table, which CosmoStore does not have; asked again, they chose "Switch to A". ADR-0141 records the finding.
+- **ADR-0142 proposes four slices:**
+  1. a negative id hint, kept valid by a count of the table records the store installs;
+  2. the streamed answers' tests: a mixed cluster in CI, a stalled peer through a proxy, a client gone mid-answer,
+     and B7 traced;
+  3. the copy's untested paths;
+  4. the exit review.
+- **Kept, with reasons:** B1, B3, B4 and B5.
+- **Waiting:** the owner's word on the design's defaults.
