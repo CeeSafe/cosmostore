@@ -7196,3 +7196,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - M38 to M40's smaller recorded items;
   - Iceberg v3's remaining parts (ADR-0137's C);
   - a Glue Data Catalog, the first half of S3 Tables' migrations (ADR-0141).
+
+### 1 Dec 2026: M42 proposed (ADR-0149)
+
+- **The owner:** "Go ahead start M42", after M41 was closed.
+- **ADR-0149 proposes four items:**
+  - A: a shard's leader that holds while its node is busy, the leader changes M41 found under load;
+  - B: the smaller recorded items of M38 to M41;
+  - C: Iceberg v3's remaining parts;
+  - D: a Glue Data Catalog.
+- **Recommended:** A. Waiting for the owner's choice.
