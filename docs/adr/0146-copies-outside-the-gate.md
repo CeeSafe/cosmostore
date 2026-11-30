@@ -1,6 +1,7 @@
 # ADR-0146: a copy's data outside its shard's gate; the 64 MiB cap lifted (M40)
 
-**Status:** proposed, 30 Nov 2026; the owner took its defaults ("Go ahead"). M40 is ADR-0145's item A (the owner:
+**Status:** accepted, 30 Nov 2026 (the owner: "Yes, I accept ADR-0146 and close M40"). Proposed the same day; the
+owner took its defaults ("Go ahead"). M40 is ADR-0145's item A (the owner:
 "Go ahead with A").
 
 ## Context

@@ -1,6 +1,7 @@
 # M40 exit review: a copy's data outside its shard's gate (30 Nov 2026)
 
-**Waiting:** ADR-0146's acceptance and M40's close, the owner's.
+**M40 closed, 30 Nov 2026** (the owner: "Yes, I accept ADR-0146 and close M40"), with ADR-0146 accepted and B1 to
+B6 recorded below.
 
 **M40's exit (ADR-0145 item A; ADR-0146, with the owner's defaults):**
 - on a cluster a copy is prepared and pushed outside its shard's one-write-at-a-time gate, and committed under it;

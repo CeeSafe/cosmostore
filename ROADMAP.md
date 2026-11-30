@@ -7114,3 +7114,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Recorded:** B1 to B6, first a large CopyObject answering only when it is done, which an SDK's default read
   timeout can outrun.
 - **Waiting:** ADR-0146's acceptance and M40's close, the owner's.
+
+### 30 Nov 2026: M40 closed
+
+- **The owner:** "Yes, I accept ADR-0146 and close M40". ADR-0146 is accepted, and M40's B1 to B6 are recorded in
+  `docs/m40-exit-review.md`.
+- **A cluster takes every copy `serve` takes,** up to S3's 5 GiB, and a long copy no longer holds its shard's other
+  writes.
+- **Next:** M41, when the owner asks. The candidates on record:
+  - M40's recorded items, first a large CopyObject answering only when it is done (AWS sends spaces while it copies);
+  - M38's and M39's smaller recorded items;
+  - Iceberg v3's remaining parts (ADR-0137's C);
+  - a Glue Data Catalog, the first half of S3 Tables' migrations (ADR-0141).
