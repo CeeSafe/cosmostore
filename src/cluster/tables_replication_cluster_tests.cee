@@ -1,0 +1,226 @@
+// A cluster's copy sending a replica's file (ADR-0142 §3, the M37 exit review's B6): `sendReplicaFile` against a
+// stand-in for the replica's shard, which holds a file or not, refuses a part, or answers a completion as it is told.
+import web_core;
+import web_transport;
+import web_http;
+import web_client;
+
+/// The replica's shard as a test sets it: what a HEAD finds, which part it refuses, how it answers a completion; and
+/// what it was asked, one line a request (`HEAD`, `POST uploads`, `PUT part 2`, `PUT`, `POST complete`, `DELETE`).
+struct FakeReplica {
+    /// The size of the file at the key, if one is there.
+    there: u64?;
+    /// The part number refused with 500 (0: none).
+    refusePart: u64;
+    /// A completion's status, and its body.
+    completeStatus: u16;
+    completeBody: Vector<u8>;
+    asked: Vector<Vector<u8>>;
+    /// The body bytes the PUTs carried, in order.
+    received: Vector<u8>;
+    /// An upload begun and neither completed nor aborted.
+    open: bool;
+    aborted: bool;
+
+    fn create() -> FakeReplica => FakeReplica {
+        there: null,
+        refusePart: 0,
+        completeStatus: 200,
+        completeBody: Vector<u8>.create(),
+        asked: Vector<Vector<u8>>.create(),
+        received: Vector<u8>.create(),
+        open: false,
+        aborted: false,
+    };
+
+    fn note(borrow mut this, line: StringView) -> Result<void, AllocError> {
+        this.asked.push(copyBytes(line.bytes())?)?;
+        return Ok();
+    }
+
+    /// What it was asked, as one line of its lines joined by `;`.
+    fn log(borrow this) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        for (i in 0..this.asked.length) {
+            if (i > 0) { let _ = out.push(';'); }
+            let _ = out.extend(this.asked[i].view());
+        }
+        return out;
+    }
+}
+
+fn fakeAnswer(status: u16, etag: Slice<u8>, length: u64?, body: Slice<u8>) -> Result<RemoteAnswer, AllocError> =>
+    Ok(RemoteAnswer { status: status, etag: copyBytes(etag)?, length: length, body: copyBytes(body)? });
+
+/// The part number a part's query names, `partNumber=<n>&…`.
+fn partOf(query: Slice<u8>) -> u64 {
+    var n: u64 = 0;
+    var at = "partNumber=".bytes().length;
+    while (at < query.length && query[at] >= '0' && query[at] <= '9') {
+        n = n * 10 + (query[at] - '0') as u64;
+        at += 1;
+    }
+    return n;
+}
+
+impl ReplicaRemote for FakeReplica {
+    async fn call(
+        borrow mut this,
+        client: borrow Client,
+        t: borrow ReplicationTarget,
+        method: Method,
+        path: Slice<u8>,
+        query: Slice<u8>,
+        extra: Slice<HeaderPair>,
+        body: borrow mut dyn BodySource,
+    ) -> Result<RemoteAnswer, AllocError> {
+        // The body read whole, as the shard's server would.
+        var bytes = Vector<u8>.create();
+        var buf = Vector<u8>.create();
+        buf.resize(65536, 0)?;
+        while (true) {
+            let n = match (await body.read(buf.viewMut())) {
+                Ok(n) => n,
+                Err(_) => { break; }
+            };
+            if (n == 0) { break; }
+            bytes.extend(buf.view()[0..n])?;
+        }
+        return match (method) {
+            Method.Head => {
+                this.note("HEAD")?;
+                match (this.there) {
+                    Some(n) => fakeAnswer(200, "".bytes(), Some(n), "".bytes()),
+                    null => fakeAnswer(404, "".bytes(), null, "".bytes()),
+                }
+            }
+            Method.Post => {
+                if (query == "uploads=".bytes()) {
+                    this.note("POST uploads")?;
+                    this.open = true;
+                    fakeAnswer(
+                        200,
+                        "".bytes(),
+                        null,
+                        "<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>".bytes(),
+                    )
+                } else {
+                    this.note("POST complete")?;
+                    if (this.completeStatus == 200 && findBytes(
+                        this.completeBody.view(),
+                        "<Error>".bytes(),
+                        0,
+                    ).isNull()) {
+                        this.open = false;
+                    }
+                    fakeAnswer(this.completeStatus, "".bytes(), null, this.completeBody.view())
+                }
+            }
+            Method.Put => {
+                if (startsWithBytes(query, "partNumber=".bytes())) {
+                    let part = partOf(query);
+                    var line = copyBytes("PUT part ".bytes())?;
+                    appendDecimal(mut line, part)?;
+                    this.asked.push(line)?;
+                    if (part == this.refusePart) {
+                        fakeAnswer(500, "".bytes(), null, "".bytes())
+                    } else {
+                        this.received.extend(bytes.view())?;
+                        fakeAnswer(200, "\"etag\"".bytes(), null, "".bytes())
+                    }
+                } else {
+                    this.note("PUT")?;
+                    this.received.extend(bytes.view())?;
+                    fakeAnswer(if (this.there.isSome()) 412 else 200, "\"etag\"".bytes(), null, "".bytes())
+                }
+            }
+            Method.Delete => {
+                this.note("DELETE")?;
+                this.open = false;
+                this.aborted = true;
+                fakeAnswer(204, "".bytes(), null, "".bytes())
+            }
+            _ => fakeAnswer(405, "".bytes(), null, "".bytes()),
+        };
+    }
+}
+
+/// A file of `size` bytes, each its index's low byte.
+fn fileBytes(size: usize) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let _ = out.resize(size, 0);
+    for (i in 0..size) { out[i] = truncate<u8>(i * 7); }
+    return out;
+}
+
+/// `fake` sent a file of `size` bytes; whether the copy took it as done.
+async fn sendTo(fake: borrow mut FakeReplica, size: usize) -> Result<bool, TestFailure> {
+    let client = Client.create(ClientOptions.defaults(), null)!;
+    let targets = parseReplicationTargets("dst http://127.0.0.1:9 key secret".bytes())!!;
+    var body = rewrittenBody(fileBytes(size));
+    return Ok(
+        await sendReplicaFile(
+            fake,
+            borrow client,
+            borrow targets[0],
+            "dst--table-s3".bytes(),
+            "data/f.parquet".bytes(),
+            size as u64,
+            mut body,
+        )!,
+    );
+}
+
+/// A large file's paths (ADR-0140 §1, ADR-0142 §3): sent as parts and completed; found there at its size, not sent
+/// again (the HEAD skip); another size there, refused; a refused part, or a completion refused, aborting the upload,
+/// so no parts are left; a completion answered 412 (there already), done, its upload aborted.
+@test
+async fn replicaFilePathsAgainstItsShard() -> Result<void, TestFailure> {
+    let size = (REPLICA_PART_BYTES * 2 + 1000) as usize;
+    // Sent in three parts, and completed.
+    var fake = FakeReplica.create();
+    Check.isTrue(await sendTo(mut fake, size)?, "sent in parts")?;
+    Check.isTrue(
+        fake.log().view() == "HEAD;POST uploads;PUT part 1;PUT part 2;PUT part 3;POST complete".bytes(),
+        "its requests",
+    )?;
+    Check.isTrue(fake.received.view() == fileBytes(size).view(), "its bytes, in order")?;
+    Check.isTrue(!fake.open && !fake.aborted, "completed, not aborted")?;
+    // Taken up again, the file there at its size: not sent again.
+    var skip = FakeReplica.create();
+    skip.there = Some(size as u64);
+    Check.isTrue(await sendTo(mut skip, size)?, "found there: done")?;
+    Check.isTrue(skip.log().view() == "HEAD".bytes() && skip.received.length == 0, "nothing sent again")?;
+    // Another size at its key: the copy fails, nothing sent.
+    var other = FakeReplica.create();
+    other.there = Some(size as u64 - 1);
+    Check.isTrue(!(await sendTo(mut other, size)?), "another size there: failed")?;
+    Check.isTrue(other.log().view() == "HEAD".bytes(), "nothing sent over it")?;
+    // A part refused: the upload aborted, no completion.
+    var refused = FakeReplica.create();
+    refused.refusePart = 2;
+    Check.isTrue(!(await sendTo(mut refused, size)?), "a part refused: failed")?;
+    Check.isTrue(
+        refused.log().view() == "HEAD;POST uploads;PUT part 1;PUT part 2;DELETE".bytes(),
+        "aborted after the refused part",
+    )?;
+    Check.isTrue(!refused.open && refused.aborted, "no upload left")?;
+    // A completion answered 200 with an error in its body: failed, aborted.
+    var errored = FakeReplica.create();
+    errored.completeBody = copyBytes("<Error><Code>InternalError</Code></Error>".bytes())!;
+    Check.isTrue(!(await sendTo(mut errored, size)?), "a completion's error: failed")?;
+    Check.isTrue(!errored.open && errored.aborted, "its upload aborted")?;
+    // A completion answered 412: the file is there already (a copy taken up again), done, its upload aborted.
+    var late = FakeReplica.create();
+    late.completeStatus = 412;
+    Check.isTrue(await sendTo(mut late, size)?, "412: done")?;
+    Check.isTrue(!late.open && late.aborted, "its upload not left")?;
+    // A file of one part or less: one PUT, and 412 is done.
+    var small = FakeReplica.create();
+    Check.isTrue(await sendTo(mut small, 1000)?, "a small file sent")?;
+    Check.isTrue(small.log().view() == "PUT".bytes() && small.received.view() == fileBytes(1000).view(), "one PUT")?;
+    var smallThere = FakeReplica.create();
+    smallThere.there = Some(1000);
+    Check.isTrue(await sendTo(mut smallThere, 1000)?, "a small file there: 412, done")?;
+    return Ok();
+}

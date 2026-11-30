@@ -272,6 +272,83 @@ async fn replicaCopied() -> Result<void, TestFailure> {
     return Ok();
 }
 
+/// One finish of a replica of `version` on its destination (the step a cluster's `_replica/finish` runs on its shard,
+/// ADR-0138 §4): its metadata location, null when refused.
+fn finishAt(s: borrow mut ObjectStore, id: Slice<u8>, version: i64, m: borrow Json) -> Vector<u8>? {
+    var failure = Vector<u8>.create();
+    let none = Vector<MasterKey>.create();
+    let noKeys = WarehouseKeys { sse: none.view(), kms: none.view() };
+    return replicaDestinationFinish(
+        s,
+        "dst".bytes(),
+        "compact".bytes(),
+        COMPACT_ID.bytes(),
+        "ns".bytes(),
+        "t".bytes(),
+        id,
+        version,
+        m,
+        borrow noKeys,
+        mut failure,
+    ).ok() ?? null;
+}
+
+/// Two copies' finishes raced (ADR-0142 §3, the M37 exit review's B6): whichever lands first, the replica ends at
+/// the later version of its source, and its record names that finish's metadata.
+fn finishesRacedStore(dir: Slice<u8>) -> Result<void, TestFailure> {
+    var s = ObjectStore.open(StringView.fromUtf8(dir) ?? "", storeConfig())!;
+    let byName = catalogKey(CATALOG_TABLES, "ns".bytes(), "t".bytes())!;
+    let first = readRecord(borrow s, "dst--table-s3".bytes(), byName.view())!!;
+    let id = copyBytes(jsonMemberText(borrow first.json, "id")!)!;
+    let base = jsonMemberI64(borrow first.json, "sourceVersion") ?? 0;
+    let m = readMetadataWith(
+        borrow s,
+        "dst--table-s3".bytes(),
+        jsonMemberText(borrow first.json, "metadataLocation")!,
+        borrow WarehouseKeys { sse: Vector<MasterKey>.create().view(), kms: Vector<MasterKey>.create().view() },
+    )!;
+    // The later first, then the earlier: the earlier refused.
+    let later = finishAt(
+        mut s,
+        id.view(),
+        base + 2,
+        borrow m,
+    ) ?? { return Err(TestFailure.create("the later refused")); };
+    Check.isTrue(finishAt(mut s, id.view(), base + 1, borrow m).isNull(), "the earlier, landing second, refused")?;
+    var r = readRecord(borrow s, "dst--table-s3".bytes(), byName.view())!!;
+    Check.isTrue(jsonMemberI64(borrow r.json, "sourceVersion") == Some(base + 2), "at the later version")?;
+    Check.isTrue(jsonMemberText(borrow r.json, "metadataLocation") == Some(later.view()), "the later's metadata")?;
+    // The earlier first, then the later: both taken, the later last.
+    Check.isTrue(finishAt(mut s, id.view(), base + 3, borrow m).isSome(), "the earlier, landing first, taken")?;
+    let last = finishAt(
+        mut s,
+        id.view(),
+        base + 4,
+        borrow m,
+    ) ?? { return Err(TestFailure.create("the later refused")); };
+    r = readRecord(borrow s, "dst--table-s3".bytes(), byName.view())!!;
+    Check.isTrue(jsonMemberI64(borrow r.json, "sourceVersion") == Some(base + 4), "at the later version again")?;
+    Check.isTrue(jsonMemberText(borrow r.json, "metadataLocation") == Some(last.view()), "its metadata")?;
+    return Ok();
+}
+
+@test
+async fn replicaFinishesRacedKeepTheLater() -> Result<void, TestFailure> {
+    let base = await Async.blocking(() => scratchDirectory("replica-finishes-raced"));
+    let d = base.view();
+    await Async.blocking(() => replicaSourceStore(d.bytes()))?;
+    let store = await Async.blocking(() => ObjectStore.open(d, storeConfig()))!;
+    {
+        let locked = AsyncMutex<ObjectStore>.create(store)!;
+        let shared = Arc<AsyncMutex<ObjectStore>>.create(locked)!;
+        let keys = await Async.blocking(() => noTableKeys())!;
+        await copyReplica(borrow shared, "compact".bytes(), COMPACT_ID.bytes(), "dst".bytes(), borrow keys)!;
+    }
+    await Async.blocking(() => finishesRacedStore(d.bytes()))?;
+    await Async.blocking(() => removeTree(d));
+    return Ok();
+}
+
 /// A tables call by path and query, its answer or error.
 fn tablesCall(
     s: borrow mut ObjectStore,

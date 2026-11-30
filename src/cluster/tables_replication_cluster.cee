@@ -101,8 +101,40 @@ fn replicaCopyHeaders(put: bool) -> Result<Vector<HeaderPair>, AllocError> {
     return Ok(out);
 }
 
-/// A replica's file PUT through the front: done when written (200) or already there (412).
-async fn putReplicaThroughFront(
+/// How a copy reaches its replica's files (ADR-0142 §3): one signed S3 request to `t`, through the node's front
+/// (`ThroughFront`), or a test's stand-in for the replica's shard.
+interface ReplicaRemote {
+    async fn call(
+        borrow mut this,
+        client: borrow Client,
+        t: borrow ReplicationTarget,
+        method: Method,
+        path: Slice<u8>,
+        query: Slice<u8>,
+        extra: Slice<HeaderPair>,
+        body: borrow mut dyn BodySource,
+    ) -> Result<RemoteAnswer, AllocError>;
+}
+
+/// The copy's requests as they go: through the node's front, by `remoteCall`.
+struct ThroughFront {}
+
+impl ReplicaRemote for ThroughFront {
+    async fn call(
+        borrow mut this,
+        client: borrow Client,
+        t: borrow ReplicationTarget,
+        method: Method,
+        path: Slice<u8>,
+        query: Slice<u8>,
+        extra: Slice<HeaderPair>,
+        body: borrow mut dyn BodySource,
+    ) -> Result<RemoteAnswer, AllocError> => await remoteCall(client, t, method, path, query, extra, body);
+}
+
+/// A replica's file PUT: done when written (200) or already there (412).
+async fn putReplicaRemote(
+    remote: borrow mut dyn ReplicaRemote,
     client: borrow Client,
     t: borrow ReplicationTarget,
     hidden: Slice<u8>,
@@ -112,7 +144,7 @@ async fn putReplicaThroughFront(
     var path = Vector<u8>.create();
     remotePath(hidden, key, mut path)?;
     let headers = replicaCopyHeaders(true)?;
-    let a = await remoteCall(client, t, Method.Put, path.view(), "".bytes(), headers.view(), body)?;
+    let a = await remote.call(client, t, Method.Put, path.view(), "".bytes(), headers.view(), body)?;
     return Ok(a.status == 200 || a.status == 412);
 }
 
@@ -120,6 +152,7 @@ async fn putReplicaThroughFront(
 /// of parts completed with `If-None-Match: *`. Done when written, or already there (412; or, for a large file, a HEAD
 /// finding it at its size). A part or a completion refused aborts the upload, so its parts are not left there.
 async fn sendReplicaFile(
+    remote: borrow mut dyn ReplicaRemote,
     client: borrow Client,
     t: borrow ReplicationTarget,
     hidden: Slice<u8>,
@@ -129,20 +162,20 @@ async fn sendReplicaFile(
 ) -> Result<bool, AllocError> {
     if (size <= REPLICA_PART_BYTES) {
         body.left = size;
-        return await putReplicaThroughFront(client, t, hidden, key, body);
+        return await putReplicaRemote(remote, client, t, hidden, key, body);
     }
     var path = Vector<u8>.create();
     remotePath(hidden, key, mut path)?;
     let plain = replicaCopyHeaders(false)?;
     // A copy taken up again: a large file already there is not sent again.
     var nothing = NoBody {};
-    let there = await remoteCall(client, t, Method.Head, path.view(), "".bytes(), plain.view(), mut nothing)?;
+    let there = await remote.call(client, t, Method.Head, path.view(), "".bytes(), plain.view(), mut nothing)?;
     if (there.status == 200 && there.length == Some(size)) { return Ok(true); }
     // Another file at its key, of another size: not replaced (its completion would be refused), so the copy fails
     // with its reason (the M37 exit review's L4).
     if (there.status == 200) { return Ok(false); }
     var none = NoBody {};
-    let created = await remoteCall(client, t, Method.Post, path.view(), "uploads=".bytes(), plain.view(), mut none)?;
+    let created = await remote.call(client, t, Method.Post, path.view(), "uploads=".bytes(), plain.view(), mut none)?;
     if (created.status != 200) { return Ok(false); }
     let uploadId = copyBytes(elementText(created.body.view(), "UploadId") ?? { return Ok(false); })?;
     var upload = copyBytes("uploadId=".bytes())?;
@@ -161,7 +194,7 @@ async fn sendReplicaFile(
         query.extend(text.view())?;
         query.push('&')?;
         query.extend(upload.view())?;
-        let a = await remoteCall(client, t, Method.Put, path.view(), query.view(), plain.view(), body)?;
+        let a = await remote.call(client, t, Method.Put, path.view(), query.view(), plain.view(), body)?;
         if (a.status != 200 || a.etag.length == 0) {
             ok = false;
             break;
@@ -180,14 +213,14 @@ async fn sendReplicaFile(
             Err(_) => { return Ok(false); }
         };
         let conditional = replicaCopyHeaders(true)?;
-        let done = await remoteCall(client, t, Method.Post, path.view(), upload.view(), conditional.view(), mut xml)?;
+        let done = await remote.call(client, t, Method.Post, path.view(), upload.view(), conditional.view(), mut xml)?;
         // A completion may answer 200 with an error in its body.
         if (done.status == 200 && findBytes(done.body.view(), "<Error>".bytes(), 0).isNull()) { return Ok(true); }
         // Already there (a copy taken up again): done, and this upload is not needed.
         ok = done.status == 412;
     }
     var none2 = NoBody {};
-    let _ = await remoteCall(client, t, Method.Delete, path.view(), upload.view(), plain.view(), mut none2)?;
+    let _ = await remote.call(client, t, Method.Delete, path.view(), upload.view(), plain.view(), mut none2)?;
     return Ok(ok);
 }
 
@@ -297,6 +330,7 @@ async fn copyReplicaOnCluster(
 ) -> Result<void, NodeFault> {
     let slot = borrow shared.slots[at];
     let tableKeys = TableKeys { sse: shared.replication.sseKeys.clone(), kms: shared.replication.kmsKeys.clone() };
+    var front = ThroughFront {};
     var started: ReplicaCopy? = null;
     {
         var guard = match (await slot.store.get().lock()) {
@@ -459,7 +493,7 @@ async fn copyReplicaOnCluster(
                 at: 0,
                 left: size,
             };
-            match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), size, mut body)) {
+            match (await sendReplicaFile(mut front, client, t, c.dstHidden.view(), key.view(), size, mut body)) {
                 Ok(true) => {
                     if (noteSent(mut sent, key.view(), size).isErr()) { return Err(NodeFault.OutOfMemory); }
                 }
@@ -473,7 +507,7 @@ async fn copyReplicaOnCluster(
         };
         let length = rewritten.length as u64;
         var body = rewrittenBody(rewritten);
-        match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), length, mut body)) {
+        match (await sendReplicaFile(mut front, client, t, c.dstHidden.view(), key.view(), length, mut body)) {
             Ok(true) => {
                 if (noteSent(mut sent, key.view(), length).isErr()) { return Err(NodeFault.OutOfMemory); }
                 if (noteRewritten(
@@ -523,7 +557,7 @@ async fn copyReplicaOnCluster(
             };
             let length = bytes.length as u64;
             var body = rewrittenBody(bytes);
-            match (await sendReplicaFile(client, t, c.dstHidden.view(), key.view(), length, mut body)) {
+            match (await sendReplicaFile(mut front, client, t, c.dstHidden.view(), key.view(), length, mut body)) {
                 Ok(true) => {
                     if (noteSent(mut sent, key.view(), length).isErr()) { return Err(NodeFault.OutOfMemory); }
                     if (!isList &&

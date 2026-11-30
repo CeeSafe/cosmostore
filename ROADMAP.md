@@ -6940,3 +6940,12 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **B7, traced:** a dropped `ClientResponse` closes its connection; 50 clients gone mid-answer leave node 1's open
   files where they were.
 - **The runbook** now covers the idle limit, the upgrade window (B1) and a role made through IAM (B4).
+
+### 30 Nov 2026: M38 slice 3, the copy's untested paths (ADR-0142 §3, M37's B6)
+
+- **Built:** `sendReplicaFile` reaches the replica's shard through `ReplicaRemote`. On a node that is `ThroughFront`;
+  the tests use a stand-in shard.
+- **Checked:**
+  - `replicaFilePathsAgainstItsShard`: parts sent, the HEAD skip, another size refused, a refused part aborting, a
+    completion's error and its 412, a small file (mutation-checked three times);
+  - `replicaFinishesRacedKeepTheLater`: two finishes in either order leave the later version (mutation-checked).

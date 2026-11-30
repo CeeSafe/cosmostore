@@ -104,6 +104,25 @@ a Glue Data Catalog.
      again;
    - **an upload aborted after a refused part:** no upload is left behind for the key;
    - **two finishes raced on a cluster:** the later commit's replica stays, whichever finish lands first.
+   - **As built** (slice 3):
+     - `sendReplicaFile` reaches the replica's shard through an interface, `ReplicaRemote`. On a node it is
+       `ThroughFront`, which calls `remoteCall` as before; the tests use a stand-in.
+     - **`replicaFilePathsAgainstItsShard`** checks seven cases:
+       - a large file sent in three parts and completed, its bytes in order;
+       - found there at its size: only the HEAD, nothing sent again;
+       - another size there: failed, nothing sent over it;
+       - a refused part: the upload aborted, no completion;
+       - a completion's error in a 200: failed, aborted;
+       - a completion answered 412: done, its upload aborted;
+       - a small file: one PUT, and 412 is done.
+
+       It is mutation-checked three times: without the HEAD skip, without the abort, and without the other-size
+       refusal, it fails.
+     - **`replicaFinishesRacedKeepTheLater`** checks the finish's step in both orders: the later version first and
+       then the earlier (the earlier is refused), and the earlier first and then the later (both are taken). Either
+       way the record ends at the later version and its metadata. Without the version guard it fails.
+     - **Not raced through a live cluster:** a shard runs its `_replica/finish` calls one at a time, under its store,
+       so the order of the calls is the race. The test drives both orders.
 4. **Kept, with reasons** (recorded in the exit review, and in the runbook where an operator meets them):
    - **B1, a mixed cluster's whole GETs past 64 MiB:** this goes once every node runs M37. Slice 2's CI run covers
      the case M37 fixed (a new node, an old leader).
