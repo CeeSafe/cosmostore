@@ -7168,3 +7168,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - under a load average past 40, a shard's leader can change mid-copy, which answers 503 for the client to try again
     (so before M41 too). The smoke's raw copies try again as a client does, and its kept-alive checks run last, after
     the extent counts their failed copy's orphans would change.
+
+### 1 Dec 2026: M41 slice 3, the exit review (`docs/m41-exit-review.md`)
+
+- **The review:** an independent agent, reading only, found one High, three Mediums and three Lows.
+- **Fixed:**
+  - H1: the front's keep-alive never ends on its own, so a client gone mid-copy no longer cancels the copy's routing
+    at its leader mid-commit;
+  - M1: a copy answered within the time is shown as any write's answer;
+  - M2: a failure after the 200 is logged as its code (`S3Fail.Answered`);
+  - M3: a routing failure after the 200 is an `<Error>` in the body;
+  - the review's missing tests: nothing written by a failed commit, a client gone mid-copy on `serve` and on a
+    cluster.
+- **Recorded:** B1 to B6.
+- **Checks:** 582 unit tests, the S3 smoke with PyIceberg (85), the cluster S3 smoke (249), the stream smokes.
+- **Waiting:** ADR-0148's acceptance and M41's close, the owner's.

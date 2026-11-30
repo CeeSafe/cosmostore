@@ -10,6 +10,8 @@ usage:
                                                             prints its status, `chunked` or `whole`, the spaces between
                                                             its XML declaration and its element, and that element's
                                                             name, or its error code (`Error:<Code>`)
+  s3_raw.py copy-abort   ENDPOINT BUCKET KEY SOURCE      a CopyObject whose client goes once its answer's head comes:
+                                                            prints that head's status
   s3_raw.py timed-get    ENDPOINT BUCKET KEY SECONDS OUT  a GET read to its end, or until the connection closes or
                                                             goes SECONDS without a byte: prints its status, the body's
                                                             bytes got and its content-length, and the seconds taken;
@@ -239,6 +241,27 @@ def copy_raw(endpoint, bucket, key, source, fields):
     return status, "chunked" if chunked else "whole", spaces, element
 
 
+def copy_abort(endpoint, bucket, key, source):
+    s, host = connect(endpoint)
+    s.settimeout(120)
+    path = f"/{bucket}/{urllib.parse.quote(key)}"
+    headers, *_ = authorize("PUT", host, path, {"x-amz-copy-source": source}, hashlib.sha256(b"").hexdigest())
+    s.sendall((f"PUT {path} HTTP/1.1\r\n" + "".join(f"{n}: {v}\r\n" for n, v in headers.items())
+               + "content-length: 0\r\n\r\n").encode())
+    data = b""
+    try:
+        while b"\r\n\r\n" not in data:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    except socket.timeout:
+        pass
+    s.close()
+    first = data.split(b"\r\n", 1)[0].split()
+    return int(first[1]) if len(first) > 1 else 0
+
+
 def presign(endpoint, method, bucket, key, seconds, subresource=None):
     access = os.environ["AWS_ACCESS_KEY_ID"]
     secret = os.environ["AWS_SECRET_ACCESS_KEY"]
@@ -318,6 +341,8 @@ def main():
     elif cmd == "express":
         status, text = express(*sys.argv[2:])
         print(status, text if status < 300 else "")
+    elif cmd == "copy-abort":
+        print(copy_abort(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
     elif cmd == "copy-raw":
         print(*copy_raw(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]))
     elif cmd == "timed-get":

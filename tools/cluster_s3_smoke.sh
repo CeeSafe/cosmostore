@@ -772,6 +772,13 @@ on 1 s3 cp kept100.bin s3://alpha/kept100 > /dev/null 2>&1
 copyraw() { local r=""; for t in 1 2 3; do r=$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-raw "$@"); case "$r" in *ServiceUnavailable*|503*) pause 2 ;; *) break ;; esac; done; echo "$r"; }
 check "a long copy between two shards answered 200, kept alive, then its result" "$(copyraw "http://127.0.0.1:$((BASE + 13))" beta kept alpha/kept100 | awk '{ print $1, $2, ($3 > 0) ? "spaces" : "none", $4 }')" "200 chunked spaces CopyObjectResult"
 check "a failure at its commit: an <Error> in its body" "$(copyraw "http://127.0.0.1:$((BASE + 13))" beta kept alpha/kept100 'if-none-match:*' | awk '{ print $1, $4 }')" "200 Error:PreconditionFailed"
+# Its client gone mid-copy: the copy runs to its end at its leader, never cut off mid-commit (the M41 exit review's H1),
+# so the shard takes its next writes at once.
+check "a client gone during a long copy: its answer's head came" "$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-abort "http://127.0.0.1:$((BASE + 13))" beta gone alpha/kept100)" 200
+pause 5
+for n in 1 2 3; do
+    check "and beta's shard takes the next write through node $n" "$(echo "next $n" | AWS_MAX_ATTEMPTS=1 on "$n" s3 cp - "s3://beta/next$n" > /dev/null 2>&1 && on "$n" s3 cp "s3://beta/next$n" - 2>&1)" "next $n"
+done
 
 echo "cluster s3 smoke: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

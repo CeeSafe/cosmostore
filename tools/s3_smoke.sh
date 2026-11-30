@@ -1126,17 +1126,23 @@ kept=$!
 sleep 1
 onk() { aws --no-cli-pager --endpoint-url "http://127.0.0.1:$keepport" "$@"; }
 onk s3api create-bucket --bucket keep > /dev/null 2>&1
-head -c $((40 << 20)) /dev/urandom > keep40.bin
+# 200 MiB, so a copy runs past the keep-alive's first space (100 ms) on a fast machine too.
+head -c $((200 << 20)) /dev/urandom > keep40.bin
 onk s3 cp keep40.bin s3://keep/src > /dev/null 2>&1
+head -c $((200 << 20)) /dev/urandom > keepother.bin
+onk s3 cp keepother.bin s3://keep/other > /dev/null 2>&1
 check "a long copy answered 200 at once, kept alive, then its result" "$(python3 -I "$here/s3_raw.py" copy-raw "http://127.0.0.1:$keepport" keep raw keep/src | awk '{ print $1, $2, ($3 > 0) ? "spaces" : "none", $4 }')" "200 chunked spaces CopyObjectResult"
 check "the CLI reads it" "$(onk s3api copy-object --bucket keep --key cli --copy-source keep/src --query CopyObjectResult.ETag --output text 2>&1)" "\"$(md5 -q keep40.bin 2>/dev/null || md5sum keep40.bin | cut -d' ' -f1)\""
 check "its bytes" "$(onk s3 cp s3://keep/cli keep40.got > /dev/null 2>&1; cmp -s keep40.got keep40.bin && echo same)" same
-check "a failure after the 200: an <Error> in its body" "$(python3 -I "$here/s3_raw.py" copy-raw "http://127.0.0.1:$keepport" keep cli keep/src 'if-none-match:*' | awk '{ print $1, $4 }')" "200 Error:PreconditionFailed"
+check "a failure after the 200: an <Error> in its body" "$(python3 -I "$here/s3_raw.py" copy-raw "http://127.0.0.1:$keepport" keep cli keep/other 'if-none-match:*' | awk '{ print $1, $4 }')" "200 Error:PreconditionFailed"
+check "nothing written by it" "$(onk s3api head-object --bucket keep --key cli --query ETag --output text 2>&1)" "\"$(md5 -q keep40.bin 2>/dev/null || md5sum keep40.bin | cut -d' ' -f1)\""
 check "the CLI reads that as PreconditionFailed" "$(code_k() { onk "$@" 2>&1 | sed -n 's/.*error occurred (\([A-Za-z]*\)).*/\1/p' | head -1; }; AWS_MAX_ATTEMPTS=1 code_k s3api copy-object --bucket keep --key cli --copy-source keep/src --if-none-match '*')" PreconditionFailed
 upload=$(onk s3api create-multipart-upload --bucket keep --key parts --query UploadId --output text 2>&1)
 petag=$(onk s3api upload-part-copy --bucket keep --key parts --upload-id "$upload" --part-number 1 --copy-source keep/src --query CopyPartResult.ETag --output text 2>&1)
 onk s3api complete-multipart-upload --bucket keep --key parts --upload-id "$upload" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$petag}]}" > /dev/null 2>&1
 check "a long UploadPartCopy, kept alive, completed" "$(onk s3 cp s3://keep/parts keep40.got > /dev/null 2>&1; cmp -s keep40.got keep40.bin && echo same)" same
+check "a client gone during a long copy: its answer's head came" "$(python3 -I "$here/s3_raw.py" copy-abort "http://127.0.0.1:$keepport" keep gone keep/src)" 200
+check "and the server takes the next write" "$(echo next | AWS_MAX_ATTEMPTS=1 onk s3 cp - s3://keep/next > /dev/null 2>&1 && onk s3 cp s3://keep/next - 2>&1)" next
 kill "$kept"
 wait "$kept" 2> /dev/null
 
