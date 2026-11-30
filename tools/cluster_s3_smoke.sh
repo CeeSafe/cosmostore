@@ -158,6 +158,11 @@ on 1 s3 cp big100.bin s3://alpha/big100 > /dev/null 2>&1
 on 2 s3 cp s3://alpha/big100 s3://beta/big100 > /dev/null 2>&1
 on 3 s3 cp s3://beta/big100 big100.got > /dev/null 2>&1
 check "100 MiB by the CLI's multipart copy, between two shards" "$(cmp -s big100.got big100.bin && echo same)" same
+# One copy is of 64 MiB at most on a cluster (the M39 exit review's H2): a shard takes one write at a time.
+check "one CopyObject of 100 MiB, between two shards: InvalidRequest" "$(code 1 s3api copy-object --bucket beta --key whole100 --copy-source alpha/big100)" InvalidRequest
+check "and within a bucket" "$(code 2 s3api copy-object --bucket alpha --key whole100 --copy-source alpha/big100)" InvalidRequest
+# A copy source sent wholly encoded is routed by its bucket decoded (the M39 exit review's M2).
+check "a copy source wholly URL-encoded" "$(python3 -I "$OLDPWD/tools/s3_raw.py" put-with "http://127.0.0.1:$((BASE + 13))" beta encoded '' x-amz-copy-source:alpha%2Fk%2Ftwo | cut -d' ' -f1) $(on 1 s3 cp s3://beta/encoded - 2>&1)" "200 small object two"
 check "aws s3 sync between two shards' buckets (k/one, k/two, k/copied)" "$(on 1 s3 sync s3://alpha/k s3://beta/synced > /dev/null 2>&1; on 2 s3 ls s3://beta/synced/ | wc -l | tr -d ' ')" 3
 printf 'sealed, copied' > sealed.txt
 on 1 s3api put-object --bucket alpha --key sse3 --body sealed.txt --server-side-encryption AES256 > /dev/null 2>&1

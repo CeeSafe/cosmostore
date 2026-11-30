@@ -11,8 +11,12 @@ import web_client;
 const COPY_READ_FIELD: StringView = "x-cosmo-copy-read";
 /// A copy whose source is another shard's bucket (ADR-0144 §3): set by the front.
 const COPY_REMOTE_FIELD: StringView = "x-cosmo-copy-remote";
-/// A copy read's answer: the source's facts.
+/// A copy read's answer: `1` when its body starts with the source's facts (a 4-byte little-endian length, then the
+/// facts), before the plaintext. In the body, since a source of many parts has more facts than a head may carry (the
+/// M39 exit review's H1).
 const COPY_INFO_FIELD: StringView = "x-cosmo-copy-info";
+/// The facts' length at most.
+const COPY_INFO_MAX: usize = 4194304;
 /// How long a copy read waits for its next bytes (ADR-0142 §2's limit, as the front's own).
 const COPY_READ_IDLE_MS: u64 = 30000;
 
@@ -49,6 +53,8 @@ async fn serveCopyRead(
     await authorizeSource(app, req, who, borrow src)?;
     let part = req.hasParam("partNumber") || req.hasParam("uploadId");
     var plan = await openSource(app, req, borrow src, part)?;
+    // A cluster's copy is of 64 MiB at most (the M39 exit review's H2): refused before anything is sent.
+    if (plan.size > CLUSTER_COPY_MAX) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
     // The source's tags, when the copy takes them: read as a copy within a shard reads them.
     let tagsReplaced = headerOf(req, "x-amz-tagging-directive") == Some("REPLACE".bytes());
     if (!part && !tagsReplaced) {
@@ -69,9 +75,14 @@ async fn serveCopyRead(
         plan.salt.view(),
     )?;
     let info = encodeCopyInfo(borrow plan.source, plan.size)?;
-    exchange.header(COPY_INFO_FIELD, info.view())?;
+    exchange.header(COPY_INFO_FIELD, "1".bytes())?;
     exchange.setStatus(Status.ok());
-    exchange.setContentLength(plan.size);
+    exchange.setContentLength(4 + info.length as u64 + plan.size);
+    var framed = Vector<u8>.create();
+    framed.resize(4, 0)?;
+    framed.viewMut().writeLE(0, truncate<u32>(info.length));
+    framed.extend(info.view())?;
+    await exchange.write(framed.view())?;
     var pipe = CopyPipe {
         opener: opener,
         sealer: null,
@@ -254,6 +265,8 @@ async fn openCopyRead(app: borrow S3App, req: borrow S3Request) -> Result<CopyRe
     options.firstByteMs = COPY_READ_IDLE_MS;
     options.totalMs = 0;
     options.retry = RetryPolicy.never();
+    // It carries the node's stamp: never sent on elsewhere.
+    options.maxRedirects = 0;
     let client = match (Client.create(options, null)) {
         Ok(c) => c,
         Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
@@ -311,12 +324,21 @@ async fn openCopyRead(app: borrow S3App, req: borrow S3Request) -> Result<CopyRe
     };
     var fields = HeaderBlock.create();
     if (response.fields(mut fields).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
-    var infoText = Vector<u8>.create();
+    var framed = false;
     for (i in 0..fields.count()) {
-        if (Ascii.equalsIgnoringCase(fields.name(i), COPY_INFO_FIELD)) { infoText.extend(fields.value(i))?; }
+        if (Ascii.equalsIgnoringCase(fields.name(i), COPY_INFO_FIELD)) { framed = true; }
     }
-    if (response.status() == 200 && infoText.length > 0) {
+    if (response.status() == 200 && framed) {
+        // The facts, before the plaintext.
+        let size = match (await readCopyBytes(mut response, 4)?) {
+            Some(b) => b.view().readLE<u32>(0) as usize,
+            null => { return Err(S3Fail.Code(S3Code.InternalError)); }
+        };
+        if (size > COPY_INFO_MAX) { return Err(S3Fail.Code(S3Code.InternalError)); }
+        let infoText = await readCopyBytes(mut response, size)? ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
         let read = decodeCopyInfo(infoText.view())? ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
+        // Never more than a cluster's copy, whatever the source's shard said.
+        if (read.size > CLUSTER_COPY_MAX) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
         return Ok(CopyRead {
             info: read.info,
             size: read.size,
@@ -328,6 +350,28 @@ async fn openCopyRead(app: borrow S3App, req: borrow S3Request) -> Result<CopyRe
     let _ = await response.readToEnd(mut body, 65536);
     await client.shutdown();
     return Err(S3Fail.Code(copyReadCode(response.status(), body.view())));
+}
+
+/// `n` bytes of a copy read's body, each read waiting at most its idle limit; null when it ends first.
+async fn readCopyBytes(r: borrow mut ClientResponse, n: usize) -> Result<Vector<u8>?, AllocError> {
+    var out = Vector<u8>.create();
+    out.resize(n, 0)?;
+    var at = 0usize;
+    while (at < n) {
+        let read: Result<usize, u8> = await Async.timeout(COPY_READ_IDLE_MS, 1u8, async () => {
+            return match (await r.read(mut out.viewMut()[at..n])) {
+                Ok(g) => Ok(g),
+                Err(_) => Err(0u8),
+            };
+        });
+        let got = match (read) {
+            Ok(g) => g,
+            Err(_) => { return Ok(null); }
+        };
+        if (got == 0) { return Ok(null); }
+        at += got;
+    }
+    return Ok(Some(out));
 }
 
 /// The error a copy read's answer names (`<Code>…</Code>`), among those a source's read gives; else by its status.

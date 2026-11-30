@@ -7027,3 +7027,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Measured** (200 MiB, three nodes on one machine): one CopyObject took 37.5 s within a bucket, which the old 30 s
   wait would have cut, and 26 to 42 s between two shards; the CLI's multipart copy took 8.4 s either way. A copy's
   writes are slow on a cluster, within a shard as across two; that was so before M39.
+
+### 30 Nov 2026: M39 slice 3, the exit review (`docs/m39-exit-review.md`)
+
+- **The review:** an independent agent, reading only, found two Highs, two Mediums and six Lows. It found no way past
+  the stamp and no loop.
+- **Fixed:**
+  - H1: a source's facts go at the start of a copy read's body, not its head, which a source of many parts
+    overflowed;
+  - H2 and M1: a copy holds its shard's write gate while it runs. The owner chose a cap ("Cap at 64 MiB"): one copy
+    is of 64 MiB at most on a cluster, larger by multipart copy, and the front waits 2 minutes for a copy;
+  - M2: the front decodes a copy source before choosing its shard;
+  - L5: the copy read's client follows no redirect.
+- **Recorded:** B1 to B9, first a copy's data written outside the gate, which would lift the cap.
+- **Checks:** 580 unit tests, the S3 smoke with PyIceberg (85), the cluster S3 smoke (239), the stream smokes.
+- **Waiting:** ADR-0144's acceptance and M39's close, the owner's.

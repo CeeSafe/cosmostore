@@ -90,7 +90,8 @@
    - **UploadPartCopy** goes the same way, with its range applied at the source.
    - **The S3 server gets the node's front as a target** (`S3App.front`: its URL and the cluster's secret, as
      `selfTarget` has them), on a cluster only.
-4. **A copy's answer is waited for longer** (slice 2): the front waits up to 15 minutes for a CopyObject's or an
+4. **A copy's answer is waited for longer** (slice 2; 2 minutes since the exit review, with copies capped at 64 MiB
+   on a cluster): the front waits up to 15 minutes for a CopyObject's or an
    UploadPartCopy's answer (`FRONT_COPY_MS`), within a shard or across two. Its 30 s cut short any copy that took
    longer: a copy answers only when it is done, and a 5 GiB copy can take minutes.
 5. **What a client sees when it fails:**
@@ -131,6 +132,18 @@
        between two shards depending on the node. The CLI's multipart copy took 8.4 s either way.
        - A copy within a bucket past the old 30 s wait now completes.
        - A copy writes far slower than a GET reads (1.3 s), within a shard or across two: that was so before M39.
+   - **Changed after the exit review** (the owner: "Cap at 64 MiB", asked how M39 should handle a copy holding its
+     shard's write gate):
+     - **A copy holds its destination shard's one-write-at-a-time gate for as long as it runs** (`leadWrite`). So a
+       single CopyObject of up to 5 GiB, waited for 15 minutes, would stall every other write to that shard for
+       minutes. A write queued behind it could time out, then land twice when its client tried again.
+     - **On a cluster, one CopyObject or UploadPartCopy copies at most 64 MiB** (`CLUSTER_COPY_MAX`), as a request's
+       body is bounded there. Larger, it is InvalidRequest: refused at the source's shard before anything is sent,
+       and checked again at the destination.
+     - **A larger object is copied as an upload's parts**, as `aws s3 cp`, `aws s3 sync` and the SDKs' managed copies
+       send it, of any size.
+     - **The front waits 2 minutes for a copy's answer** (`FRONT_COPY_MS`), not 15.
+     - **Recorded:** a copy's data written outside the gate, its commit only under it, would lift the cap.
 7. **Slice 3: the exit review,** by an independent agent reading only, with its fixes; `docs/m39-exit-review.md`.
 
 ## For the owner to decide
