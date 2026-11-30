@@ -1,6 +1,9 @@
 # ADR-0143: M39, after M38 (proposed)
 
-**Status:** proposed, 30 Nov 2026, after M38 was closed (the owner: "Go ahead start M39").
+**Status:** decided, 30 Nov 2026. The owner chose A, copies between buckets of two shards ("Go ahead with A"); its
+design is ADR-0144.
+
+Proposed the same day, after M38 was closed (the owner: "Go ahead start M39").
 
 ## Context
 

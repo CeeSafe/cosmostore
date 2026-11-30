@@ -6989,3 +6989,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - D: a Glue Data Catalog, the first half of migrations.
 - **Recommended:** A. On a cluster most copies between two buckets fail today, `aws s3 sync` between buckets among
   them. Waiting for the owner's choice.
+
+### 30 Nov 2026: M39 decided: cross-shard copies (ADR-0143 A); ADR-0144 proposed
+
+- **The owner:** "Go ahead with A".
+- **ADR-0144:**
+  - the destination's shard runs the copy, and reads the source through its node's front as a *copy read*: the
+    client's own signed request, stamped, routed by the copy source's bucket;
+  - the source's shard authenticates and authorizes it as the client's GET of the source, and streams the plaintext
+    back;
+  - the front waits 15 minutes for a copy's answer.
+- **Slices:** 1, the copy read; 2, the copy at the destination and the front's routing; 3, the exit review.
+- **Waiting:** the owner's word on the design's defaults.
