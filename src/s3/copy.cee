@@ -4,6 +4,7 @@
 import web_core;
 import web_http;
 import web_server;
+import web_client;
 
 /// `x-amz-copy-source`: `bucket/key` or `/bucket/key`, URL-encoded, with an optional `?versionId=` naming the
 /// version to copy (ADR-0041).
@@ -104,6 +105,21 @@ struct CopyPlan {
     salt: Vector<u8>;
     /// UploadPartCopy into a sealed upload: the upload's envelope; empty otherwise.
     uploadEnvelope: Vector<u8>;
+    /// A source on another shard (ADR-0144 §3): its plaintext, as its copy read streams it; `reader` is then null.
+    stream: CopyStream?;
+}
+
+/// The source's side of a copy, decided under the store that holds it (ADR-0144 §2): its head, met conditions and
+/// restore state, the range read (a part's), and a reader pinning its extents.
+struct SourcePlan {
+    source: ObjectInfo;
+    reader: ObjectReader?;
+    /// The range's first byte, and its length.
+    start: u64;
+    size: u64;
+    sourceEnvelope: Vector<u8>;
+    sse: SseRange?;
+    salt: Vector<u8>;
 }
 
 /// A finished copy and its checksum, raw.
@@ -113,15 +129,14 @@ struct CopyResult {
     checksum: Vector<u8>;
 }
 
-/// Under the lock: the source exists and meets its conditions, the range is in it, the size is admitted at the
-/// destination (whose bucket, or upload, exists), and a reader that pins the source's extents.
-fn planCopy(
+/// Under the source's store: the source exists and meets its conditions, it is readable now, a part's range is in
+/// it, and a reader that pins its extents.
+fn planSource(
     store: borrow mut ObjectStore,
     req: borrow S3Request,
     src: borrow CopySource,
-    target: CopyTarget,
-    uploadId: [u8; 16],
-) -> Result<CopyPlan, S3Fail> {
+    part: bool,
+) -> Result<SourcePlan, S3Fail> {
     let info = match (store.headObjectOf(src.bucket.view(), src.key.view(), src.versionId)) {
         Ok(i) => i,
         Err(e) => { return Err(storeFail(e, src.key.length)); }
@@ -134,40 +149,22 @@ fn planCopy(
     if (!readableNow(info.metadata.view(), Clock.unixMillis())) { return Err(S3Fail.Code(S3Code.InvalidObjectState)); }
     var start: u64 = 0;
     var end = info.size;
-    match (target) {
-        CopyTarget.Part(_) => {
-            match (headerOf(req, "x-amz-copy-source-range")) {
-                Some(t) => {
-                    match (parseCopyRange(t, info.size)) {
-                        Ok(r) => {
-                            start = r.from;
-                            end = r.to;
-                        }
-                        Err(code) => { return Err(S3Fail.Code(code)); }
+    if (part) {
+        match (headerOf(req, "x-amz-copy-source-range")) {
+            Some(t) => {
+                match (parseCopyRange(t, info.size)) {
+                    Ok(r) => {
+                        start = r.from;
+                        end = r.to;
                     }
+                    Err(code) => { return Err(S3Fail.Code(code)); }
                 }
-                null => {}
             }
+            null => {}
         }
-        CopyTarget.Object => {}
     }
     let size = end - start;
     if (size > MAX_PUT_BYTES) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
-    let bucket = req.bucket.view();
-    let key = req.key.view();
-    var uploadEnvelope = Vector<u8>.create();
-    match (target) {
-        CopyTarget.Part(_) => { uploadEnvelope = store.uploadEnvelope(uploadId)?; }
-        CopyTarget.Object => {}
-    }
-    let made = match (target) {
-        CopyTarget.Object => beginPut(store, bucket, size),
-        CopyTarget.Part(number) => beginPart(store, bucket, key, uploadId, number, size),
-    };
-    let writer = match (made) {
-        Ok(w) => w,
-        Err(e) => { return Err(storeFail(e, key.length)); }
-    };
     let extras = match (decodeExtras(info.extras.view())) {
         Ok(e) => e,
         Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
@@ -220,6 +217,52 @@ fn planCopy(
             Err(e) => { return Err(storeFail(e, src.key.length)); }
         };
     }
+    return Ok(SourcePlan {
+        source: info,
+        reader: reader,
+        start: start,
+        size: size,
+        sourceEnvelope: sourceEnvelope,
+        sse: sse,
+        salt: salt,
+    });
+}
+
+/// The destination's side of a copy of `size` bytes from a source whose head is `info`, under its store: the
+/// destination's admission (its bucket, or upload, exists), its writer, and the checksum's algorithm.
+struct DestinationPlan {
+    writer: ObjectWriter;
+    algorithm: ChecksumAlgorithm;
+    uploadEnvelope: Vector<u8>;
+}
+
+fn planDestination(
+    store: borrow mut ObjectStore,
+    req: borrow S3Request,
+    info: borrow ObjectInfo,
+    size: u64,
+    target: CopyTarget,
+    uploadId: [u8; 16],
+) -> Result<DestinationPlan, S3Fail> {
+    let bucket = req.bucket.view();
+    let key = req.key.view();
+    var uploadEnvelope = Vector<u8>.create();
+    match (target) {
+        CopyTarget.Part(_) => { uploadEnvelope = store.uploadEnvelope(uploadId)?; }
+        CopyTarget.Object => {}
+    }
+    let made = match (target) {
+        CopyTarget.Object => beginPut(store, bucket, size),
+        CopyTarget.Part(number) => beginPart(store, bucket, key, uploadId, number, size),
+    };
+    let writer = match (made) {
+        Ok(w) => w,
+        Err(e) => { return Err(storeFail(e, key.length)); }
+    };
+    let extras = match (decodeExtras(info.extras.view())) {
+        Ok(e) => e,
+        Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+    };
     // A part takes its upload's algorithm. An object takes the one the request names, else the source's (if it is one
     // part), else CRC64NVME, as S3 does.
     var algorithm = ChecksumAlgorithm.Crc64Nvme;
@@ -244,16 +287,35 @@ fn planCopy(
             }
         }
     }
+    return Ok(DestinationPlan { writer: writer, algorithm: algorithm, uploadEnvelope: uploadEnvelope });
+}
+
+/// Under the lock: the source exists and meets its conditions, the range is in it, the size is admitted at the
+/// destination (whose bucket, or upload, exists), and a reader that pins the source's extents.
+fn planCopy(
+    store: borrow mut ObjectStore,
+    req: borrow S3Request,
+    src: borrow CopySource,
+    target: CopyTarget,
+    uploadId: [u8; 16],
+) -> Result<CopyPlan, S3Fail> {
+    let part = match (target) {
+        CopyTarget.Part(_) => true,
+        CopyTarget.Object => false,
+    };
+    let s = planSource(store, req, src, part)?;
+    let d = planDestination(store, req, borrow s.source, s.size, target, uploadId)?;
     return Ok(CopyPlan {
-        source: info,
-        reader: reader,
-        writer: writer,
-        size: size,
-        algorithm: algorithm,
-        sourceEnvelope: sourceEnvelope,
-        sse: sse,
-        salt: salt,
-        uploadEnvelope: uploadEnvelope,
+        source: s.source,
+        reader: s.reader,
+        writer: d.writer,
+        size: s.size,
+        algorithm: d.algorithm,
+        sourceEnvelope: s.sourceEnvelope,
+        sse: s.sse,
+        salt: s.salt,
+        uploadEnvelope: d.uploadEnvelope,
+        stream: null,
     });
 }
 
@@ -288,24 +350,35 @@ async fn sourceOpener(
     app: borrow S3App,
     req: borrow S3Request,
     plan: borrow CopyPlan,
+) -> Result<SseStream?, S3Fail> =>
+    await sourceOpenerOf(app, req, borrow plan.source, plan.sourceEnvelope.view(), borrow plan.sse, plan.salt.view());
+
+/// `sourceOpener` from a source's head, envelope, sealed range and first part's salt.
+async fn sourceOpenerOf(
+    app: borrow S3App,
+    req: borrow S3Request,
+    source: borrow ObjectInfo,
+    sourceEnvelope: Slice<u8>,
+    sse: borrow (SseRange?),
+    salt: Slice<u8>,
 ) -> Result<SseStream?, S3Fail> {
     let key = sseCustomerKeyOf(req, true)?;
-    if (plan.sourceEnvelope.length == 0) {
+    if (sourceEnvelope.length == 0) {
         if (key.isSome()) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
         return Ok(null);
     }
-    var dataKey = await sealedDataKey(app, plan.sourceEnvelope.view(), key)?;
+    var dataKey = await sealedDataKey(app, sourceEnvelope, key)?;
     var opener: SseStream? = null;
-    match (plan.sse.asBorrow()) {
+    match (sse) {
         Some(r) => {
-            opener = if (plan.source.parts == 0) {
-                SseStream.single(borrow dataKey, plan.source.size, r.chunk)
+            opener = if (source.parts == 0) {
+                SseStream.single(borrow dataKey, source.size, r.chunk)
             } else {
-                let sizes = match (decodeExtras(plan.source.extras.view())) {
+                let sizes = match (decodeExtras(source.extras.view())) {
                     Ok(e) => e.partSizes,
                     Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
                 };
-                SseStream.multipart(borrow dataKey, sizes.view()[r.part..], r.chunk, plan.salt.view())?
+                SseStream.multipart(borrow dataKey, sizes.view()[r.part..], r.chunk, salt)?
             };
             if (opener.isNull()) { return Err(S3Fail.Code(S3Code.InternalError)); }
         }
@@ -321,6 +394,18 @@ fn copyStep(
     reader: borrow mut ObjectReader,
     writer: borrow mut ObjectWriter,
     sum: borrow mut RunningChecksum,
+    pipe: borrow mut CopyPipe,
+    buf: SliceMut<u8>,
+) -> Result<usize, StoreError> {
+    let n = openStep(reader, pipe, buf)?;
+    if (n > 0) { writePlain(writer, sum, pipe)?; }
+    return Ok(n);
+}
+
+/// The source's next piece, on a worker thread: read, opened if it is sealed, and cut to the range, into
+/// `pipe.plain`; 0 at the end (ADR-0144 §2: a copy read sends what this gives).
+fn openStep(
+    reader: borrow mut ObjectReader,
     pipe: borrow mut CopyPipe,
     buf: SliceMut<u8>,
 ) -> Result<usize, StoreError> {
@@ -352,6 +437,15 @@ fn copyStep(
     }
     let length = pipe.plain.length as u64;
     pipe.left -= if (length > pipe.left) pipe.left else length;
+    return Ok(n);
+}
+
+/// `pipe.plain` hashed, sealed if the destination is, and written to it.
+fn writePlain(
+    writer: borrow mut ObjectWriter,
+    sum: borrow mut RunningChecksum,
+    pipe: borrow mut CopyPipe,
+) -> Result<void, StoreError> {
     sum.update(pipe.plain.view());
     pipe.md5.update(pipe.plain.view());
     match (pipe.sealer.asBorrowMut()) {
@@ -362,7 +456,22 @@ fn copyStep(
         }
         null => { sio(writer.write(pipe.plain.view()))?; }
     }
-    return Ok(n);
+    return Ok();
+}
+
+/// A piece of a copy read's plaintext, as `pipe.plain`, on a worker thread: hashed, sealed and written. Fails when it
+/// would go past the size the copy read said (ADR-0144 §3).
+fn writeIncoming(
+    writer: borrow mut ObjectWriter,
+    sum: borrow mut RunningChecksum,
+    pipe: borrow mut CopyPipe,
+    piece: Slice<u8>,
+) -> Result<void, StoreError> {
+    if (piece.length as u64 > pipe.left) { return Err(StoreError.DataCorrupt); }
+    pipe.plain.clear();
+    pipe.plain.extend(piece)?;
+    pipe.left -= piece.length as u64;
+    return writePlain(writer, sum, pipe);
 }
 
 /// The destination's last chunk, on a worker thread, and the writer finished.
@@ -398,6 +507,36 @@ async fn runCopy(plan: CopyPlan, opener: SseStream?, sealer: SseSealer?) -> Resu
         sealed: Vector<u8>.create(),
         md5: Md5.create(),
     };
+    // A source on another shard: its plaintext as its copy read streams it, each read waiting at most its idle limit.
+    match (p.stream.asBorrowMut()) {
+        Some(st) => {
+            var buf = Vector<u8>.create();
+            buf.resize(262144, 0)?;
+            while (true) {
+                let read: Result<usize, u8> = await Async.timeout(st.idleMs, 1u8, async () => {
+                    return match (await st.response.read(buf.viewMut())) {
+                        Ok(n) => Ok(n),
+                        Err(_) => Err(0u8),
+                    };
+                });
+                let n = match (read) {
+                    Ok(n) => n,
+                    Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+                };
+                if (n == 0) { break; }
+                let piece = buf.view()[0..n];
+                match (await Async.blocking(() => writeIncoming(mut writer, mut sum, mut pipe, piece))) {
+                    Ok() => {}
+                    Err(e) => { return Err(storeFail(e, 0)); }
+                }
+            }
+            // Short of the size its copy read said: the copy fails, nothing committed.
+            if (pipe.left != 0) { return Err(S3Fail.Code(S3Code.InternalError)); }
+            let _ = await st.response.finish(borrow st.client);
+            await st.client.shutdown();
+        }
+        null => {}
+    }
     match (p.reader.asBorrowMut()) {
         Some(reader) => {
             var buf = Vector<u8>.create();
@@ -514,15 +653,25 @@ async fn copyObject(
     if (!replace && !resealing && classAsked.length == 0 && ontoItself) {
         return Err(S3Fail.Code(S3Code.InvalidRequest));
     }
-    await authorizeSource(app, req, who, borrow src)?;
-    let plan = await openCopy(app, req, borrow src, CopyTarget.Object, [0u8; 16])?;
+    // A source on another shard (ADR-0144 §3) is authorized by its own shard, in its copy read, as the client's.
+    let remote = copyIsRemote(app, req);
+    var planned: CopyPlan? = null;
+    if (remote) {
+        planned = Some(await openRemoteCopy(app, req, CopyTarget.Object, [0u8; 16])?);
+    } else {
+        await authorizeSource(app, req, who, borrow src)?;
+        planned = Some(await openCopy(app, req, borrow src, CopyTarget.Object, [0u8; 16])?);
+    }
+    let plan = planned ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
     // Onto itself with only a class named: that class must not be the one it has (the M12 exit review's B4).
     if (!replace && !resealing && ontoItself) {
         let present = storageClassIn(plan.source.metadata.view())?;
         let wanted = if (classStored) classAsked else "".bytes();
         if (present.view() == wanted) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
     }
-    let opener = await sourceOpener(app, req, borrow plan)?;
+    // A copy read's bytes come opened.
+    var opener: SseStream? = null;
+    if (!remote) { opener = await sourceOpener(app, req, borrow plan)?; }
     // A copy into an encrypted table's warehouse: its table's, or refused when it asks for another (ADR-0126 §4).
     let tableSse = await tableWriteSse(app, req.bucket.bytes(), req.key.bytes(), borrow fields)?;
     let asked = match (tableSse) {
@@ -577,7 +726,8 @@ async fn copyObject(
     // The source's tags, copied: reading them and writing them are calls of their own, as on AWS (the M11 second
     // reading's #5). Tags the request gives were authorized with its other fields.
     if (!tagsReplaced && tags.length > 0) {
-        await authorize(app, req, who, "s3:GetObjectTagging", src.bucket.view(), src.key.bytes())?;
+        // A source on another shard: its copy read authorized reading them (ADR-0144 §2).
+        if (!remote) { await authorize(app, req, who, "s3:GetObjectTagging", src.bucket.view(), src.key.bytes())?; }
         await authorize(app, req, who, "s3:PutObjectTagging", req.bucket.view(), req.key.view().bytes())?;
     }
     // A directory bucket holds no tags: a copy that would give it some is NotImplemented, as S3 answers (ADR-0080 §6).
@@ -635,10 +785,18 @@ async fn uploadPartCopy(
     let number = partNumberOf(req)?;
     let id = uploadIdOf(req)?;
     let src = copySourceOf(req)?;
-    await authorizeSource(app, req, who, borrow src)?;
-    let plan = await openCopy(app, req, borrow src, CopyTarget.Part(number), id)?;
+    let remote = copyIsRemote(app, req);
+    var planned: CopyPlan? = null;
+    if (remote) {
+        planned = Some(await openRemoteCopy(app, req, CopyTarget.Part(number), id)?);
+    } else {
+        await authorizeSource(app, req, who, borrow src)?;
+        planned = Some(await openCopy(app, req, borrow src, CopyTarget.Part(number), id)?);
+    }
+    let plan = planned ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
     if (plan.source.versioned) { versionHeader(exchange, "x-amz-copy-source-version-id", plan.source.versionId)?; }
-    let opener = await sourceOpener(app, req, borrow plan)?;
+    var opener: SseStream? = null;
+    if (!remote) { opener = await sourceOpener(app, req, borrow plan)?; }
     // Into a sealed upload, the part is sealed as UploadPart seals one: under the key of a salt of its own
     // (ADR-0046 §2); an SSE-C upload's key comes with the request.
     let customer = sseCustomerKeyOf(req, false)?;

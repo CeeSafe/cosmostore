@@ -69,7 +69,8 @@ recommended"), asked for by the owner ("Yes. Go ahead", after item 3); built (sl
   S3 server answers once its records are persisted, and the front holds that answer until they are applied.
 - **A copy between buckets of two shards** (`x-amz-copy-source` naming another shard's bucket) is refused by the
   front with NotImplemented: the copy runs on the destination's store, which does not hold the source. Copies within
-  a shard work. A cross-shard copy (the front reading the source as the client) is later work.
+  a shard work. A cross-shard copy (the front reading the source as the client) is later work. (Done in M39,
+  ADR-0144: the destination's shard reads the source through its node's front, as the client.)
 - **Found on the way:** CeeSafe.Web's `Ascii.equalsIgnoringCase(a, lower)` wants its second argument lower case; with
   `"PUT"` every write was taken for a read, answered without being proposed, and so never replicated. Methods are
   compared as parsed `Method`s now. A HEAD's relayed answer keeps its Content-Length (`setContentLength` and an empty

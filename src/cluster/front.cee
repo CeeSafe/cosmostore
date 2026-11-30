@@ -183,6 +183,7 @@ fn clusterS3App(
     credentials: Arc<CredentialSets>,
     sts: borrow NodeS3Setup,
     asked: Arc<AsyncMutex<Vector<AskedRun>>>,
+    secret: Slice<u8>,
 ) -> Result<S3App, AllocError> {
     let roles = match (borrow sts.roleSets) {
         Some(r) => r.clone(),
@@ -237,6 +238,15 @@ fn clusterS3App(
         replicationTargets: replicationListOf(sts)?,
         rates: RateLimiter.create(0, 0)?,
         cluster: true,
+        // Its node's front, for a copy's read of a source on another shard (ADR-0144 §3).
+        front: Some(ReplicationTarget {
+            id: copyBytes("self".bytes())?,
+            url: copyBytes(sts.frontUrl.view())?,
+            accessKey: Vector<u8>.create(),
+            secret: Vector<u8>.create(),
+            region: copyBytes("us-east-1".bytes())?,
+            internalKey: copyBytes(secret)?,
+        }),
     });
 }
 
@@ -291,9 +301,25 @@ async fn frontPause(ms: u64) -> bool {
     return (await Timer.sleep(ms)).isOk();
 }
 
-fn frontClient() -> Client? {
+fn frontClient() -> Client? => frontClientWithin(30000);
+
+/// How long the front waits for a copy's answer (ADR-0144 §4): a copy answers only when it is done, and a 5 GiB one
+/// can take minutes.
+const FRONT_COPY_MS: u64 = 900000;
+
+/// How long the front waits for `raw`'s whole answer: a copy's `FRONT_COPY_MS`, else 30 s.
+fn answerWaitOf(raw: borrow RawMessage) -> u64 {
+    for (i in 0..raw.names.length) {
+        if (Ascii.equalsIgnoringCase(raw.names[i].view(), "x-amz-copy-source")) { return FRONT_COPY_MS; }
+    }
+    return 30000;
+}
+
+fn frontClientWithin(totalMs: u64) -> Client? {
     var options = ClientOptions.defaults();
-    options.totalMs = 30000;
+    options.totalMs = totalMs;
+    // A copy's first byte is its answer, at its end (ADR-0144 §4).
+    if (totalMs > options.firstByteMs) { options.firstByteMs = totalMs; }
     options.retry = RetryPolicy.never();
     return match (Client.create(options, null)) {
         Ok(c) => Some(c),
@@ -331,8 +357,18 @@ async fn exchangeRaw(
     raw: borrow RawMessage,
     signedPath: StringView?,
     body: Slice<u8>,
+) -> Result<RawMessage, NodeFault> => await exchangeRawWithin(shared, url, raw, signedPath, body, 30000);
+
+/// `exchangeRaw`, waiting at most `totalMs` for the whole answer.
+async fn exchangeRawWithin(
+    shared: borrow NodeShared,
+    url: StringView,
+    raw: borrow RawMessage,
+    signedPath: StringView?,
+    body: Slice<u8>,
+    totalMs: u64,
 ) -> Result<RawMessage, NodeFault> {
-    var s = await openRaw(shared, url, raw, signedPath, body, false)?;
+    var s = await openRaw(shared, url, raw, signedPath, body, false, totalMs)?;
     if ((await s.response.readToEnd(mut s.head.body, FRONT_MAX_BODY)).isErr()) { return Err(NodeFault.Net); }
     let _ = await s.response.finish(borrow s.client);
     await s.client.shutdown();
@@ -348,8 +384,9 @@ async fn openRaw(
     signedPath: StringView?,
     body: Slice<u8>,
     streamed: bool,
+    totalMs: u64,
 ) -> Result<ShardStream, NodeFault> {
-    let made = if (streamed) streamClient(shared.streamIdleMs) else frontClient();
+    let made = if (streamed) streamClient(shared.streamIdleMs) else frontClientWithin(totalMs);
     let client = match (made) {
         Some(c) => c,
         null => { return Err(NodeFault.OutOfMemory); }
@@ -566,7 +603,7 @@ async fn leadWrite(shared: borrow NodeShared, at: usize, raw: borrow RawMessage)
         }
         null => {}
     }
-    let response = await exchangeRaw(shared, slot.s3url.view(), raw, null, raw.body.view())?;
+    let response = await exchangeRawWithin(shared, slot.s3url.view(), raw, null, raw.body.view(), answerWaitOf(raw))?;
     // The extents the write staged, on a majority before its entries are proposed (ADR-0061 §1).
     if (!(await pushExtents(shared, slot)?)) {
         await abandonStaged(slot);
@@ -992,7 +1029,14 @@ async fn routeRequest(shared: borrow NodeShared, shard: u32, raw: borrow RawMess
                         return Err(NodeFault.OutOfMemory);
                     }
                     let empty = RawMessage.empty();
-                    match (await exchangeRaw(shared, url.view(), borrow empty, Some("/s3"), body.view())) {
+                    match (await exchangeRawWithin(
+                        shared,
+                        url.view(),
+                        borrow empty,
+                        Some("/s3"),
+                        body.view(),
+                        answerWaitOf(raw),
+                    )) {
                         Ok(reply) => {
                             if (reply.status == 200) {
                                 match (decodeRaw(reply.body.view())) {
@@ -1270,13 +1314,24 @@ impl Handler<FrontApp> for FrontHandler {
                 Err(_) => false,
             };
         }
+        // A copy read (ADR-0144 §2): a destination shard's, stamped, with the client's address it passes on.
+        var copyRead = false;
         for (i in 0..fields.count()) {
             // The cluster's own headers are the nodes' to set: a client's go (ADR-0068 §1).
             let name = fields.nameBytes(i);
+            if (Ascii.equalsIgnoringCase(name, COPY_READ_FIELD)) {
+                // Never routed as the copy it names unless stamped: the destination's shard would read it again, and
+                // again (ADR-0144 §2).
+                if (!stamped) { return await relay(exchange, frontError("AccessDenied", 403), false); }
+                copyRead = true;
+            }
             let signedField = stamped && ((name.length >= 16 && Ascii.equalsIgnoringCase(
                 name[0..16],
                 "x-cosmo-replica-",
-            )) || Ascii.equalsIgnoringCase(name, LOG_DELIVERY_FIELD));
+            )) || Ascii.equalsIgnoringCase(name, LOG_DELIVERY_FIELD) || Ascii.equalsIgnoringCase(
+                name,
+                COPY_READ_FIELD,
+            ) || Ascii.equalsIgnoringCase(name, PEER_FIELD));
             if (!signedField && name.length >= 8 && Ascii.equalsIgnoringCase(name[0..8], "x-cosmo-")) { continue; }
             if (raw.addHeader(name, fields.value(i)).isErr()) { return Err(HandlerError.Internal); }
         }
@@ -1288,7 +1343,7 @@ impl Handler<FrontApp> for FrontHandler {
         }
         // The client's address, for the shard's S3 server: its policies' `aws:SourceIp` and its access log lines
         // (ADR-0078 §4) are the client's, not this front's.
-        match (ctx.connection().peerAddress()) {
+        match (if (copyRead) null else ctx.connection().peerAddress()) {
             Some(a) => {
                 var text = String.create();
                 if (appendPeerAddress(mut text, a).isErr() || raw.addHeader(
@@ -1356,9 +1411,16 @@ impl Handler<FrontApp> for FrontHandler {
                 return Err(HandlerError.Internal);
             }
         }
-        let bucket = if (site.length > 0) site.view() else if (hosted.length > 0) hosted.view() else bucketOfTarget(
-            raw.target.view(),
-        );
+        // Its own copy, so the request can still take a field of the cluster's (ADR-0144 §3).
+        var named = Vector<u8>.create();
+        if (named.extend(
+            if (site.length > 0) site.view() else if (hosted.length > 0) hosted.view() else bucketOfTarget(
+                raw.target.view(),
+            ),
+        ).isErr()) {
+            return Err(HandlerError.Internal);
+        }
+        let bucket = named.view();
         // An access point's alias, or `<name>-<account>` from its ARN's host (ADR-0078 §5): its bucket's shard. The
         // request goes as it came; the shard's S3 server finds the access point in its own store.
         var through = Vector<u8>.create();
@@ -1371,16 +1433,25 @@ impl Handler<FrontApp> for FrontHandler {
         }
         let routed = if (through.length > 0) through.view() else bucket;
         let head = Methods.parse(raw.method.view()) == Method.Head;
-        // A copy reads its source from its own shard's store: a source in another shard's bucket is not there.
+        // A copy whose source is another shard's bucket (ADR-0144 §3): marked, so the destination's shard reads its source
+        // through this front. Its copy read goes to the source's shard, streamed, whatever bucket the request names.
+        var sourceBucket = Vector<u8>.create();
         for (i in 0..raw.names.length) {
             if (!Ascii.equalsIgnoringCase(raw.names[i].view(), "x-amz-copy-source")) { continue; }
-            let source = copySourceBucket(raw.values[i].view());
-            if (source.length > 0 && shardOfBucket(
-                borrow shared.file,
-                source,
-            ) != shardOfBucket(borrow shared.file, routed)) {
-                return await relay(exchange, frontError("NotImplemented", 501), false);
+            if (sourceBucket.extend(copySourceBucket(raw.values[i].view())).isErr()) {
+                return Err(HandlerError.Internal);
             }
+        }
+        if (copyRead) {
+            if (sourceBucket.length == 0) { return await relay(exchange, frontError("InvalidArgument", 400), false); }
+            let sourceShard = shardOfBucket(borrow shared.file, sourceBucket.view());
+            return await routeStreamed(shared, sourceShard, borrow raw, exchange);
+        }
+        if (sourceBucket.length > 0 && shardOfBucket(
+            borrow shared.file,
+            sourceBucket.view(),
+        ) != shardOfBucket(borrow shared.file, routed)) {
+            if (raw.addHeader(COPY_REMOTE_FIELD.bytes(), "1".bytes()).isErr()) { return Err(HandlerError.Internal); }
         }
         // STS (ADR-0078 §2): a POST to the service, answered by any shard's S3 server (shard 0's), since a session
         // token is sealed, not stored.
@@ -1654,7 +1725,7 @@ async fn routeStreamed(
                     }
                     if (ready == 0) {
                         let url = shared.slots[at].s3url.view();
-                        match (await openRaw(shared, url, raw, null, raw.body.view(), true)) {
+                        match (await openRaw(shared, url, raw, null, raw.body.view(), true, 0)) {
                             Ok(opened) => {
                                 var s = opened;
                                 return await relayStreamed(exchange, mut s);
@@ -1685,7 +1756,7 @@ async fn routeStreamed(
                         return Err(HandlerError.Internal);
                     }
                     let empty = RawMessage.empty();
-                    match (await openRaw(shared, url.view(), borrow empty, Some("/s3"), body.view(), true)) {
+                    match (await openRaw(shared, url.view(), borrow empty, Some("/s3"), body.view(), true, 0)) {
                         Ok(opened) => {
                             var s = opened;
                             if (s.head.status == 200) {
@@ -1744,7 +1815,7 @@ async fn leadStreamed(
     var opened: ShardStream? = null;
     if (ready == 0) {
         let url = shared.slots[at].s3url.view();
-        opened = (await openRaw(shared, url, raw, null, raw.body.view(), true)).ok();
+        opened = (await openRaw(shared, url, raw, null, raw.body.view(), true, 0)).ok();
     }
     var head = match (opened.asBorrow()) {
         Some(s) => RawMessage {
@@ -1782,6 +1853,14 @@ async fn leadStreamed(
 }
 
 /// The bucket an `x-amz-copy-source` names: `bucket/key` or `/bucket/key`, the bucket before the first `/`.
+/// Whether `raw` carries a field named `name`.
+fn rawHasField(raw: borrow RawMessage, name: StringView) -> bool {
+    for (i in 0..raw.names.length) {
+        if (Ascii.equalsIgnoringCase(raw.names[i].view(), name)) { return true; }
+    }
+    return false;
+}
+
 fn copySourceBucket(source: Slice<u8>) -> Slice<u8> {
     let from: usize = if (source.length > 0 && source[0] == 0x2F) 1 else 0;
     var stop = source.length;

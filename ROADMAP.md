@@ -7001,3 +7001,29 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the front waits 15 minutes for a copy's answer.
 - **Slices:** 1, the copy read; 2, the copy at the destination and the front's routing; 3, the exit review.
 - **Waiting:** the owner's word on the design's defaults.
+
+### 30 Nov 2026: M39 slices 1 and 2, copies between buckets of two shards (ADR-0144 §1 to §6)
+
+- **The owner:** "Go ahead.", taking ADR-0144's defaults. The two slices were built as one, since neither works
+  without the other.
+- **Built:**
+  - the destination's shard reads a copy's source through its node's front as a *copy read*: the client's own
+    request, stamped, routed by the copy source's bucket;
+  - the source's shard authenticates and authorizes it as the client's GET of the source, and streams the plaintext
+    with the source's facts;
+  - CopyObject and UploadPartCopy take their bytes from it;
+  - the front marks a cross-shard copy instead of refusing it, and waits 15 minutes for any copy's answer.
+- **Found on the way:** a copy read stripped of its field would have come back to the destination's shard as a copy,
+  over and over. The front now refuses a copy read without the node's stamp, and a presigned copy from another shard
+  is NotImplemented.
+- **Checked:**
+  - the cluster S3 smoke (236): the old "not yet" check is now copies that work, a small one and with its tags,
+    metadata, a version, conditions, a range, 100 MiB by the CLI's multipart copy, `aws s3 sync`, SSE-S3 and
+    SSE-KMS, an archived source, a user refused at the source's shard, and the two refusals;
+  - `copyInfoRoundTrips` and `copyReadErrorsNamed`;
+  - mutation-checked: without the source's authorization at its shard, or without the front's refusal of an unstamped
+    copy read, the cluster smoke fails;
+  - 580 unit tests, the S3 smoke with PyIceberg (85), and the stream smokes.
+- **Measured** (200 MiB, three nodes on one machine): one CopyObject took 37.5 s within a bucket, which the old 30 s
+  wait would have cut, and 26 to 42 s between two shards; the CLI's multipart copy took 8.4 s either way. A copy's
+  writes are slow on a cluster, within a shard as across two; that was so before M39.

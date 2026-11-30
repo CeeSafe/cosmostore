@@ -10,8 +10,9 @@ usage:
                                                             bytes got and its content-length, and the seconds taken;
                                                             the body goes to OUT
   s3_raw.py put-with     ENDPOINT BUCKET KEY TEXT NAME:VALUE...
-                                                            a PUT of TEXT with these fields, signed: prints its status
-                                                            and version id (`-` for none)
+                                                            a PUT of TEXT with these fields, signed (a NAME that
+                                                            starts with `!` is sent unsigned, without it): prints its
+                                                            status, version id and error code (`-` for none)
   s3_raw.py express      ENDPOINT KEY SECRET TOKEN METHOD PATH[?QUERY] [NAME:VALUE...]
                                                             a request signed for `s3express` (directory buckets,
                                                             ADR-0080) with KEY and SECRET (empty: the environment's)
@@ -220,14 +221,21 @@ def put_with(endpoint, bucket, key, text, fields):
     body = text.encode()
     s, host = connect(endpoint)
     path = f"/{bucket}/{urllib.parse.quote(key)}"
-    extra = dict(f.split(":", 1) for f in fields)
+    pairs = [f.split(":", 1) for f in fields]
+    extra = {n: v for n, v in pairs if not n.startswith("!")}
+    unsigned = {n[1:]: v for n, v in pairs if n.startswith("!")}
     headers, *_ = authorize("PUT", host, path, extra, hashlib.sha256(body).hexdigest())
+    headers.update(unsigned)
     headers["content-length"] = str(len(body))
     s.sendall((f"PUT {path} HTTP/1.1\r\n" + "".join(f"{n}: {v}\r\n" for n, v in headers.items())
                + "connection: close\r\n\r\n").encode() + body)
-    status, got, _ = read_response(s)
+    status, got, answer = read_response(s)
     s.close()
-    return status, got.get("x-amz-version-id", "-")
+    code = "-"
+    text = answer.decode(errors="replace")
+    if "<Code>" in text:
+        code = text.split("<Code>", 1)[1].split("</Code>", 1)[0]
+    return status, got.get("x-amz-version-id", "-"), code
 
 
 def express(endpoint, access, secret, token, method, target, *fields):
@@ -259,8 +267,8 @@ def main():
     elif cmd == "presign":
         print(presign(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6]), sys.argv[7] if len(sys.argv) > 7 else None))
     elif cmd == "put-with":
-        status, version = put_with(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:])
-        print(status, version)
+        status, version, code = put_with(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:])
+        print(status, version, code)
     elif cmd == "express":
         status, text = express(*sys.argv[2:])
         print(status, text if status < 300 else "")

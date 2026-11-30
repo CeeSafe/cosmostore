@@ -1,0 +1,373 @@
+// Copies between buckets of two shards on a cluster (ADR-0144). The destination's shard runs the copy and reads its
+// source through its node's front as a *copy read*: the client's own request, stamped, which the front routes by the
+// copy source's bucket. The source's shard checks the client's signature and its leave to read the source, as for a
+// GET, and streams back the source's plaintext with its facts.
+import web_core;
+import web_http;
+import web_server;
+import web_client;
+
+/// A copy read (ADR-0144 §2): set by a destination's shard, stamped; the front strips it from any other request.
+const COPY_READ_FIELD: StringView = "x-cosmo-copy-read";
+/// A copy whose source is another shard's bucket (ADR-0144 §3): set by the front.
+const COPY_REMOTE_FIELD: StringView = "x-cosmo-copy-remote";
+/// A copy read's answer: the source's facts.
+const COPY_INFO_FIELD: StringView = "x-cosmo-copy-info";
+/// How long a copy read waits for its next bytes (ADR-0142 §2's limit, as the front's own).
+const COPY_READ_IDLE_MS: u64 = 30000;
+
+/// A copy read's body as it arrives.
+struct CopyStream {
+    client: Client;
+    response: ClientResponse;
+    idleMs: u64;
+}
+
+/// An opened copy read: the source's head, the length of its range, and its plaintext to read.
+struct CopyRead {
+    info: ObjectInfo;
+    size: u64;
+    stream: CopyStream;
+}
+
+/// A copy whose source is on another shard: marked by the front, and only on a cluster.
+fn copyIsRemote(app: borrow S3App, req: borrow S3Request) -> bool =>
+    app.cluster && headerOf(req, COPY_REMOTE_FIELD).isSome();
+
+// ---- The source's shard ----
+
+/// A copy read, on the source's shard (ADR-0144 §2), for `who`, the client whose signature it carries: the source
+/// authorized as a copy's (and its tags', when the copy takes them), planned, opened, and its range's plaintext sent.
+/// It writes nothing, whatever its method.
+async fn serveCopyRead(
+    app: borrow S3App,
+    req: borrow S3Request,
+    who: borrow Requester,
+    exchange: borrow mut Exchange,
+) -> Result<void, S3Fail> {
+    let src = copySourceOf(req)?;
+    await authorizeSource(app, req, who, borrow src)?;
+    let part = req.hasParam("partNumber") || req.hasParam("uploadId");
+    var plan = await openSource(app, req, borrow src, part)?;
+    // The source's tags, when the copy takes them: read as a copy within a shard reads them.
+    let tagsReplaced = headerOf(req, "x-amz-tagging-directive") == Some("REPLACE".bytes());
+    if (!part && !tagsReplaced) {
+        let tags = match (metadataValue(plan.source.metadata.view(), TAGS_FIELD.bytes())) {
+            Ok(t) => t,
+            Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+        };
+        if (tags.length > 0) {
+            await authorize(app, req, who, "s3:GetObjectTagging", src.bucket.view(), src.key.bytes())?;
+        }
+    }
+    let opener = await sourceOpenerOf(
+        app,
+        req,
+        borrow plan.source,
+        plan.sourceEnvelope.view(),
+        borrow plan.sse,
+        plan.salt.view(),
+    )?;
+    let info = encodeCopyInfo(borrow plan.source, plan.size)?;
+    exchange.header(COPY_INFO_FIELD, info.view())?;
+    exchange.setStatus(Status.ok());
+    exchange.setContentLength(plan.size);
+    var pipe = CopyPipe {
+        opener: opener,
+        sealer: null,
+        skip: match (plan.sse.asBorrow()) {
+            Some(r) => r.skip,
+            null => 0,
+        },
+        left: plan.size,
+        plain: Vector<u8>.create(),
+        sealed: Vector<u8>.create(),
+        md5: Md5.create(),
+    };
+    match (plan.reader.asBorrowMut()) {
+        Some(reader) => {
+            var buf = Vector<u8>.create();
+            buf.resize(bodyStep(plan.size + SSE_CHUNK), 0)?;
+            while (true) {
+                let chunk = buf.viewMut();
+                let step = await Async.blocking(() => openStep(reader, mut pipe, chunk));
+                let n = match (step) {
+                    Ok(n) => n,
+                    // The head is sent: a failure cuts the transfer short, and the copy fails at its destination.
+                    Err(e) => { return Err(storeFail(e, 0)); }
+                };
+                if (n == 0) { break; }
+                if (pipe.plain.length > 0) { await exchange.write(pipe.plain.view())?; }
+            }
+        }
+        null => {}
+    }
+    await exchange.finish()?;
+    return Ok();
+}
+
+async fn openSource(
+    app: borrow S3App,
+    req: borrow S3Request,
+    src: borrow CopySource,
+    part: bool,
+) -> Result<SourcePlan, S3Fail> {
+    var guard = await lockStore(app)?;
+    let store = guard.data();
+    return await Async.blocking(() => planSource(store, req, src, part));
+}
+
+/// The source's facts a copy read sends, in its head (`COPY_INFO_FIELD`): JSON whose texts are hex, so the field is
+/// ASCII whatever they hold.
+fn encodeCopyInfo(info: borrow ObjectInfo, size: u64) -> Result<Vector<u8>, AllocError> {
+    var j = jsonObject();
+    jsonSet(mut j, "size", jsonInteger(truncate<i64>(size))?)?;
+    jsonSet(mut j, "objectSize", jsonInteger(truncate<i64>(info.size))?)?;
+    jsonSet(mut j, "mtime", jsonInteger(info.mtimeMillis)?)?;
+    jsonSet(mut j, "generation", jsonInteger(truncate<i64>(info.generation))?)?;
+    jsonSet(mut j, "parts", jsonInteger(info.parts as i64)?)?;
+    jsonSet(mut j, "versioned", Json.Bool(info.versioned))?;
+    jsonSet(mut j, "md5", hexJson(info.md5[..])?)?;
+    jsonSet(mut j, "contentType", hexJson(info.contentType.view())?)?;
+    jsonSet(mut j, "metadata", hexJson(info.metadata.view())?)?;
+    jsonSet(mut j, "extras", hexJson(info.extras.view())?)?;
+    jsonSet(mut j, "versionId", hexJson(info.versionId[..])?)?;
+    var out = Vector<u8>.create();
+    writeJson(mut out, borrow j)?;
+    return Ok(out);
+}
+
+fn hexJson(bytes: Slice<u8>) -> Result<Json, AllocError> {
+    var text = Vector<u8>.create();
+    appendHexBytes(mut text, bytes)?;
+    return Ok(Json.Text(text));
+}
+
+/// Hex's bytes; null when it is not hex.
+fn unhex(text: Slice<u8>) -> Result<Vector<u8>?, AllocError> {
+    if (text.length % 2 != 0) { return Ok(null); }
+    var out = Vector<u8>.create();
+    var i = 0usize;
+    while (i < text.length) {
+        let hi = hexValue(text[i]) ?? { return Ok(null); };
+        let lo = hexValue(text[i + 1]) ?? { return Ok(null); };
+        out.push(hi * 16 + lo)?;
+        i += 2;
+    }
+    return Ok(Some(out));
+}
+
+/// A copy read's facts, as `encodeCopyInfo` wrote them: the source's head and the range's length; null when they do
+/// not read.
+fn decodeCopyInfo(text: Slice<u8>) -> Result<CopyInfoRead?, AllocError> {
+    let j = parseJson(text)? ?? { return Ok(null); };
+    let size = jsonMemberI64(borrow j, "size") ?? { return Ok(null); };
+    let objectSize = jsonMemberI64(borrow j, "objectSize") ?? { return Ok(null); };
+    let mtime = jsonMemberI64(borrow j, "mtime") ?? { return Ok(null); };
+    let generation = jsonMemberI64(borrow j, "generation") ?? { return Ok(null); };
+    let parts = jsonMemberI64(borrow j, "parts") ?? { return Ok(null); };
+    let versioned = jsonMemberBool(borrow j, "versioned") ?? { return Ok(null); };
+    let md5 = unhex(jsonMemberText(borrow j, "md5") ?? { return Ok(null); })? ?? { return Ok(null); };
+    let contentType = unhex(jsonMemberText(borrow j, "contentType") ?? { return Ok(null); })? ?? { return Ok(null); };
+    let metadata = unhex(jsonMemberText(borrow j, "metadata") ?? { return Ok(null); })? ?? { return Ok(null); };
+    let extras = unhex(jsonMemberText(borrow j, "extras") ?? { return Ok(null); })? ?? { return Ok(null); };
+    let versionId = unhex(jsonMemberText(borrow j, "versionId") ?? { return Ok(null); })? ?? { return Ok(null); };
+    if (md5.length != 16 || versionId.length != 16 || size < 0 || objectSize < 0 || generation < 0 || parts < 0) {
+        return Ok(null);
+    }
+    var md5Bytes = [0u8; 16];
+    var idBytes = [0u8; 16];
+    for (i in 0..16) {
+        md5Bytes[i] = md5[i];
+        idBytes[i] = versionId[i];
+    }
+    let partCount = checkedTruncate<u32>(parts) ?? { return Ok(null); };
+    return Ok(Some(CopyInfoRead {
+        info: ObjectInfo {
+            size: truncate<u64>(objectSize),
+            mtimeMillis: mtime,
+            md5: md5Bytes,
+            generation: truncate<u64>(generation),
+            contentType: contentType,
+            parts: partCount,
+            metadata: metadata,
+            extras: extras,
+            versionId: idBytes,
+            versioned: versioned,
+        },
+        size: truncate<u64>(size),
+    }));
+}
+
+struct CopyInfoRead {
+    info: ObjectInfo;
+    size: u64;
+}
+
+// ---- The destination's shard ----
+
+/// A copy's plan when its source is another shard's (ADR-0144 §3): the copy read opened through the node's front,
+/// then, under the store, the destination's admission; its bytes come from the copy read.
+async fn openRemoteCopy(
+    app: borrow S3App,
+    req: borrow S3Request,
+    target: CopyTarget,
+    uploadId: [u8; 16],
+) -> Result<CopyPlan, S3Fail> {
+    let read = await openCopyRead(app, req)?;
+    let info = read.info;
+    let size = read.size;
+    var guard = await lockStore(app)?;
+    let store = guard.data();
+    let ir = borrow info;
+    let d = await Async.blocking(() => planDestination(store, req, ir, size, target, uploadId))?;
+    return Ok(CopyPlan {
+        source: info,
+        reader: null,
+        writer: d.writer,
+        size: size,
+        algorithm: d.algorithm,
+        sourceEnvelope: Vector<u8>.create(),
+        sse: null,
+        salt: Vector<u8>.create(),
+        uploadEnvelope: d.uploadEnvelope,
+        stream: Some(read.stream),
+    });
+}
+
+/// The fields a copy read does not pass on from the client's request: the cluster's own (set again) and the
+/// connection's.
+fn notPassedOn(name: Slice<u8>) -> bool =>
+    startsWithBytes(name, "x-cosmo-".bytes()) || name == "content-length".bytes() ||
+        name == "transfer-encoding".bytes() || name == "connection".bytes() || name == "expect".bytes() ||
+        name == "keep-alive".bytes() || name == "host".bytes();
+
+/// The copy read of `req`'s source (ADR-0144 §2): the client's request, as it came and with no body, to the node's
+/// front with `COPY_READ_FIELD`, the client's address and the node's stamp. Its head read: the source's facts, or the
+/// source's shard's error as the copy's.
+async fn openCopyRead(app: borrow S3App, req: borrow S3Request) -> Result<CopyRead, S3Fail> {
+    let front = match (app.front.asBorrow()) {
+        Some(f) => f,
+        null => { return Err(S3Fail.Code(S3Code.NotImplemented)); }
+    };
+    var options = ClientOptions.defaults();
+    options.firstByteMs = COPY_READ_IDLE_MS;
+    options.totalMs = 0;
+    options.retry = RetryPolicy.never();
+    let client = match (Client.create(options, null)) {
+        Ok(c) => c,
+        Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+    };
+    var url = copyBytes(front.url.view())?;
+    url.extend(req.rawPath.view())?;
+    if (req.rawQuery.length > 0) {
+        url.push('?')?;
+        url.extend(req.rawQuery.view())?;
+    }
+    let method = Methods.parse(req.methodText.view());
+    var request = match (ClientRequest.create(method, StringView.fromUtf8(url.view()) ?? "")) {
+        Ok(r) => r,
+        Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+    };
+    for (i in 0..req.headers.length) {
+        let name = req.headers[i].name.view();
+        if (name == "host".bytes()) {
+            if (request.setAuthority(req.headers[i].value.view()).isErr()) {
+                return Err(S3Fail.Code(S3Code.InternalError));
+            }
+            continue;
+        }
+        if (notPassedOn(name)) { continue; }
+        if (request.header(StringView.fromUtf8(name) ?? "", req.headers[i].value.view()).isErr()) {
+            return Err(S3Fail.Code(S3Code.InternalError));
+        }
+    }
+    if (request.header(COPY_READ_FIELD, "1".bytes()).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+    match (headerOf(req, PEER_FIELD)) {
+        Some(p) => {
+            if (request.header(PEER_FIELD, p).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+        }
+        null => {}
+    }
+    // The node's stamp, as its delivery task's: only with it does the front pass the copy read on (ADR-0078 §4). It
+    // covers `x-amz-date`, which a presigned request has in its query instead: such a copy from another shard is not
+    // taken, rather than sent unstamped.
+    let amzDate = headerOf(req, "x-amz-date") ?? { return Err(S3Fail.Code(S3Code.NotImplemented)); };
+    let stamp = internalStamp(
+        front.internalKey.view(),
+        req.methodText.view(),
+        req.rawPath.view(),
+        req.rawQuery.view(),
+        amzDate,
+    )?;
+    if (request.header(INTERNAL_FIELD, stamp.view()).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+    var empty = match (BytesBody.of("".bytes())) {
+        Ok(b) => b,
+        Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+    };
+    var response = match (await client.send(request, mut empty)) {
+        Ok(r) => r,
+        Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+    };
+    var fields = HeaderBlock.create();
+    if (response.fields(mut fields).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+    var infoText = Vector<u8>.create();
+    for (i in 0..fields.count()) {
+        if (Ascii.equalsIgnoringCase(fields.name(i), COPY_INFO_FIELD)) { infoText.extend(fields.value(i))?; }
+    }
+    if (response.status() == 200 && infoText.length > 0) {
+        let read = decodeCopyInfo(infoText.view())? ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
+        return Ok(CopyRead {
+            info: read.info,
+            size: read.size,
+            stream: CopyStream { client: client, response: response, idleMs: COPY_READ_IDLE_MS },
+        });
+    }
+    // The source's shard's error, as the copy's: its code, or InternalError when it names none this server has.
+    var body = Vector<u8>.create();
+    let _ = await response.readToEnd(mut body, 65536);
+    await client.shutdown();
+    return Err(S3Fail.Code(copyReadCode(response.status(), body.view())));
+}
+
+/// The error a copy read's answer names (`<Code>…</Code>`), among those a source's read gives; else by its status.
+fn copyReadCode(status: u16, body: Slice<u8>) -> S3Code {
+    let open = "<Code>".bytes();
+    match (findBytes(body, open, 0)) {
+        Some(at) => {
+            let from = at + open.length;
+            match (findBytes(body, "</Code>".bytes(), from)) {
+                Some(end) => {
+                    let name = body[from..end];
+                    for (c in [
+                        S3Code.AccessDenied,
+                        S3Code.NoSuchBucket,
+                        S3Code.NoSuchKey,
+                        S3Code.NoSuchVersion,
+                        S3Code.PreconditionFailed,
+                        S3Code.InvalidRange,
+                        S3Code.InvalidObjectState,
+                        S3Code.InvalidArgument,
+                        S3Code.InvalidRequest,
+                        S3Code.InvalidBucketName,
+                        S3Code.KeyTooLongError,
+                        S3Code.InvalidAccessKeyId,
+                        S3Code.SignatureDoesNotMatch,
+                        S3Code.RequestTimeTooSkewed,
+                        S3Code.ExpiredToken,
+                        S3Code.InvalidToken,
+                        S3Code.KmsInvalidState,
+                        S3Code.SlowDown,
+                        S3Code.ServiceUnavailable,
+                        S3Code.NotImplemented,
+                    ]) {
+                        if (s3CodeName(c).bytes() == name) { return c; }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return if (status == 503) S3Code.ServiceUnavailable else S3Code.InternalError;
+}

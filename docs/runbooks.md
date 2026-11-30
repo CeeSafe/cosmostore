@@ -365,6 +365,9 @@ A cluster of nodes replicates each shard over Raft (ADR-0056 to ADR-0061) and se
 object's extents are on a majority of its shard's replicas before its write is answered; a replica that missed some
 (down, or behind a snapshot) fetches them within seconds. A request's body is at most 64 MiB: a PUT of up to 64 MiB,
 and any object by multipart upload. A GET's answer is streamed, whole or ranged, of any size (ADR-0140 §6).
+A copy between buckets of two shards reads its source through the destination's node, as the client: the source's
+bucket's policy decides it, as for a GET. The front waits up to 15 minutes for any copy's answer (ADR-0144 §4).
+SSE-C is not taken on a cluster's S3 port, which has no TLS, so neither is a copy's SSE-C key.
 A streamed answer whose shard's node sends nothing for 30 s (its first byte, or the next bytes of its body) is cut
 short, and the client's transfer ends before its length: the client retries. `--stream-idle-ms` changes the 30 s, for
 tests (ADR-0142 §2).
@@ -436,8 +439,8 @@ tests (ADR-0142 §2).
   `--kms-key-file`, and a bucket's default (ADR-0046, ADR-0055). There is no KMS service behind SSE-KMS: its keys
   are a file. An encryption context and `aws:kms:dsse` are refused with `NotImplemented`, never ignored. Keys, metadata, sizes and an
   SSE-S3 object's ETag (its plaintext's MD5) are not encrypted; for those, encrypt the volume too.
-- A cluster takes no request body past 64 MiB (a GET's answer is streamed, of any size), copies no object between buckets of two shards
-  (NotImplemented), has no TLS, rate limits, audit log, notifications or encryption keys on its S3 port, and
+- A cluster takes no request body past 64 MiB (a GET's answer is streamed, of any size, and a copy reads its source
+  from any shard, ADR-0144), has no TLS, rate limits, audit log, notifications or encryption keys on its S3 port, and
   takes one write at a time per shard; membership is the cluster file's (item 6).
 - No call to force a credentials reload or an upkeep round (both come within a round), nor to change an option
   without a restart.

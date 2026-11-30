@@ -1,6 +1,7 @@
 # ADR-0144: copies between buckets of two shards on a cluster (M39)
 
-**Status:** proposed, 30 Nov 2026. M39 is ADR-0143's item A (the owner: "Go ahead with A").
+**Status:** proposed, 30 Nov 2026; the owner took its defaults ("Go ahead."). M39 is ADR-0143's item A (the owner:
+"Go ahead with A").
 
 ## Context
 
@@ -106,6 +107,30 @@
    - an archived source (InvalidObjectState);
    - a reader without `s3:GetObject` on the source refused, and its read checked as the client's;
    - a part's range.
+   - **As built** (slices 1 and 2, built as one, since neither works without the other):
+     - **`src/s3/copy_remote.cee`:**
+       - `serveCopyRead`, the source's side;
+       - `openCopyRead` and `openRemoteCopy`, the destination's side;
+       - the facts, `encodeCopyInfo` and `decodeCopyInfo`, as JSON whose texts are hex;
+       - `copyReadCode`, the source's error as the copy's.
+     - **`planCopy` is split** into `planSource` and `planDestination`. The copy step is split into `openStep` and
+       `writePlain`, so a copy read sends what `openStep` gives, and `runCopy` writes a copy read's pieces with
+       `writeIncoming`.
+     - **The S3 server's branch for a copy read** comes right after its requester is known, before anything reads the
+       request's own bucket.
+     - **On a peer, a copy read is led as a streamed read is,** whatever its method.
+     - **The front keeps its own copy of the request's bucket name,** so it can mark the request.
+     - **A copy read is refused, not routed, without its stamp.**
+       - **Found on the way:** stripped, it would have been taken for a cross-shard copy and sent back to the
+         destination's shard, which would read again, and again.
+       - The front now answers AccessDenied to any request naming `x-cosmo-copy-read` without the node's stamp.
+       - A presigned copy from another shard is NotImplemented: its `x-amz-date` is in its query, which the stamp
+         does not cover.
+     - **SSE-C is not taken on a cluster's S3 port,** which has no TLS, so a copy's SSE-C is not checked there.
+     - **Measured on one machine, three nodes** (200 MiB): one CopyObject took 37.5 s within a bucket, and 26 to 42 s
+       between two shards depending on the node. The CLI's multipart copy took 8.4 s either way.
+       - A copy within a bucket past the old 30 s wait now completes.
+       - A copy writes far slower than a GET reads (1.3 s), within a shard or across two: that was so before M39.
 7. **Slice 3: the exit review,** by an independent agent reading only, with its fixes; `docs/m39-exit-review.md`.
 
 ## For the owner to decide

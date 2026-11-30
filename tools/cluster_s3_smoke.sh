@@ -137,7 +137,51 @@ on 2 s3api put-object-tagging --bucket alpha --key k/one --tagging 'TagSet=[{Key
 check "tags through node 2, read through node 1" "$(on 1 s3api get-object-tagging --bucket alpha --key k/one --query 'TagSet[0].Value' --output text 2>&1)" "green"
 on 3 s3api copy-object --bucket alpha --key k/copied --copy-source alpha/k/two > /dev/null 2>&1
 check "CopyObject within a bucket" "$(on 2 s3api get-object --bucket alpha --key k/copied got2.txt > /dev/null 2>&1 && cat got2.txt)" "small object two"
-check "CopyObject between buckets of two shards: not yet" "$(code 1 s3api copy-object --bucket beta --key copied --copy-source alpha/k/two)" "NotImplemented"
+# Copies between buckets of two shards (ADR-0144): alpha's and beta's. The destination's shard reads the source through
+# its node's front, as the client, from alpha's shard.
+check "CopyObject between buckets of two shards" "$(on 1 s3api copy-object --bucket beta --key copied --copy-source alpha/k/two --query 'CopyObjectResult.ETag' --output text 2>&1)" "\"$(md5 -q two.txt 2>/dev/null || md5sum two.txt | cut -d' ' -f1)\""
+check "its bytes, read through node 3" "$(on 3 s3 cp s3://beta/copied - 2>&1)" "small object two"
+check "its tags copied (COPY)" "$(on 2 s3api copy-object --bucket beta --key tagged --copy-source alpha/k/one > /dev/null 2>&1; on 3 s3api get-object-tagging --bucket beta --key tagged --query 'TagSet[0].Value' --output text 2>&1)" green
+check "its tags replaced (REPLACE)" "$(on 2 s3api copy-object --bucket beta --key retagged --copy-source alpha/k/one --tagging-directive REPLACE --tagging 'colour=red' > /dev/null 2>&1; on 1 s3api get-object-tagging --bucket beta --key retagged --query 'TagSet[0].Value' --output text 2>&1)" red
+check "its metadata replaced (REPLACE)" "$(on 3 s3api copy-object --bucket beta --key remeta --copy-source alpha/k/one --metadata-directive REPLACE --content-type text/x-copied --metadata note=fresh > /dev/null 2>&1; on 2 s3api head-object --bucket beta --key remeta --query '[ContentType,Metadata.note]' --output text 2>&1 | tr '\t' ' ')" "text/x-copied fresh"
+check "the source's condition, at its shard: PreconditionFailed" "$(code 1 s3api copy-object --bucket beta --key nope --copy-source alpha/k/one --copy-source-if-match '"0123"')" PreconditionFailed
+check "a source not there: NoSuchKey" "$(code 2 s3api copy-object --bucket beta --key nope --copy-source alpha/k/none)" NoSuchKey
+check "nothing made for them" "$(code 3 s3api head-object --bucket beta --key nope)" 404
+oldest=$(on 1 s3api list-object-versions --bucket beta --prefix v --query 'Versions[-1].VersionId' --output text 2>&1)
+check "a version of a versioned source" "$(on 2 s3api copy-object --bucket alpha --key fromv --copy-source "beta/v?versionId=$oldest" --query CopySourceVersionId --output text 2>&1) $(on 3 s3 cp s3://alpha/fromv - 2>&1)" "$oldest small object one"
+upload=$(on 1 s3api create-multipart-upload --bucket beta --key ranged --query UploadId --output text 2>&1)
+petag=$(on 2 s3api upload-part-copy --bucket beta --key ranged --upload-id "$upload" --part-number 1 --copy-source alpha/k/one --copy-source-range bytes=0-4 --query CopyPartResult.ETag --output text 2>&1)
+on 3 s3api complete-multipart-upload --bucket beta --key ranged --upload-id "$upload" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$petag}]}" > /dev/null 2>&1
+check "UploadPartCopy of a range, from another shard" "$(on 1 s3 cp s3://beta/ranged - 2>&1)" "small"
+head -c $((100 << 20)) /dev/urandom > big100.bin
+on 1 s3 cp big100.bin s3://alpha/big100 > /dev/null 2>&1
+on 2 s3 cp s3://alpha/big100 s3://beta/big100 > /dev/null 2>&1
+on 3 s3 cp s3://beta/big100 big100.got > /dev/null 2>&1
+check "100 MiB by the CLI's multipart copy, between two shards" "$(cmp -s big100.got big100.bin && echo same)" same
+check "aws s3 sync between two shards' buckets (k/one, k/two, k/copied)" "$(on 1 s3 sync s3://alpha/k s3://beta/synced > /dev/null 2>&1; on 2 s3 ls s3://beta/synced/ | wc -l | tr -d ' ')" 3
+printf 'sealed, copied' > sealed.txt
+on 1 s3api put-object --bucket alpha --key sse3 --body sealed.txt --server-side-encryption AES256 > /dev/null 2>&1
+# Under app-default, which the key-removal checks below keep: beta keeps its versions.
+check "an SSE-S3 source, sealed again under SSE-KMS" "$(on 2 s3api copy-object --bucket beta --key ssek --copy-source alpha/sse3 --server-side-encryption aws:kms --ssekms-key-id app-default --query SSEKMSKeyId --output text 2>&1) $(on 3 s3 cp s3://beta/ssek - 2>&1)" "app-default sealed, copied"
+check "an SSE-KMS source, copied in the clear" "$(on 1 s3api copy-object --bucket alpha --key plainagain --copy-source beta/ssek > /dev/null 2>&1; on 2 s3api head-object --bucket alpha --key plainagain --query ServerSideEncryption --output text 2>&1) $(on 2 s3 cp s3://alpha/plainagain - 2>&1)" "None sealed, copied"
+on 3 s3api put-object --bucket alpha --key arch --body one.txt --storage-class GLACIER > /dev/null 2>&1
+check "an archived source: InvalidObjectState" "$(code 1 s3api copy-object --bucket beta --key arch --copy-source alpha/arch)" InvalidObjectState
+# Read as the client at the source's shard: a user beta's policy lets write is refused alpha's object, until alpha's
+# policy lets it read.
+on 1 s3api put-bucket-policy --bucket beta --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::000000000000:user/writer"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::beta/*"}]}' > /dev/null 2>&1
+check "a user who may write beta, not read alpha: AccessDenied" "$(AWS_ACCESS_KEY_ID=AKIACLUSTERWRITER001 AWS_SECRET_ACCESS_KEY=writer/secret/0123456789abcdefgh code 2 s3api copy-object --bucket beta --key bywriter --copy-source alpha/k/two)" AccessDenied
+on 1 s3api put-bucket-policy --bucket alpha --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::000000000000:user/writer"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::alpha/k/two"}]}' > /dev/null 2>&1
+check "and once alpha's policy lets them read it, copied" "$(AWS_ACCESS_KEY_ID=AKIACLUSTERWRITER001 AWS_SECRET_ACCESS_KEY=writer/secret/0123456789abcdefgh on 3 s3api copy-object --bucket beta --key bywriter --copy-source alpha/k/two > /dev/null 2>&1; on 1 s3 cp s3://beta/bywriter - 2>&1)" "small object two"
+on 2 s3api delete-bucket-policy --bucket alpha > /dev/null 2>&1
+on 2 s3api delete-bucket-policy --bucket beta > /dev/null 2>&1
+# A copy read is a node's, stamped: a client's is refused, never routed as the copy it names (ADR-0144 §2).
+# Unsigned, so only the front's refusal answers it: stripped, it would be a request like any other.
+check "a client's copy read field: refused" "$(python3 -I "$OLDPWD/tools/s3_raw.py" put-with "http://127.0.0.1:$((BASE + 11))" beta forged text x-amz-copy-source:alpha/k/two '!x-cosmo-copy-read:1' | cut -d' ' -f1,3)" "403 AccessDenied"
+presigned=$(python3 -I "$OLDPWD/tools/s3_raw.py" presign "http://127.0.0.1:$((BASE + 12))" PUT beta presigned 300)
+check "a presigned copy from another shard: NotImplemented" "$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'x-amz-copy-source: alpha/k/two' "$presigned")" 501
+check "neither made anything" "$(code 1 s3api head-object --bucket beta --key forged; code 1 s3api head-object --bucket beta --key presigned)" "404
+404"
+for k in fromv big100 sse3 plainagain arch; do on 1 s3api delete-object --bucket alpha --key "$k" > /dev/null 2>&1; done
 check "DeleteObjects through node 1" "$(on 1 s3api delete-objects --bucket alpha --delete 'Objects=[{Key=k/two},{Key=k/copied}]' --query 'length(Deleted)' --output text 2>&1)" "2"
 check "the delete seen through node 3" "$(code 3 s3api head-object --bucket alpha --key k/two)" "404"
 
