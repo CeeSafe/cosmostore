@@ -238,6 +238,7 @@ fn clusterS3App(
         replicationTargets: replicationListOf(sts)?,
         rates: RateLimiter.create(0, 0)?,
         cluster: true,
+        prepared: AsyncMutex<Vector<PreparedCopy>>.create(Vector<PreparedCopy>.create())?,
         // Its node's front, for a copy's read of a source on another shard (ADR-0144 §3).
         front: Some(ReplicationTarget {
             id: copyBytes("self".bytes())?,
@@ -303,9 +304,9 @@ async fn frontPause(ms: u64) -> bool {
 
 fn frontClient() -> Client? => frontClientWithin(30000);
 
-/// How long the front waits for a copy's answer (ADR-0144 §4): a copy answers only when it is done. A cluster's copy
-/// is of 64 MiB at most (`CLUSTER_COPY_MAX`, the M39 exit review's H2), which this bounds well past.
-const FRONT_COPY_MS: u64 = 120000;
+/// How long the front waits for a copy's answer (ADR-0146 §3): a copy answers only when it is done, and one of S3's
+/// 5 GiB takes minutes. Only its commit is under its shard's gate.
+const FRONT_COPY_MS: u64 = 1800000;
 
 /// How long the front waits for `raw`'s whole answer: a copy's `FRONT_COPY_MS`, else 30 s.
 fn answerWaitOf(raw: borrow RawMessage) -> u64 {
@@ -572,6 +573,109 @@ fn proposeAndDrain(
 /// A write on the leader (ADR-0060 §5): behind the shard's gate, after everything earlier is applied; its response
 /// held until its entries are committed and applied in the term they were proposed in.
 async fn leadWrite(shared: borrow NodeShared, at: usize, raw: borrow RawMessage) -> Result<RawMessage, NodeFault> {
+    // A copy in two steps, its data outside the gate (ADR-0146 §1).
+    if (rawHasField(raw, "x-amz-copy-source")) { return await leadCopy(shared, at, raw); }
+    let none = Vector<u64>.create();
+    return await leadGated(shared, at, raw, none.view(), 0, 30000);
+}
+
+/// How long a copy's extents, pushed before its commit, count as held by the replicas they went to (ADR-0146 §1): a
+/// follower sweeps an extent nobody names once it is ten minutes old.
+const PUSHED_FRESH_MS: u64 = 300000;
+
+/// A copy at its destination's leader (ADR-0146 §1). Prepare: the shard's S3 server reads the source and writes the
+/// destination's extents; push: they go to a majority, one at a time; both outside the gate. Commit: under the gate,
+/// as any write, its pushed extents not sent again while they are fresh.
+async fn leadCopy(shared: borrow NodeShared, at: usize, raw: borrow RawMessage) -> Result<RawMessage, NodeFault> {
+    let slot = borrow shared.slots[at];
+    let v = await viewOf(slot)?;
+    if (!v.leads) { return Ok(statusOnly(421)); }
+    // Done before (ADR-0068 §4): answered as it was, not copied again. Read without the gate, a session not yet
+    // applied is missed, and the copy is prepared again: its commit finds the session under the gate.
+    match (requestIdOf(raw)) {
+        Some(id) => {
+            match (await sessionOfSlot(slot, id)?) {
+                Some(e) => {
+                    if (e.kept) {
+                        match (decodeRaw(e.answer.view())) {
+                            Ok(answer) => { return Ok(answer); }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    var prepare = cloneRawWith(raw, COPY_PREPARE_FIELD, "1".bytes())?;
+    let prepared = await exchangeRawWithin(
+        shared,
+        slot.s3url.view(),
+        borrow prepare,
+        null,
+        prepare.body.view(),
+        FRONT_COPY_MS,
+    )?;
+    var token = Vector<u8>.create();
+    var extents = Vector<u64>.create();
+    for (i in 0..prepared.names.length) {
+        let name = prepared.names[i].view();
+        if (Ascii.equalsIgnoringCase(name, COPY_TOKEN_FIELD)) {
+            if (token.extend(prepared.values[i].view()).isErr()) { return Err(NodeFault.OutOfMemory); }
+        }
+        if (Ascii.equalsIgnoringCase(name, COPY_EXTENTS_FIELD)) {
+            if (!parseExtentIds(prepared.values[i].view(), mut extents)) { return Ok(statusOnly(503)); }
+        }
+    }
+    // Refused (its conditions, its source, its admission): the answer as it is, nothing kept.
+    if (prepared.status != 200 || token.length == 0) { return Ok(prepared); }
+    if (!(await pushIds(shared, slot, extents.view())?)) { return Ok(statusOnly(503)); }
+    let pushedAt = truncate<u64>(Clock.monotonicNanos() / 1000000);
+    var commit = cloneRawWith(raw, COPY_COMMIT_FIELD, token.view())?;
+    return await leadGated(shared, at, borrow commit, extents.view(), pushedAt, 30000);
+}
+
+/// `raw` with one more field.
+fn cloneRawWith(raw: borrow RawMessage, name: StringView, value: Slice<u8>) -> Result<RawMessage, NodeFault> {
+    var bytes = Vector<u8>.create();
+    if (encodeRaw(mut bytes, raw).isErr()) { return Err(NodeFault.OutOfMemory); }
+    var out = match (decodeRaw(bytes.view())) {
+        Ok(r) => r,
+        Err(_) => { return Err(NodeFault.OutOfMemory); }
+    };
+    if (out.addHeader(name.bytes(), value).isErr()) { return Err(NodeFault.OutOfMemory); }
+    return Ok(out);
+}
+
+/// Extent ids as `COPY_EXTENTS_FIELD` has them (16 hex digits each, by commas); false when they do not read.
+fn parseExtentIds(text: Slice<u8>, out: borrow mut Vector<u64>) -> bool {
+    if (text.length == 0) { return true; }
+    var at = 0usize;
+    while (at <= text.length) {
+        var end = at;
+        while (end < text.length && text[end] != ',') { end += 1; }
+        let one = text[at..end];
+        if (one.length != 16) { return false; }
+        var b = [0u8; 8];
+        if (!hexInto(one, mut b[..])) { return false; }
+        if (out.push(b[..].readBE<u64>(0)).isErr()) { return false; }
+        at = end + 1;
+    }
+    return true;
+}
+
+/// A write under its shard's gate: its exchange with the shard's S3 server (waited for `waitMs`, 0 for the usual by
+/// its kind), its extents pushed to a majority (but `pushed`, sent at `pushedAt` ms, while they are fresh), its
+/// entries proposed with its session, and its answer once they are applied.
+async fn leadGated(
+    shared: borrow NodeShared,
+    at: usize,
+    raw: borrow RawMessage,
+    pushed: Slice<u64>,
+    pushedAt: u64,
+    waitMs: u64,
+) -> Result<RawMessage, NodeFault> {
     let slot = borrow shared.slots[at];
     var gate = match (await slot.gate.lock()) {
         Ok(g) => g,
@@ -603,9 +707,13 @@ async fn leadWrite(shared: borrow NodeShared, at: usize, raw: borrow RawMessage)
         }
         null => {}
     }
-    let response = await exchangeRawWithin(shared, slot.s3url.view(), raw, null, raw.body.view(), answerWaitOf(raw))?;
-    // The extents the write staged, on a majority before its entries are proposed (ADR-0061 §1).
-    if (!(await pushExtents(shared, slot)?)) {
+    let response = await exchangeRawWithin(shared, slot.s3url.view(), raw, null, raw.body.view(), waitMs)?;
+    // The extents the write staged, on a majority before its entries are proposed (ADR-0061 §1): a copy's pushed
+    // already, unless too long ago (ADR-0146 §1).
+    let now = truncate<u64>(Clock.monotonicNanos() / 1000000);
+    let none = Vector<u64>.create();
+    let skip = if (pushed.length > 0 && now - pushedAt < PUSHED_FRESH_MS) pushed else none.view();
+    if (!(await pushExtents(shared, slot, skip)?)) {
         await abandonStaged(slot);
         return Ok(statusOnly(503));
     }
@@ -647,8 +755,7 @@ fn stagedExtents(st: borrow mut ObjectStore, after: u64) -> Result<Vector<u64>, 
 
 /// Sends the extents a write staged to every other replica of the shard at once; whether a majority, this one
 /// counting, holds them all (ADR-0061 §1, §2).
-async fn pushExtents(shared: borrow NodeShared, slot: borrow ShardSlot) -> Result<bool, NodeFault> {
-    var files = Vector<Vector<u8>>.create();
+async fn pushExtents(shared: borrow NodeShared, slot: borrow ShardSlot, skip: Slice<u64>) -> Result<bool, NodeFault> {
     var ids = Vector<u64>.create();
     {
         var guard = match (await slot.replica.lock()) {
@@ -661,20 +768,25 @@ async fn pushExtents(shared: borrow NodeShared, slot: borrow ShardSlot) -> Resul
             Err(_) => { return Err(NodeFault.Net); }
         };
         let st = storeGuard.data();
-        ids = match (await Async.blocking(() => stagedExtents(st, after))) {
+        let staged = match (await Async.blocking(() => stagedExtents(st, after))) {
             Ok(i) => i,
             Err(_) => { return Ok(false); }
         };
-        for (k in 0..ids.length) {
-            let id = ids[k];
-            match (await Async.blocking(() => st.extentFileBytes(id))) {
-                Ok(b) => {
-                    if (files.push(b).isErr()) { return Err(NodeFault.OutOfMemory); }
-                }
-                Err(_) => { return Ok(false); }
+        // A copy's extents its push step got to a majority already (ADR-0146 §1).
+        for (id in staged.view()) {
+            var done = false;
+            for (k in skip) {
+                if (k == id) { done = true; }
             }
+            if (!done && ids.push(id).isErr()) { return Err(NodeFault.OutOfMemory); }
         }
     }
+    return await pushIds(shared, slot, ids.view());
+}
+
+/// Sends extents `ids` to every other replica of the shard at once, each extent read from the store when it is sent,
+/// never all held at once (ADR-0146 §1); whether a majority, this one counting, holds them all.
+async fn pushIds(shared: borrow NodeShared, slot: borrow ShardSlot, ids: Slice<u64>) -> Result<bool, NodeFault> {
     if (ids.length == 0) { return Ok(true); }
     // The shard's group as it is now (ADR-0062): its voters count for the majority, its learners get them too.
     let placed = await shardGroupOf(slot)?;
@@ -682,14 +794,12 @@ async fn pushExtents(shared: borrow NodeShared, slot: borrow ShardSlot) -> Resul
     let held = AtomicU64.create(1); // this replica's
     let heldRef = borrow held;
     let shard = slot.shard;
-    let fileView = borrow files;
-    let idView = borrow ids;
     let _ = await Async.scope(NodeFault.OutOfMemory, (s) => {
         for (p in 0..placed.length) {
             let peer = placed[p];
             if (peer == shared.id) { continue; }
             s.spawn(async move () => {
-                if (await pushAll(shared, peer, shard, idView, fileView)) { let _ = heldRef.fetchAdd(1); }
+                if (await pushAll(shared, slot, peer, shard, ids)) { let _ = heldRef.fetchAdd(1); }
                 return Ok();
             });
         }
@@ -728,20 +838,18 @@ async fn votersOfSlot(slot: borrow ShardSlot) -> Result<Vector<u32>, NodeFault> 
 }
 
 /// Pushes every extent to node `peer`; whether it took them all.
-async fn pushAll(
-    shared: borrow NodeShared,
-    peer: u32,
-    shard: u32,
-    ids: borrow Vector<u64>,
-    files: borrow Vector<Vector<u8>>,
-) -> bool {
+async fn pushAll(shared: borrow NodeShared, slot: borrow ShardSlot, peer: u32, shard: u32, ids: Slice<u64>) -> bool {
     let url = match (peerUrl(shared, peer, "/extent")) {
         Some(u) => u,
         null => { return false; }
     };
     for (k in 0..ids.length) {
+        let file = match (await extentBytesOf(slot, ids[k])) {
+            Some(b) => b,
+            null => { return false; }
+        };
         var body = Vector<u8>.create();
-        let built = body.pushLE(shard).isOk() && body.pushLE(ids[k]).isOk() && body.extend(files[k].view()).isOk();
+        let built = body.pushLE(shard).isOk() && body.pushLE(ids[k]).isOk() && body.extend(file.view()).isOk();
         if (!built) { return false; }
         let empty = RawMessage.empty();
         match (await exchangeRaw(shared, url.view(), borrow empty, Some("/extent"), body.view())) {
@@ -752,6 +860,19 @@ async fn pushAll(
         }
     }
     return true;
+}
+
+/// An extent's file, read under its store: null when it cannot be read.
+async fn extentBytesOf(slot: borrow ShardSlot, id: u64) -> Vector<u8>? {
+    var guard = match (await slot.store.get().lock()) {
+        Ok(g) => g,
+        Err(_) => { return null; }
+    };
+    let st = guard.data();
+    return match (await Async.blocking(() => st.extentFileBytes(id))) {
+        Ok(b) => Some(b),
+        Err(_) => null,
+    };
 }
 
 /// `http://<peer's address><path>`.

@@ -1,6 +1,7 @@
 # ADR-0146: a copy's data outside its shard's gate; the 64 MiB cap lifted (M40)
 
-**Status:** proposed, 30 Nov 2026. M40 is ADR-0145's item A (the owner: "Go ahead with A").
+**Status:** proposed, 30 Nov 2026; the owner took its defaults ("Go ahead"). M40 is ADR-0145's item A (the owner:
+"Go ahead with A").
 
 ## Context
 
@@ -81,6 +82,30 @@
      - while one runs, small PUTs to the same shard answered in under a second each, measured;
      - the M39 cap's checks reversed: the 100 MiB copy now works;
      - the leader of the destination's shard killed after the prepare, and the client's retry copies it.
+   - **As built** (slices 1 and 2, built as one):
+     - **`src/s3/copy_prepared.cee`** holds the copy's two steps, marked by the front:
+       - `copyPhaseOf` (only on a cluster);
+       - `PreparedCopy`, with `keepPrepared`, `takePrepared` and `takeExpired`;
+       - `commitPreparedObject` and `commitPreparedPart`.
+     - **`runCopy` spares a first step's extents as its writer makes them** (`ObjectWriter.extentCount` and
+       `extentIds`). It lets them go again if the copy fails.
+     - **The store's `sparedExtents`,** which `sweepRaftOrphans` skips.
+     - **In the front:**
+       - `leadWrite` sends a copy to `leadCopy`;
+       - `leadCopy` answers a copy done before from its session, prepares, then pushes with `pushIds`;
+       - `leadGated` (`leadWrite`'s old body) commits.
+     - **`pushExtents` and `pushIds` read each extent when they send it, one at a time per peer, never all at once.**
+       That holds for every write, not only copies.
+     - **A commit that finds no prepared copy is ServiceUnavailable,** with no field of its own. The client tries
+       again, as for any 503 of a write.
+     - **The cap is gone,** with `CLUSTER_COPY_MAX`. A copy read checks its size against S3's 5 GiB.
+     - **Measured by hand** (three nodes, one machine):
+       - one CopyObject of 1 GiB took 26.9 s within a bucket and 31.8 s between two shards, its bytes the
+         source's;
+       - meanwhile, small PUTs to the same shard went on, the slowest of twenty 3.6 to 4 s (a disk shared by three
+         nodes writing a gibibyte each), none held for the copy's length;
+       - the destination's leader killed four seconds into a 512 MiB copy: the client's retry copied it in 24 s,
+         its bytes the source's.
 7. **Slice 3: the exit review,** by an independent agent reading only, with its fixes; `docs/m40-exit-review.md`.
 
 ## For the owner to decide

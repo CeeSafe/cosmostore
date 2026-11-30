@@ -158,9 +158,25 @@ on 1 s3 cp big100.bin s3://alpha/big100 > /dev/null 2>&1
 on 2 s3 cp s3://alpha/big100 s3://beta/big100 > /dev/null 2>&1
 on 3 s3 cp s3://beta/big100 big100.got > /dev/null 2>&1
 check "100 MiB by the CLI's multipart copy, between two shards" "$(cmp -s big100.got big100.bin && echo same)" same
-# One copy is of 64 MiB at most on a cluster (the M39 exit review's H2): a shard takes one write at a time.
-check "one CopyObject of 100 MiB, between two shards: InvalidRequest" "$(code 1 s3api copy-object --bucket beta --key whole100 --copy-source alpha/big100)" InvalidRequest
-check "and within a bucket" "$(code 2 s3api copy-object --bucket alpha --key whole100 --copy-source alpha/big100)" InvalidRequest
+# One CopyObject past 64 MiB (ADR-0146): its data written and pushed outside its shard's gate, only its commit under it.
+# While it runs, small writes to its shard go on: ones that waited for its gate would all end after it.
+head -c $((256 << 20)) /dev/urandom > big256.bin
+on 1 s3 cp big256.bin s3://alpha/big256 > /dev/null 2>&1
+for dst in beta alpha; do
+    rm -f smalls.out; printf 'x' > tiny.txt
+    ( for i in $(seq 1 40); do on 3 s3api put-object --bucket "$dst" --key "tiny$i" --body tiny.txt > /dev/null 2>&1 && date +%s >> smalls.out; done ) &
+    smallPid=$!
+    copied=$(on 2 s3api copy-object --bucket "$dst" --key whole256 --copy-source alpha/big256 --cli-read-timeout 0 --query CopyObjectResult.ETag --output text 2>&1)
+    copyEnd=$(date +%s)
+    wait "$smallPid"
+    during=$(awk -v e="$copyEnd" '$1 < e' smalls.out | wc -l | tr -d ' ')
+    check "one CopyObject of 256 MiB into $dst" "$copied" "\"$(md5 -q big256.bin 2>/dev/null || md5sum big256.bin | cut -d' ' -f1)\""
+    check "its bytes, into $dst" "$(on 3 s3 cp "s3://$dst/whole256" whole256.got > /dev/null 2>&1; cmp -s whole256.got big256.bin && echo same)" same
+    check "small writes to its shard answered while it ran, into $dst ($during)" "$([ "$during" -ge 3 ] && echo some)" some
+    on 1 s3api delete-object --bucket "$dst" --key whole256 > /dev/null 2>&1
+    for i in $(seq 1 40); do on 1 s3api delete-object --bucket "$dst" --key "tiny$i" > /dev/null 2>&1; done
+done
+on 1 s3api delete-object --bucket alpha --key big256 > /dev/null 2>&1
 # A copy source sent wholly encoded is routed by its bucket decoded (the M39 exit review's M2).
 check "a copy source wholly URL-encoded" "$(python3 -I "$OLDPWD/tools/s3_raw.py" put-with "http://127.0.0.1:$((BASE + 13))" beta encoded '' x-amz-copy-source:alpha%2Fk%2Ftwo | cut -d' ' -f1) $(on 1 s3 cp s3://beta/encoded - 2>&1)" "200 small object two"
 check "aws s3 sync between two shards' buckets (k/one, k/two, k/copied)" "$(on 1 s3 sync s3://alpha/k s3://beta/synced > /dev/null 2>&1; on 2 s3 ls s3://beta/synced/ | wc -l | tr -d ' ')" 3

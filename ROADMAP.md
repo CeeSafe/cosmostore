@@ -7080,3 +7080,22 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   exit review.
 - **Waiting:** the owner's word on the defaults: a prepared copy kept 15 minutes, extents pushed more than 5 minutes
   before the commit pushed again, the front waiting 30 minutes for a copy.
+
+### 30 Nov 2026: M40 slices 1 and 2, a copy's data outside its shard's gate (ADR-0146 §1 to §6)
+
+- **The owner:** "Go ahead", taking ADR-0146's defaults. The two slices were built as one.
+- **Built:**
+  - a copy in two steps at its destination's leader, *prepare* and *push* outside the gate and *commit* under it
+    (`leadCopy`, `src/s3/copy_prepared.cee`);
+  - a prepared copy kept 15 minutes, its extents spared from the Raft sweep from the moment its writer makes them;
+  - extents pushed one at a time, for every write;
+  - the 64 MiB cap gone.
+- **Checked:**
+  - `sparedExtentsSurviveTheSweep` and `preparedCopiesExpire`;
+  - the cluster S3 smoke (243): one CopyObject of 256 MiB into each bucket, its bytes the source's, with small writes
+    to its shard answered while it ran (11 and 5);
+  - mutation-checked: with copies back under the gate, no small write was answered while either ran;
+  - 582 unit tests, the S3 smoke with PyIceberg (85), the stream smokes;
+  - **by hand:**
+    - one CopyObject of 1 GiB, 26.9 s within a bucket and 31.8 s between two shards;
+    - the destination's leader killed four seconds into a 512 MiB copy, which the client's retry copied in 24 s.

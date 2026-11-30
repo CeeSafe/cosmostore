@@ -366,10 +366,10 @@ object's extents are on a majority of its shard's replicas before its write is a
 (down, or behind a snapshot) fetches them within seconds. A request's body is at most 64 MiB: a PUT of up to 64 MiB,
 and any object by multipart upload. A GET's answer is streamed, whole or ranged, of any size (ADR-0140 §6).
 A copy between buckets of two shards reads its source through the destination's node, as the client: the source's
-bucket's policy decides it, as for a GET. One copy (CopyObject or UploadPartCopy) is of 64 MiB at most on a cluster,
-InvalidRequest past it: a shard takes one write at a time, and a copy holds it while it runs. A larger object is
-copied by multipart copy, as `aws s3 cp` and the SDKs' managed copies do. The front waits up to 2 minutes for a
-copy's answer (ADR-0144).
+bucket's policy decides it, as for a GET. A copy is of up to 5 GiB, as on S3. Its data is read, written and sent
+to the shard's other replicas outside the shard's one-write-at-a-time gate, and only its commit is under it, so a
+long copy does not hold the shard's other writes (ADR-0146). The front waits up to 30 minutes for a copy's answer.
+If the destination's leader changes mid-copy, the copy answers 503, and the client's retry copies it again.
 SSE-C is not taken on a cluster's S3 port, which has no TLS, so neither is a copy's SSE-C key.
 A streamed answer whose shard's node sends nothing for 30 s (its first byte, or the next bytes of its body) is cut
 short, and the client's transfer ends before its length: the client retries. `--stream-idle-ms` changes the 30 s, for

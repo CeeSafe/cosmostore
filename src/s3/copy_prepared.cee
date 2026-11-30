@@ -1,0 +1,232 @@
+// A copy in two steps on a cluster (ADR-0146): *prepare*, outside its shard's gate, which reads the source and writes
+// and syncs the destination's extents; then *commit*, under the gate, which commits what was prepared. The front marks
+// each step; between them the S3 server keeps the prepared copy in memory, by a token, its extents spared from the
+// Raft sweep.
+import web_core;
+import web_http;
+import web_server;
+
+/// A copy's first step (ADR-0146 §1): set by the leader's front.
+const COPY_PREPARE_FIELD: StringView = "x-cosmo-copy-prepare";
+/// A copy's second step, naming the token its first step answered: set by the leader's front.
+const COPY_COMMIT_FIELD: StringView = "x-cosmo-copy-commit";
+/// A prepared copy's token, in its first step's answer.
+const COPY_TOKEN_FIELD: StringView = "x-cosmo-copy-token";
+/// A prepared copy's extents, in its first step's answer: their ids in hex, separated by commas.
+const COPY_EXTENTS_FIELD: StringView = "x-cosmo-copy-extents";
+/// How long a prepared copy is kept (ADR-0146 §2).
+const PREPARED_COPY_MS: i64 = 900000;
+
+/// Which step of a copy a request is: a whole copy (`serve`, or a request no front marked), its first step, or its
+/// second with its token.
+enum CopyPhase {
+    Whole,
+    Prepare,
+    Commit(Vector<u8>),
+}
+
+fn copyPhaseOf(app: borrow S3App, req: borrow S3Request) -> Result<CopyPhase, AllocError> {
+    if (!app.cluster) { return Ok(CopyPhase.Whole); }
+    match (headerOf(req, COPY_COMMIT_FIELD)) {
+        Some(t) => { return Ok(CopyPhase.Commit(copyBytes(t)?)); }
+        null => {}
+    }
+    return Ok(if (headerOf(req, COPY_PREPARE_FIELD).isSome()) CopyPhase.Prepare else CopyPhase.Whole);
+}
+
+fn isPrepare(phase: borrow CopyPhase) -> bool => match (phase) {
+    CopyPhase.Prepare => true,
+    _ => false,
+};
+
+/// What a copy's commit needs, kept between its two steps.
+struct PreparedCopy {
+    token: Vector<u8>;
+    bucket: Vector<u8>;
+    key: Vector<u8>;
+    /// The part's number, for UploadPartCopy; 0 for CopyObject.
+    part: u32;
+    uploadId: [u8; 16];
+    contentType: String;
+    metadata: Vector<u8>;
+    /// The copy's checksum and its algorithm's extras.
+    checksum: Vector<u8>;
+    extras: Vector<u8>;
+    finished: FinishedObject;
+    /// The destination's envelope, when it is sealed.
+    envelope: Vector<u8>;
+    sealing: bool;
+    sourceVersioned: bool;
+    sourceVersionId: [u8; 16];
+    extents: Vector<u64>;
+    madeMillis: i64;
+}
+
+/// The extents a finished object is in; none for an inline one.
+fn extentIdsOf(finished: borrow FinishedObject) -> Result<Vector<u64>, AllocError> {
+    var out = Vector<u64>.create();
+    match (borrow finished.body) {
+        ObjectBody.Extents(refs) => {
+            for (i in 0..refs.length) { out.push(refs[i].id)?; }
+        }
+        ObjectBody.Inline(_) => {}
+    }
+    return Ok(out);
+}
+
+/// Takes out the prepared copies older than `PREPARED_COPY_MS` at `now`; their extents, to let the sweep have.
+fn takeExpired(list: borrow mut Vector<PreparedCopy>, now: i64) -> Result<Vector<u64>, AllocError> {
+    var gone = Vector<u64>.create();
+    var i = 0usize;
+    while (i < list.length) {
+        if (now - list[i].madeMillis >= PREPARED_COPY_MS) {
+            let p = list.swapRemove(i);
+            gone.extend(p.extents.view())?;
+        } else {
+            i += 1;
+        }
+    }
+    return Ok(gone);
+}
+
+/// Extents the sweep spares again (ADR-0146 §2), under the store.
+async fn spareCopyExtents(app: borrow S3App, ids: Slice<u64>) -> Result<void, S3Fail> {
+    if (ids.length == 0) { return Ok(); }
+    var guard = await lockStore(app)?;
+    guard.data().spareExtents(ids)?;
+    return Ok();
+}
+
+/// Extents the sweep may have again: committed, or abandoned.
+async fn unspareCopyExtents(app: borrow S3App, ids: Slice<u64>) -> Result<void, S3Fail> {
+    if (ids.length == 0) { return Ok(); }
+    var guard = await lockStore(app)?;
+    guard.data().unspareExtents(ids);
+    return Ok();
+}
+
+/// Keeps `p` under a new token, and answers the first step with it and its extents. Copies kept past their time go
+/// first, their extents let go.
+async fn keepPrepared(app: borrow S3App, p: PreparedCopy, exchange: borrow mut Exchange) -> Result<void, S3Fail> {
+    var kept = p;
+    var raw = [0u8; 16];
+    if (Random.fill(mut raw[..]).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+    var token = Vector<u8>.create();
+    appendHexBytes(mut token, raw[..])?;
+    kept.token = copyBytes(token.view())?;
+    kept.madeMillis = Clock.unixMillis();
+    var ids = Vector<u8>.create();
+    for (i in 0..kept.extents.length) {
+        if (i > 0) { ids.push(',')?; }
+        var one = [0u8; 8];
+        one[..].writeBE(0, kept.extents[i]);
+        appendHexBytes(mut ids, one[..])?;
+    }
+    var expired = Vector<u64>.create();
+    {
+        var guard = match (await app.prepared.lock()) {
+            Ok(g) => g,
+            Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+        };
+        let list = guard.data();
+        expired = takeExpired(list, kept.madeMillis)?;
+        list.push(kept)?;
+    }
+    await unspareCopyExtents(app, expired.view())?;
+    exchange.header(COPY_TOKEN_FIELD, token.view())?;
+    exchange.header(COPY_EXTENTS_FIELD, ids.view())?;
+    await exchange.send(Status.ok(), "".bytes())?;
+    return Ok();
+}
+
+/// The prepared copy of `token`, taken out, when it is for this request's key (and part): null when it is not here
+/// (another leader's, expired, or committed already).
+async fn takePrepared(
+    app: borrow S3App,
+    req: borrow S3Request,
+    token: Slice<u8>,
+    part: u32,
+) -> Result<PreparedCopy?, S3Fail> {
+    var found: PreparedCopy? = null;
+    var expired = Vector<u64>.create();
+    {
+        var guard = match (await app.prepared.lock()) {
+            Ok(g) => g,
+            Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
+        };
+        let list = guard.data();
+        expired = takeExpired(list, Clock.unixMillis())?;
+        for (i in 0..list.length) {
+            let p = borrow list[i];
+            if (p.token.view() == token && p.bucket.view() == req.bucket.bytes() && p.key.view() == req.key.bytes() &&
+                p.part == part) {
+                found = Some(list.swapRemove(i));
+                break;
+            }
+        }
+    }
+    await unspareCopyExtents(app, expired.view())?;
+    return Ok(found);
+}
+
+/// A CopyObject's second step: its prepared copy committed as a whole copy's is, the destination's conditions checked
+/// now; ServiceUnavailable when it is not here, so the copy is done again.
+async fn commitPreparedObject(
+    app: borrow S3App,
+    req: borrow S3Request,
+    exchange: borrow mut Exchange,
+    token: Slice<u8>,
+    condition: PutIf,
+    etags: Slice<u8>,
+) -> Result<void, S3Fail> {
+    let p = await takePrepared(app, req, token, 0)? ?? { return Err(S3Fail.Code(S3Code.ServiceUnavailable)); };
+    if (p.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", p.sourceVersionId)?; }
+    let committed = await commitPut(
+        app,
+        req.bucket.view(),
+        req.key.view(),
+        p.contentType.view(),
+        p.metadata.view(),
+        p.extras.view(),
+        borrow p.finished,
+        condition,
+        etags,
+    );
+    // Committed, its extents are named (by its staged entry, then its version); refused, they are no one's.
+    await unspareCopyExtents(app, p.extents.view())?;
+    let outcome = committed?;
+    writtenVersionHeader(exchange, borrow outcome)?;
+    if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), null)?; }
+    let directory = inDirectoryBucket(req.bucket.view());
+    return await sendCopyResult(exchange, "CopyObjectResult", borrow outcome.md5, directory, outcome.extras.view());
+}
+
+/// An UploadPartCopy's second step, as `commitPreparedObject`.
+async fn commitPreparedPart(
+    app: borrow S3App,
+    req: borrow S3Request,
+    exchange: borrow mut Exchange,
+    token: Slice<u8>,
+    number: u32,
+    id: [u8; 16],
+) -> Result<void, S3Fail> {
+    let p = await takePrepared(app, req, token, number)? ?? { return Err(S3Fail.Code(S3Code.ServiceUnavailable)); };
+    if (p.uploadId[..] != id[..]) {
+        await unspareCopyExtents(app, p.extents.view())?;
+        return Err(S3Fail.Code(S3Code.ServiceUnavailable));
+    }
+    if (p.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", p.sourceVersionId)?; }
+    if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), null)?; }
+    let committed = await commitPart(
+        app,
+        req.bucket.view(),
+        req.key.view(),
+        id,
+        number,
+        p.checksum.view(),
+        borrow p.finished,
+    );
+    await unspareCopyExtents(app, p.extents.view())?;
+    let md5 = committed?;
+    return await sendCopyResult(exchange, "CopyPartResult", borrow md5, false, p.extras.view());
+}

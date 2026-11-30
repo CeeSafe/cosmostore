@@ -84,11 +84,6 @@ fn parseCopyRange(text: Slice<u8>, size: u64) -> Result<RangeSpan, S3Code> {
     return Ok(RangeSpan { from: a, to: b + 1 });
 }
 
-/// What one copy copies at most on a cluster (the M39 exit review's H2): a shard takes one write at a time, and a copy
-/// holds it for as long as it runs, so a copy is bounded as a request's body is there (64 MiB). A larger copy goes as
-/// an upload's parts (UploadPartCopy of ranges), as the CLI and the SDKs' managed copies send it.
-const CLUSTER_COPY_MAX: u64 = 67108864;
-
 /// Where a copy goes: a new version of a key, or a part of an upload.
 enum CopyTarget {
     Object,
@@ -495,7 +490,14 @@ fn finishCopy(writer: borrow mut ObjectWriter, pipe: borrow mut CopyPipe) -> Res
 /// Streams the planned bytes into the writer, through `opener` and `sealer`, and finishes it. The reader (and its
 /// pins) goes when this returns. The copy's size and MD5 are its plaintext's, except an SSE-C destination's ETag,
 /// which is the MD5 of what is stored (ADR-0046 §6).
-async fn runCopy(plan: CopyPlan, opener: SseStream?, sealer: SseSealer?) -> Result<CopyResult, S3Fail> {
+async fn runCopy(
+    app: borrow S3App,
+    plan: CopyPlan,
+    opener: SseStream?,
+    sealer: SseSealer?,
+    spared: borrow mut Vector<u64>,
+    spare: bool,
+) -> Result<CopyResult, S3Fail> {
     var p = plan;
     var writer = p.writer;
     var sum = RunningChecksum.create(p.algorithm);
@@ -534,6 +536,7 @@ async fn runCopy(plan: CopyPlan, opener: SseStream?, sealer: SseSealer?) -> Resu
                     Ok() => {}
                     Err(e) => { return Err(storeFail(e, 0)); }
                 }
+                if (spare) { await spareNew(app, borrow writer, spared)?; }
             }
             // Short of the size its copy read said: the copy fails, nothing committed.
             if (pipe.left != 0) { return Err(S3Fail.Code(S3Code.InternalError)); }
@@ -554,6 +557,7 @@ async fn runCopy(plan: CopyPlan, opener: SseStream?, sealer: SseSealer?) -> Resu
                     Err(e) => { return Err(storeFail(e, 0)); }
                 };
                 if (n == 0) { break; }
+                if (spare) { await spareNew(app, borrow writer, spared)?; }
             }
             if (pipe.left != 0) { return Err(S3Fail.Code(S3Code.InternalError)); }
         }
@@ -563,6 +567,21 @@ async fn runCopy(plan: CopyPlan, opener: SseStream?, sealer: SseSealer?) -> Resu
         Ok(f) => f,
         Err(e) => { return Err(storeFail(e, 0)); }
     };
+    if (spare) {
+        let all = extentIdsOf(borrow finished)?;
+        var fresh = Vector<u64>.create();
+        for (id in all.view()) {
+            var known = false;
+            for (s in spared.view()) {
+                if (s == id) { known = true; }
+            }
+            if (!known) {
+                fresh.push(id)?;
+                spared.push(id)?;
+            }
+        }
+        await spareCopyExtents(app, fresh.view())?;
+    }
     if (sealing) {
         finished.size = p.size;
         let md5 = pipe.md5.finish();
@@ -574,6 +593,43 @@ async fn runCopy(plan: CopyPlan, opener: SseStream?, sealer: SseSealer?) -> Resu
     var checksum = Vector<u8>.create();
     sum.finishInto(mut checksum)?;
     return Ok(CopyResult { finished: finished, algorithm: p.algorithm, checksum: checksum });
+}
+
+/// A copy's first step (ADR-0146 §2): the extents its writer has made since the last call spared from the sweep as
+/// soon as they are made, so a long copy's first extents are not taken for orphans while it writes the rest.
+async fn spareNew(
+    app: borrow S3App,
+    writer: borrow ObjectWriter,
+    spared: borrow mut Vector<u64>,
+) -> Result<void, S3Fail> {
+    if (writer.extentCount() <= spared.length) { return Ok(); }
+    let ids = writer.extentIds()?;
+    var fresh = Vector<u64>.create();
+    for (i in spared.length..ids.length) {
+        fresh.push(ids[i])?;
+        spared.push(ids[i])?;
+    }
+    return await spareCopyExtents(app, fresh.view());
+}
+
+/// `runCopy` for a copy in `phase`: a first step's extents spared, and let go again when it fails.
+async fn runCopyIn(
+    app: borrow S3App,
+    phase: borrow CopyPhase,
+    plan: CopyPlan,
+    opener: SseStream?,
+    sealer: SseSealer?,
+    spared: borrow mut Vector<u64>,
+) -> Result<CopyResult, S3Fail> {
+    let prepare = isPrepare(phase);
+    let ran = await runCopy(app, plan, opener, sealer, spared, prepare);
+    match (ran) {
+        Ok(c) => { return Ok(c); }
+        Err(e) => {
+            if (prepare) { await unspareCopyExtents(app, spared.view())?; }
+            return Err(e);
+        }
+    }
 }
 
 /// `<CopyObjectResult>` or `<CopyPartResult>`: the new ETag and modification time.
@@ -629,6 +685,14 @@ async fn copyObject(
     // If-Match / If-None-Match on the destination, checked with the commit as for PUT (ADR-0017).
     var etags = Vector<u8>.create();
     let condition = putConditionOf(req, mut etags)?;
+    // A copy's second step on a cluster (ADR-0146): what its first prepared, committed now.
+    let phase = copyPhaseOf(app, req)?;
+    match (borrow phase) {
+        CopyPhase.Commit(token) => {
+            return await commitPreparedObject(app, req, exchange, token.view(), condition, etags.view());
+        }
+        _ => {}
+    }
     let src = copySourceOf(req)?;
     let replace = match (headerOf(req, "x-amz-metadata-directive")) {
         Some(t) => {
@@ -668,7 +732,6 @@ async fn copyObject(
         planned = Some(await openCopy(app, req, borrow src, CopyTarget.Object, [0u8; 16])?);
     }
     let plan = planned ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
-    if (app.cluster && plan.size > CLUSTER_COPY_MAX) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
     // Onto itself with only a class named: that class must not be the one it has (the M12 exit review's B4).
     if (!replace && !resealing && ontoItself) {
         let present = storageClassIn(plan.source.metadata.view())?;
@@ -686,6 +749,8 @@ async fn copyObject(
     };
     // The source's version, when its bucket has versioning (ADR-0041).
     if (plan.source.versioned) { versionHeader(exchange, "x-amz-copy-source-version-id", plan.source.versionId)?; }
+    let sourceVersioned = plan.source.versioned;
+    let sourceVersionId = plan.source.versionId;
     var contentType = String.create();
     var metadata = Vector<u8>.create();
     if (replace) {
@@ -762,9 +827,36 @@ async fn copyObject(
         null => {}
     }
     let sealing = sealer.isSome();
-    let copied = await runCopy(plan, opener, sealer)?;
+    var spared = Vector<u64>.create();
+    let copied = await runCopyIn(app, borrow phase, plan, opener, sealer, mut spared)?;
     var extras = Vector<u8>.create();
     singlePartExtras(copied.algorithm, copied.checksum.view(), mut extras)?;
+    // A copy's first step: kept for its second, which commits it under the shard's gate (ADR-0146 §1).
+    if (isPrepare(borrow phase)) {
+        let extents = extentIdsOf(borrow copied.finished)?;
+        return await keepPrepared(
+            app,
+            PreparedCopy {
+                token: Vector<u8>.create(),
+                bucket: copyBytes(req.bucket.bytes())?,
+                key: copyBytes(req.key.bytes())?,
+                part: 0,
+                uploadId: [0u8; 16],
+                contentType: contentType,
+                metadata: metadata,
+                checksum: copied.checksum,
+                extras: extras,
+                finished: copied.finished,
+                envelope: envelope,
+                sealing: sealing,
+                sourceVersioned: sourceVersioned,
+                sourceVersionId: sourceVersionId,
+                extents: extents,
+                madeMillis: 0,
+            },
+            exchange,
+        );
+    }
     let outcome = await commitPut(
         app,
         req.bucket.view(),
@@ -790,6 +882,12 @@ async fn uploadPartCopy(
 ) -> Result<void, S3Fail> {
     let number = partNumberOf(req)?;
     let id = uploadIdOf(req)?;
+    // A copy's second step on a cluster (ADR-0146).
+    let phase = copyPhaseOf(app, req)?;
+    match (borrow phase) {
+        CopyPhase.Commit(token) => { return await commitPreparedPart(app, req, exchange, token.view(), number, id); }
+        _ => {}
+    }
     let src = copySourceOf(req)?;
     let remote = copyIsRemote(app, req);
     var planned: CopyPlan? = null;
@@ -800,7 +898,6 @@ async fn uploadPartCopy(
         planned = Some(await openCopy(app, req, borrow src, CopyTarget.Part(number), id)?);
     }
     let plan = planned ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
-    if (app.cluster && plan.size > CLUSTER_COPY_MAX) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
     if (plan.source.versioned) { versionHeader(exchange, "x-amz-copy-source-version-id", plan.source.versionId)?; }
     var opener: SseStream? = null;
     if (!remote) { opener = await sourceOpener(app, req, borrow plan)?; }
@@ -828,7 +925,37 @@ async fn uploadPartCopy(
     let sealing = sealer.isSome();
     var envelope = Vector<u8>.create();
     envelope.extend(plan.uploadEnvelope.view())?;
-    let copied = await runCopy(plan, opener, sealer)?;
+    let sourceVersioned = plan.source.versioned;
+    let sourceVersionId = plan.source.versionId;
+    var spared = Vector<u64>.create();
+    let copied = await runCopyIn(app, borrow phase, plan, opener, sealer, mut spared)?;
+    if (isPrepare(borrow phase)) {
+        var partExtras = Vector<u8>.create();
+        singlePartExtras(copied.algorithm, copied.checksum.view(), mut partExtras)?;
+        let extents = extentIdsOf(borrow copied.finished)?;
+        return await keepPrepared(
+            app,
+            PreparedCopy {
+                token: Vector<u8>.create(),
+                bucket: copyBytes(req.bucket.bytes())?,
+                key: copyBytes(req.key.bytes())?,
+                part: number,
+                uploadId: id,
+                contentType: String.create(),
+                metadata: Vector<u8>.create(),
+                checksum: copied.checksum,
+                extras: partExtras,
+                finished: copied.finished,
+                envelope: envelope,
+                sealing: sealing,
+                sourceVersioned: sourceVersioned,
+                sourceVersionId: sourceVersionId,
+                extents: extents,
+                madeMillis: 0,
+            },
+            exchange,
+        );
+    }
     if (sealing) { sseAnswerOf(exchange, envelope.view(), customer)?; }
     let md5 = await commitPart(
         app,
