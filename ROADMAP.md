@@ -7067,3 +7067,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   2.4 s, within a bucket or between two shards; a GET of 200 MiB 1.3 s. M39's slower copies were measured under a
   load average past 100.
 - **Recommended:** A. Waiting for the owner's choice.
+
+### 30 Nov 2026: M40 decided: a copy's data outside the gate (ADR-0145 A); ADR-0146 proposed
+
+- **The owner:** "Go ahead with A".
+- **ADR-0146:**
+  - a copy runs at its destination's leader in two steps: *prepare*, which reads the source and writes and syncs the
+    extents, and *push*, which sends them to a majority one at a time, both outside the gate;
+  - then *commit*, under the gate, which stages and proposes as now;
+  - the cap is lifted to S3's 5 GiB.
+- **Slices:** 1, prepared copies in the S3 server and the store; 2, the front's two steps and the cap lifted; 3, the
+  exit review.
+- **Waiting:** the owner's word on the defaults: a prepared copy kept 15 minutes, extents pushed more than 5 minutes
+  before the commit pushed again, the front waiting 30 minutes for a copy.
