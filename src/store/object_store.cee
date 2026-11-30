@@ -744,6 +744,22 @@ fn extentFileBytes(v: borrow ObjectVersion) -> u64 {
     return total;
 }
 
+/// Extent `id`'s file under `dir`, whole: what a leader pushes to a follower (ADR-0061 §2). An extent's file is not
+/// changed once it is synced, so it is read without the store (the M40 exit review's M5).
+fn readExtentFile(dir: StringView, id: u64) -> Result<Vector<u8>, StoreError> {
+    let path = extentPath(dir, id)?;
+    let file = sio(DurableFile.openRead(path.view()))?;
+    let size = sio(file.size())?;
+    let n = match (checkedTruncate<usize>(size)) {
+        Some(n) => n,
+        null => { return Err(StoreError.EntityTooLarge); }
+    };
+    var out = Vector<u8>.create();
+    out.resize(n, 0)?;
+    sio(file.readExactAt(mut out.viewMut(), 0))?;
+    return Ok(out);
+}
+
 /// Applies one committed record to the state. Recovery and live writes both call this.
 /// `meta` is the record's meta bytes; the payload starts right after it in the segment.
 /// `manifest` is the payload of a PutExtent record (empty otherwise).
@@ -1718,8 +1734,10 @@ struct ObjectStore {
     /// its id): memory only, so a restart forgets them, and a wrong one costs a read, never a wrong answer.
     private lookupHints: HashMap<Vector<u8>, Vector<u8>>;
     /// Extents a copy is writing, or has written and not yet committed (ADR-0146 §2): the Raft sweep spares them.
-    /// Memory only: a restart forgets them, and the copy with them.
-    private sparedExtents: HashMap<u64, bool>;
+    /// Each is held (0), or released at an entry: spared until the log is durable through it, since an entry staged
+    /// and not yet persisted names its extents to no sweep (the M40 exit review's H2). Memory only: a restart forgets
+    /// them, and the copy with them.
+    private sparedExtents: HashMap<u64, u64>;
     private state: StoreState;
     private config: StoreConfig;
     private scratch: Vector<u8>;
@@ -1910,7 +1928,7 @@ struct ObjectStore {
             pendingApplies: Vector<PendingApply>.create(),
             renameTokens: Vector<RenameToken>.create(),
             lookupHints: HashMap<Vector<u8>, Vector<u8>>.create(),
-            sparedExtents: HashMap<u64, bool>.create(),
+            sparedExtents: HashMap<u64, u64>.create(),
             inflightApplies: Vector<PendingApply>.create(),
             publishedNext: publishedNext,
             extentDir: extentDir,
@@ -2803,19 +2821,8 @@ struct ObjectStore {
     }
 
     /// Extent `id`'s file, whole: what a leader pushes, or a replica sends one that lacks it.
-    fn extentFileBytes(borrow this, id: u64) -> Result<Vector<u8>, StoreError> {
-        let path = extentPath(this.extentDir.view(), id)?;
-        let file = sio(DurableFile.openRead(path.view()))?;
-        let size = sio(file.size())?;
-        let n = match (checkedTruncate<usize>(size)) {
-            Some(n) => n,
-            null => { return Err(StoreError.EntityTooLarge); }
-        };
-        var out = Vector<u8>.create();
-        out.resize(n, 0)?;
-        sio(file.readExactAt(mut out.viewMut(), 0))?;
-        return Ok(out);
-    }
+    fn extentFileBytes(borrow this, id: u64) -> Result<Vector<u8>, StoreError> =>
+        readExtentFile(this.extentDir.view(), id);
 
     /// Installs extent `id` as another replica sent it (ADR-0061 §2): its header checked, written in place of one of
     /// the same id, synced, and the directory synced.
@@ -2900,9 +2907,17 @@ struct ObjectStore {
         if (orphans.length == 0) { return Ok(0); }
         let tail = this.extentsOfTail()?;
         var removed = 0usize;
+        let durable = this.journal.durableLsn();
         for (id in orphans.view()) {
-            // A copy's, not yet committed (ADR-0146 §2).
-            if (this.sparedExtents.get(borrow id).isSome()) { continue; }
+            // A copy's, not yet committed (ADR-0146 §2); or released, while an entry before its release point is not
+            // yet durable. Once it is, the tail's check below covers any entry that names it.
+            match (this.sparedExtents.get(borrow id)) {
+                Some(at) => {
+                    if (*at == 0 || durable < *at) { continue; }
+                    let _ = this.sparedExtents.remove(borrow id);
+                }
+                null => {}
+            }
             var pending = false;
             for (t in tail.view()) {
                 if (t == id) { pending = true; }
@@ -6922,16 +6937,35 @@ struct ObjectStore {
 
     /// Spares extents from the Raft sweep until `unspareExtents` (ADR-0146 §2).
     fn spareExtents(borrow mut this, ids: Slice<u64>) -> Result<void, AllocError> {
-        for (id in ids) { let _ = this.sparedExtents.put(id, true)?; }
+        for (id in ids) { let _ = this.sparedExtents.put(id, 0)?; }
         return Ok();
     }
 
-    /// Lets the sweep have extents again: committed, so named, or abandoned.
+    /// Lets the sweep have extents again at once: named by no entry, written or staged (a copy that failed before
+    /// its commit, or expired).
     fn unspareExtents(borrow mut this, ids: Slice<u64>) {
         for (id in ids) { let _ = this.sparedExtents.remove(borrow id); }
     }
 
+    /// Lets the sweep have extents once the log is durable through every entry staged so far (the M40 exit review's
+    /// H2): a copy's commit, staged, names them only once it is persisted. After that an unapplied entry naming them
+    /// spares them, and a version does once it is applied.
+    fn releaseSpared(borrow mut this, ids: Slice<u64>) -> Result<void, AllocError> {
+        let at = this.journal.lastLsn();
+        for (id in ids) {
+            if (at == 0) {
+                let _ = this.sparedExtents.remove(borrow id);
+            } else {
+                let _ = this.sparedExtents.put(id, at)?;
+            }
+        }
+        return Ok();
+    }
+
     /// Whether the sweep spares extent `id` (tests).
+    /// The last entry durable in the log (tests).
+    fn durableEntry(borrow this) -> u64 => this.journal.durableLsn();
+
     fn isSpared(borrow this, id: u64) -> bool => this.sparedExtents.get(borrow id).isSome();
 
     /// How many table records the store has installed since it was opened (`StoreState.catalogInstalls`).

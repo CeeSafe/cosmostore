@@ -7099,3 +7099,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **by hand:**
     - one CopyObject of 1 GiB, 26.9 s within a bucket and 31.8 s between two shards;
     - the destination's leader killed four seconds into a 512 MiB copy, which the client's retry copied in 24 s.
+
+### 30 Nov 2026: M40 slice 3, the exit review (`docs/m40-exit-review.md`)
+
+- **The review:** an independent agent, reading only, found two Highs, five Mediums and three Lows.
+- **Fixed:**
+  - H1: a copy's pushed extents count as fresh from before the push began, and only for the group they went to;
+  - H2 and M1: a copy's extents are released by the front after its commit, at a point in the log, and spared until
+    the log is durable through it (`releaseSpared`), on every path;
+  - M5: extents read to be pushed without the store's lock;
+  - L1 and L2: a prepared copy's age on the monotonic clock, and a forwarded copy waited for past the leader's own
+    waits;
+  - found while checking: an extent's push given 2 minutes, not 30 s.
+- **Recorded:** B1 to B6, first a large CopyObject answering only when it is done, which an SDK's default read
+  timeout can outrun.
+- **Waiting:** ADR-0146's acceptance and M40's close, the owner's.

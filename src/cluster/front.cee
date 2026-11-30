@@ -311,7 +311,8 @@ const FRONT_COPY_MS: u64 = 1800000;
 /// How long the front waits for `raw`'s whole answer: a copy's `FRONT_COPY_MS`, else 30 s.
 fn answerWaitOf(raw: borrow RawMessage) -> u64 {
     for (i in 0..raw.names.length) {
-        if (Ascii.equalsIgnoringCase(raw.names[i].view(), "x-amz-copy-source")) { return FRONT_COPY_MS; }
+        // Past the leader's own wait for its prepare, its push and its commit (the M40 exit review's L2).
+        if (Ascii.equalsIgnoringCase(raw.names[i].view(), "x-amz-copy-source")) { return FRONT_COPY_MS + 900000; }
     }
     return 30000;
 }
@@ -576,7 +577,8 @@ async fn leadWrite(shared: borrow NodeShared, at: usize, raw: borrow RawMessage)
     // A copy in two steps, its data outside the gate (ADR-0146 §1).
     if (rawHasField(raw, "x-amz-copy-source")) { return await leadCopy(shared, at, raw); }
     let none = Vector<u64>.create();
-    return await leadGated(shared, at, raw, none.view(), 0, 30000);
+    let nobody = Vector<u32>.create();
+    return await leadGated(shared, at, raw, none.view(), 0, nobody.view(), 30000);
 }
 
 /// How long a copy's extents, pushed before its commit, count as held by the replicas they went to (ADR-0146 §1): a
@@ -630,10 +632,54 @@ async fn leadCopy(shared: borrow NodeShared, at: usize, raw: borrow RawMessage) 
     }
     // Refused (its conditions, its source, its admission): the answer as it is, nothing kept.
     if (prepared.status != 200 || token.length == 0) { return Ok(prepared); }
-    if (!(await pushIds(shared, slot, extents.view())?)) { return Ok(statusOnly(503)); }
+    let answered = await pushAndCommit(shared, at, raw, token.view(), extents.view());
+    // Whatever came of it, its extents are let go once every entry staged so far is durable (the M40 exit review's H2
+    // and M1): a committed copy's entry then spares them, an abandoned one's do not need it.
+    await releaseOnLeader(slot, extents.view());
+    return answered;
+}
+
+/// A prepared copy's push, outside the gate, and its commit under it.
+async fn pushAndCommit(
+    shared: borrow NodeShared,
+    at: usize,
+    raw: borrow RawMessage,
+    token: Slice<u8>,
+    extents: Slice<u64>,
+) -> Result<RawMessage, NodeFault> {
+    let slot = borrow shared.slots[at];
+    // Its age counted from before its first extent went (the M40 exit review's H1): a follower's sweep counts each
+    // extent's from its arrival. And the group it went to, which the commit's must still be.
     let pushedAt = truncate<u64>(Clock.monotonicNanos() / 1000000);
-    var commit = cloneRawWith(raw, COPY_COMMIT_FIELD, token.view())?;
-    return await leadGated(shared, at, borrow commit, extents.view(), pushedAt, 30000);
+    let group = await shardGroupOf(slot)?;
+    if (!(await pushIds(shared, slot, extents)?)) { return Ok(statusOnly(503)); }
+    var commit = cloneRawWith(raw, COPY_COMMIT_FIELD, token)?;
+    return await leadGated(shared, at, borrow commit, extents, pushedAt, group.view(), 30000);
+}
+
+/// A copy's extents let go on the leader's store once the log is durable through every entry staged so far.
+async fn releaseOnLeader(slot: borrow ShardSlot, ids: Slice<u64>) {
+    if (ids.length == 0) { return; }
+    match (await slot.store.get().lock()) {
+        Ok(g) => {
+            var guard = g;
+            let _ = guard.data().releaseSpared(ids);
+        }
+        Err(_) => {}
+    }
+}
+
+/// Whether two groups have the same members.
+fn sameMembers(a: Slice<u32>, b: Slice<u32>) -> bool {
+    if (a.length != b.length) { return false; }
+    for (x in a) {
+        var found = false;
+        for (y in b) {
+            if (x == y) { found = true; }
+        }
+        if (!found) { return false; }
+    }
+    return true;
 }
 
 /// `raw` with one more field.
@@ -674,6 +720,7 @@ async fn leadGated(
     raw: borrow RawMessage,
     pushed: Slice<u64>,
     pushedAt: u64,
+    pushedTo: Slice<u32>,
     waitMs: u64,
 ) -> Result<RawMessage, NodeFault> {
     let slot = borrow shared.slots[at];
@@ -712,7 +759,8 @@ async fn leadGated(
     // already, unless too long ago (ADR-0146 §1).
     let now = truncate<u64>(Clock.monotonicNanos() / 1000000);
     let none = Vector<u64>.create();
-    let skip = if (pushed.length > 0 && now - pushedAt < PUSHED_FRESH_MS) pushed else none.view();
+    let sameGroup = pushed.length > 0 && sameMembers(pushedTo, (await shardGroupOf(slot)?).view());
+    let skip = if (sameGroup && now - pushedAt < PUSHED_FRESH_MS) pushed else none.view();
     if (!(await pushExtents(shared, slot, skip)?)) {
         await abandonStaged(slot);
         return Ok(statusOnly(503));
@@ -852,7 +900,16 @@ async fn pushAll(shared: borrow NodeShared, slot: borrow ShardSlot, peer: u32, s
         let built = body.pushLE(shard).isOk() && body.pushLE(ids[k]).isOk() && body.extend(file.view()).isOk();
         if (!built) { return false; }
         let empty = RawMessage.empty();
-        match (await exchangeRaw(shared, url.view(), borrow empty, Some("/extent"), body.view())) {
+        // An extent is up to 64 MiB, written and synced at the follower: more than a small request's 30 s on a busy
+        // node (found by M40's smoke under a load average past 100).
+        match (await exchangeRawWithin(
+            shared,
+            url.view(),
+            borrow empty,
+            Some("/extent"),
+            body.view(),
+            EXTENT_PUSH_MS,
+        )) {
             Ok(reply) => {
                 if (reply.status != 204) { return false; }
             }
@@ -862,14 +919,23 @@ async fn pushAll(shared: borrow NodeShared, slot: borrow ShardSlot, peer: u32, s
     return true;
 }
 
-/// An extent's file, read under its store: null when it cannot be read.
+/// How long a follower has to take one pushed extent.
+const EXTENT_PUSH_MS: u64 = 120000;
+
+/// An extent's file: its path taken under the store, its bytes read without it (the M40 exit review's M5), since an
+/// extent's file is not changed once it is synced, and one being pushed is named or spared. Null when it cannot be
+/// read.
 async fn extentBytesOf(slot: borrow ShardSlot, id: u64) -> Vector<u8>? {
-    var guard = match (await slot.store.get().lock()) {
-        Ok(g) => g,
-        Err(_) => { return null; }
-    };
-    let st = guard.data();
-    return match (await Async.blocking(() => st.extentFileBytes(id))) {
+    var dir = String.create();
+    {
+        var guard = match (await slot.store.get().lock()) {
+            Ok(g) => g,
+            Err(_) => { return null; }
+        };
+        if (dir.append(guard.data().extentDirectory()).isErr()) { return null; }
+    }
+    let d = dir.view();
+    return match (await Async.blocking(() => readExtentFile(d, id))) {
         Ok(b) => Some(b),
         Err(_) => null,
     };
