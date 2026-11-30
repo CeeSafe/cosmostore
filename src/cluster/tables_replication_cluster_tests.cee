@@ -6,7 +6,8 @@ import web_http;
 import web_client;
 
 /// The replica's shard as a test sets it: what a HEAD finds, which part it refuses, how it answers a completion; and
-/// what it was asked, one line a request (`HEAD`, `POST uploads`, `PUT part 2`, `PUT`, `POST complete`, `DELETE`).
+/// what it was asked, one line a request (`HEAD`, `POST uploads`, `PUT part <n> <bytes>`, `PUT`, `POST complete`,
+/// `DELETE`), each with `marks`.
 struct FakeReplica {
     /// The size of the file at the key, if one is there.
     there: u64?;
@@ -51,6 +52,23 @@ struct FakeReplica {
 
 fn fakeAnswer(status: u16, etag: Slice<u8>, length: u64?, body: Slice<u8>) -> Result<RemoteAnswer, AllocError> =>
     Ok(RemoteAnswer { status: status, etag: copyBytes(etag)?, length: length, body: copyBytes(body)? });
+
+/// What a request's line adds about how it was sent (the M38 exit review): ` *` when it carries `If-None-Match: *`,
+/// and ` no-upload` when it should name the upload (a part, a completion, an abort) and does not name `up-1`.
+fn marks(
+    line: borrow mut Vector<u8>,
+    extra: Slice<HeaderPair>,
+    query: Slice<u8>,
+    needsUpload: bool,
+) -> Result<void, AllocError> {
+    for (i in 0..extra.length) {
+        if (Ascii.equalsIgnoringCase(extra[i].name.view(), "if-none-match") && extra[i].value.view() == "*".bytes()) {
+            line.extend(" *".bytes())?;
+        }
+    }
+    if (needsUpload && findBytes(query, "uploadId=up-1".bytes(), 0).isNull()) { line.extend(" no-upload".bytes())?; }
+    return Ok();
+}
 
 /// The part number a part's query names, `partNumber=<n>&…`.
 fn partOf(query: Slice<u8>) -> u64 {
@@ -105,7 +123,9 @@ impl ReplicaRemote for FakeReplica {
                         "<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>".bytes(),
                     )
                 } else {
-                    this.note("POST complete")?;
+                    var line = copyBytes("POST complete".bytes())?;
+                    marks(mut line, extra, query, true)?;
+                    this.asked.push(line)?;
                     if (this.completeStatus == 200 && findBytes(
                         this.completeBody.view(),
                         "<Error>".bytes(),
@@ -121,6 +141,9 @@ impl ReplicaRemote for FakeReplica {
                     let part = partOf(query);
                     var line = copyBytes("PUT part ".bytes())?;
                     appendDecimal(mut line, part)?;
+                    line.push(' ')?;
+                    appendDecimal(mut line, bytes.length as u64)?;
+                    marks(mut line, extra, query, true)?;
                     this.asked.push(line)?;
                     if (part == this.refusePart) {
                         fakeAnswer(500, "".bytes(), null, "".bytes())
@@ -129,13 +152,17 @@ impl ReplicaRemote for FakeReplica {
                         fakeAnswer(200, "\"etag\"".bytes(), null, "".bytes())
                     }
                 } else {
-                    this.note("PUT")?;
+                    var line = copyBytes("PUT".bytes())?;
+                    marks(mut line, extra, query, false)?;
+                    this.asked.push(line)?;
                     this.received.extend(bytes.view())?;
                     fakeAnswer(if (this.there.isSome()) 412 else 200, "\"etag\"".bytes(), null, "".bytes())
                 }
             }
             Method.Delete => {
-                this.note("DELETE")?;
+                var line = copyBytes("DELETE".bytes())?;
+                marks(mut line, extra, query, true)?;
+                this.asked.push(line)?;
                 this.open = false;
                 this.aborted = true;
                 fakeAnswer(204, "".bytes(), null, "".bytes())
@@ -181,7 +208,8 @@ async fn replicaFilePathsAgainstItsShard() -> Result<void, TestFailure> {
     var fake = FakeReplica.create();
     Check.isTrue(await sendTo(mut fake, size)?, "sent in parts")?;
     Check.isTrue(
-        fake.log().view() == "HEAD;POST uploads;PUT part 1;PUT part 2;PUT part 3;POST complete".bytes(),
+        fake.log().view() ==
+            "HEAD;POST uploads;PUT part 1 16777216;PUT part 2 16777216;PUT part 3 1000;POST complete *".bytes(),
         "its requests",
     )?;
     Check.isTrue(fake.received.view() == fileBytes(size).view(), "its bytes, in order")?;
@@ -201,7 +229,7 @@ async fn replicaFilePathsAgainstItsShard() -> Result<void, TestFailure> {
     refused.refusePart = 2;
     Check.isTrue(!(await sendTo(mut refused, size)?), "a part refused: failed")?;
     Check.isTrue(
-        refused.log().view() == "HEAD;POST uploads;PUT part 1;PUT part 2;DELETE".bytes(),
+        refused.log().view() == "HEAD;POST uploads;PUT part 1 16777216;PUT part 2 16777216;DELETE".bytes(),
         "aborted after the refused part",
     )?;
     Check.isTrue(!refused.open && refused.aborted, "no upload left")?;
@@ -218,7 +246,7 @@ async fn replicaFilePathsAgainstItsShard() -> Result<void, TestFailure> {
     // A file of one part or less: one PUT, and 412 is done.
     var small = FakeReplica.create();
     Check.isTrue(await sendTo(mut small, 1000)?, "a small file sent")?;
-    Check.isTrue(small.log().view() == "PUT".bytes() && small.received.view() == fileBytes(1000).view(), "one PUT")?;
+    Check.isTrue(small.log().view() == "PUT *".bytes() && small.received.view() == fileBytes(1000).view(), "one PUT")?;
     var smallThere = FakeReplica.create();
     smallThere.there = Some(1000);
     Check.isTrue(await sendTo(mut smallThere, 1000)?, "a small file there: 412, done")?;

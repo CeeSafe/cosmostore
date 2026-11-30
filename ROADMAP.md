@@ -6949,3 +6949,23 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - `replicaFilePathsAgainstItsShard`: parts sent, the HEAD skip, another size refused, a refused part aborting, a
     completion's error and its 412, a small file (mutation-checked three times);
   - `replicaFinishesRacedKeepTheLater`: two finishes in either order leave the later version (mutation-checked).
+
+### 30 Nov 2026: M38 slice 4, the exit review (`docs/m38-exit-review.md`)
+
+- **The review:** an independent agent, reading only, found one Medium and four Lows. Nothing loses or corrupts
+  stored data, and it could not break slice 1's claim.
+- **Fixed:**
+  - Medium: `routeRequest` (a whole answer's routing, older than M38) counted only its pauses, so a silent peer held
+    a HEAD or a listing for 100 tries of 30 s. It now counts the time since it began, and the stream smoke checks
+    it.
+  - Lows:
+    - the proxy stalls only connections opened during a stall, and the smoke checks before each read that node 2
+      still leads;
+    - the old node is built with its own pins;
+    - only a table bucket's store bucket raises `catalogInstalls`;
+    - the stand-in shard checks `If-None-Match`, the upload's id and each part's size;
+    - a refused finish leaves no metadata file;
+    - node 2's open files are checked too.
+- **Recorded:** B1 (an old leader's whole answer has no limit on the whole), B2 (ADR-0142 §4's kept items), B3 (two
+  tests not written).
+- **Waiting:** ADR-0142's acceptance and M38's close, the owner's.

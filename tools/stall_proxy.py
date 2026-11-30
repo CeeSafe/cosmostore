@@ -3,10 +3,15 @@
 
     stall_proxy.py <listen port> <target port> <flag file>
 
-Forwards every connection on 127.0.0.1:<listen port> to 127.0.0.1:<target port>, both ways. While <flag file>
-exists, a connection's answer (target to client) is forwarded for 1 MiB more (or as many bytes as the file holds, as
-a decimal number), then no more bytes of it are sent: the connection stays open, and silent. Once the flag file is gone, a connection that dropped bytes is closed at its next
-bytes (its stream is no longer whole), and the others are forwarded whole.
+Forwards every connection on 127.0.0.1:<listen port> to 127.0.0.1:<target port>, both ways.
+
+- A connection opened while <flag file> exists stalls: its answer (target to client) is forwarded for 1 MiB (or as
+  many bytes as the file holds, as a decimal number), then no more bytes of it are sent. The connection stays open,
+  and silent.
+- A connection opened before the flag is never stalled. That includes the shards' own long-lived traffic, so a stall
+  reaches the reads it is meant for, not the raft messages that keep a shard's leader.
+- Once the flag file is gone, a connection that dropped bytes is closed at its next bytes, since its stream is no
+  longer whole.
 """
 import os
 import socket
@@ -69,7 +74,8 @@ def serve(listen_port, target_port, flag):
             client.close()
             continue
         threading.Thread(target=pipe, args=(client, target, flag, False), daemon=True).start()
-        threading.Thread(target=pipe, args=(target, client, flag, True), daemon=True).start()
+        # Only a connection opened while the flag exists may stall.
+        threading.Thread(target=pipe, args=(target, client, flag, os.path.exists(flag)), daemon=True).start()
 
 
 if __name__ == "__main__":

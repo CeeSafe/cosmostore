@@ -93,10 +93,20 @@ for i in $(seq 1 24); do
     on 1 s3api create-bucket --bucket "$b" > /dev/null 2>&1 || continue
     for k in 1 2 3 4 5 6; do echo "$k" | on 1 s3 cp - "s3://$b/w$k" > /dev/null 2>&1; done
     after=$(lasts)
-    leader=$(paste -d' ' <(echo "$before") <(echo "$after") | awk '{ d = $5 - $2; if (d > best) { best = d; l = $6 } } END { print l }')
-    if [ "$leader" = 2 ]; then bucket="$b"; break; fi
+    grew=$(paste -d' ' <(echo "$before") <(echo "$after") | awk '{ d = $5 - $2; if (d > best) { best = d; s = $4; l = $6 } } END { print s, l }')
+    if [ "${grew#* }" = 2 ]; then bucket="$b"; shard="${grew%% *}"; break; fi
 done
 check "a bucket whose shard node 2 leads" "$([ -n "$bucket" ] && echo found)" found
+# Before each read: node 2 still leads the bucket's shard (the M38 exit review), so the read is the one meant, through
+# a peer; waited for up to 10 s if an election moved it.
+leads2() {
+    for i in $(seq 1 50); do
+        [ "$(status 1 | awk -v s="$shard" '$1 == s { print $4 }')" = 2 ] && return 0
+        pause 0.2
+    done
+    fail "node 2 no longer leads the bucket's shard ($1)"
+    return 1
+}
 
 mib=72
 [ -n "$OLD" ] && mib=40
@@ -104,11 +114,13 @@ head -c $((mib << 20)) /dev/urandom > big.bin
 on 3 s3 cp big.bin "s3://$bucket/big.bin" > /dev/null 2>&1
 check "$mib MiB put" "$(on 1 s3api head-object --bucket "$bucket" --key big.bin --query ContentLength --output text 2>&1)" $((mib << 20))
 for n in 1 3; do
+    leads2 "whole read through node $n"
     got=$(raw timed-get "$(endpoint $n)" "$bucket" big.bin 30 whole.bin)
     check "$mib MiB in one GET through node $n, its leader node 2${OLD:+ (not upgraded)}" "$(echo "$got" | awk '{ print $1, ($2 == $3) }') $(cmp -s whole.bin big.bin && echo same)" "200 1 same"
 done
 
 # A peer that stalls mid-answer: node 2's answers stop after 1 MiB.
+leads2 "the stall"
 touch stall
 got=$(raw timed-get "$(endpoint 1)" "$bucket" big.bin 60 cut.bin)
 rm -f stall
@@ -123,13 +135,24 @@ else
 fi
 check "a stalled peer: ended within the idle limit and 5 s ($took s)" "$([ "$took" -le $((IDLE_MS / 1000 + 5)) ] && echo within)" within
 # A peer that answers nothing at all: the front's try ends at the idle limit, and it gives up as a read does.
+leads2 "the silence"
 echo 0 > stall
 got=$(raw timed-get "$(endpoint 1)" "$bucket" big.bin 120 cut.bin)
 rm -f stall
 check "a silent peer: no 200" "$(echo "$got" | awk '{ print ($1 == 200) ? "200" : "none" }')" none
 took=$(echo "$got" | awk '{ print int($4) }')
 check "a silent peer: ended within twice the idle limit and 5 s ($took s)" "$([ "$took" -le $((2 * IDLE_MS / 1000 + 5)) ] && echo within)" within
-# The stall may have cut the shards' own traffic between the nodes too: a read is answered whole within 15 s.
+# The same for a request answered whole, not streamed (a HEAD, through `routeRequest`): its try ends at the front's
+# client's 30 s, and it gives up after it, not after 100 of them (the M38 exit review).
+leads2 "the silent HEAD"
+echo 0 > stall
+began=$(date +%s)
+headcode=$(AWS_MAX_ATTEMPTS=1 on 1 s3api head-object --bucket "$bucket" --key big.bin --cli-read-timeout 300 2>&1 | sed -n 's/.*error occurred (\([0-9A-Za-z]*\)).*/\1/p' | head -1)
+took=$(( $(date +%s) - began ))
+rm -f stall
+check "a silent peer, a HEAD: refused, not answered ($headcode)" "$([ -n "$headcode" ] && echo refused)" refused
+check "a silent peer, a HEAD: ended within the front's 30 s and 10 s ($took s)" "$([ "$took" -le 40 ] && echo within)" within
+# A read after them: answered whole within 15 s (a stalled connection is closed at its next bytes).
 for i in $(seq 1 15); do
     got=$(raw timed-get "$(endpoint 1)" "$bucket" big.bin 30 again.bin)
     [ "$(echo "$got" | awk '{ print $1 }')" = 200 ] && break
@@ -137,18 +160,24 @@ for i in $(seq 1 15); do
 done
 check "node 1 serves the next read whole" "$(echo "$got" | awk '{ print $1, ($2 == $3) }') $(cmp -s again.bin big.bin && echo same)" "200 1 same"
 
-# Clients gone mid-answer (B7): node 1's open files come back.
-openfiles() { lsof -p "${PIDS[1]}" 2>/dev/null | wc -l | tr -d ' '; }
+# Clients gone mid-answer (B7): the open files of node 1 (the front) and node 2 (the leader that was sending) come
+# back.
+openfiles() { lsof -p "${PIDS[$1]}" 2>/dev/null | wc -l | tr -d ' '; }
+leads2 "clients gone"
 pause 1
-before=$(openfiles)
+before1=$(openfiles 1)
+before2=$(openfiles 2)
 for i in $(seq 1 50); do raw abort-get "$(endpoint 1)" "$bucket" big.bin $((1 << 20)) > /dev/null; done
-after=$before
-for i in $(seq 1 50); do
-    after=$(openfiles)
-    [ "$after" -le $((before + 8)) ] && break
-    pause 0.2
+for n in 1 2; do
+    before=$(eval echo "\$before$n")
+    after=$before
+    for i in $(seq 1 50); do
+        after=$(openfiles $n)
+        [ "$after" -le $((before + 8)) ] && break
+        pause 0.2
+    done
+    check "50 clients gone mid-answer: node $n's open files back ($before, then $after)" "$([ "$after" -le $((before + 8)) ] && echo back)" back
 done
-check "50 clients gone mid-answer: node 1's open files back ($before, then $after)" "$([ "$after" -le $((before + 8)) ] && echo back)" back
 got=$(raw timed-get "$(endpoint 1)" "$bucket" big.bin 30 last.bin)
 check "node 1 serves a read whole after them" "$(echo "$got" | awk '{ print $1, ($2 == $3) }') $(cmp -s last.bin big.bin && echo same)" "200 1 same"
 
