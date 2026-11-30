@@ -5,6 +5,11 @@ usage:
   s3_raw.py chunked-put  ENDPOINT BUCKET KEY FILE [CHUNK]   signed aws-chunked PUT (STREAMING-AWS4-HMAC-SHA256-PAYLOAD)
   s3_raw.py bad-chunk    ENDPOINT BUCKET KEY FILE           the same with one data byte changed: expects 403
   s3_raw.py abort-get    ENDPOINT BUCKET KEY BYTES          reads BYTES of a GET, then drops the connection
+  s3_raw.py copy-raw     ENDPOINT BUCKET KEY SOURCE [NAME:VALUE...]
+                                                            a CopyObject, its answer read whole (chunked or not):
+                                                            prints its status, `chunked` or `whole`, the spaces between
+                                                            its XML declaration and its element, and that element's
+                                                            name, or its error code (`Error:<Code>`)
   s3_raw.py timed-get    ENDPOINT BUCKET KEY SECONDS OUT  a GET read to its end, or until the connection closes or
                                                             goes SECONDS without a byte: prints its status, the body's
                                                             bytes got and its content-length, and the seconds taken;
@@ -193,6 +198,47 @@ def timed_get(endpoint, bucket, key, idle, out):
     return status, got, length, time.time() - start
 
 
+def copy_raw(endpoint, bucket, key, source, fields):
+    s, host = connect(endpoint)
+    path = f"/{bucket}/{urllib.parse.quote(key)}"
+    extra = {n.lower(): v for n, v in (f.split(":", 1) for f in fields)}
+    extra["x-amz-copy-source"] = source
+    headers, *_ = authorize("PUT", host, path, extra, hashlib.sha256(b"").hexdigest())
+    s.sendall((f"PUT {path} HTTP/1.1\r\n" + "".join(f"{n}: {v}\r\n" for n, v in headers.items())
+               + "content-length: 0\r\nconnection: close\r\n\r\n").encode())
+    data = b""
+    while True:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    s.close()
+    head, _, rest = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    status = int(lines[0].split()[1])
+    fields_ = {l.split(":", 1)[0].lower(): l.split(":", 1)[1].strip() for l in lines[1:] if ":" in l}
+    chunked = fields_.get("transfer-encoding", "").lower() == "chunked"
+    body = b""
+    if chunked:
+        while rest:
+            size_line, _, rest = rest.partition(b"\r\n")
+            size = int(size_line.split(b";")[0], 16)
+            if size == 0:
+                break
+            body += rest[:size]
+            rest = rest[size + 2:]
+    else:
+        body = rest
+    text = body.decode(errors="replace")
+    declaration = '<?xml version="1.0" encoding="UTF-8"?>\n'
+    after = text[len(declaration):] if text.startswith(declaration) else text
+    spaces = len(after) - len(after.lstrip(" "))
+    element = after.lstrip(" ").split(">", 1)[0].lstrip("<").split(" ", 1)[0]
+    if element == "Error":
+        element = "Error:" + after.split("<Code>", 1)[1].split("</Code>", 1)[0]
+    return status, "chunked" if chunked else "whole", spaces, element
+
+
 def presign(endpoint, method, bucket, key, seconds, subresource=None):
     access = os.environ["AWS_ACCESS_KEY_ID"]
     secret = os.environ["AWS_SECRET_ACCESS_KEY"]
@@ -272,6 +318,8 @@ def main():
     elif cmd == "express":
         status, text = express(*sys.argv[2:])
         print(status, text if status < 300 else "")
+    elif cmd == "copy-raw":
+        print(*copy_raw(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]))
     elif cmd == "timed-get":
         status, got, length, took = timed_get(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]), sys.argv[6])
         print(status, got, length, "%.1f" % took)

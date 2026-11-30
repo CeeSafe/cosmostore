@@ -1,6 +1,7 @@
 # ADR-0148: a long copy's answer kept alive (M41)
 
-**Status:** proposed, 30 Nov 2026. M41 is ADR-0147's item A (the owner: "Go ahead with A").
+**Status:** proposed, 30 Nov 2026; the owner took its defaults ("go ahead"). M41 is ADR-0147's item A (the owner:
+"Go ahead with A").
 
 ## Context
 
@@ -68,6 +69,34 @@
        PreconditionFailed, with nothing written.
    - **By hand:** boto3 with its default timeouts copies a 2 GiB object in one CopyObject, on `serve` and on a
      cluster, with one copy done, not several.
+   - **As built** (slices 1 and 2):
+     - **`src/s3/copy_keepalive.cee`:**
+       - `keepCopyAlive`, the head, the declaration, and a space each `copyKeepaliveMs`;
+       - `copyFailed`, an `<Error>` after the 200;
+       - `writeLateResult`.
+     - **`copyObject` and `uploadPartCopy` race a whole copy's run and commit** (`commitWholeObject`,
+       `commitWholePart`) against `keepCopyAlive`, on `serve` only.
+     - **`sendCopyResult` writes the element into the body** once the head is sent.
+     - **The front's `relayCopyKeptAlive`** races `routeRequest` against `keepFrontCopyAlive` for a PUT with a copy
+       source.
+     - **`--copy-keepalive-ms`** on `serve` and `node`.
+     - **On a cluster, a 200 sent early carries none of the shard's headers:** the front does not know the source's
+       version id or the encryption fields before the shard answers. So `x-amz-copy-source-version-id` and the
+       encryption fields are left out with `x-amz-version-id`. `serve` sends them, since its S3 server knows them
+       before the copy runs.
+     - **An error after the 200 has no request id** in its `<Error>`.
+     - **botocore tries a 200 with an `<Error>` again,** as it does against AWS. A copy that fails at its commit is
+       copied again before the client sees PreconditionFailed.
+     - **Measured by hand** (boto3 with its default timeouts, one CopyObject between two shards of a cluster on one
+       machine, into a versioned bucket):
+       - 2 GiB: 50.1 s, one version;
+       - 4 GiB: 113.6 s, past botocore's 60 s, one version, its ETag the source's MD5;
+       - 4 GiB with M40's build, which does not keep the answer alive: "Read timeout" after 180 s, three tries of
+         60 s.
+     - **Found while checking:** under a heavy load on one machine (a load average past 40, or 16 busy processes), a
+       shard's leader can change during a large copy. Its commit then finds itself no longer leading (421), and the
+       copy answers 503: a client tries again. The smoke's raw copy checks try again on 503 as a client does. This
+       was so before M41, and M40's smoke went through the CLI, which retries.
 7. **Slice 3: the exit review,** by an independent agent reading only, with its fixes; `docs/m41-exit-review.md`.
 
 ## For the owner to decide

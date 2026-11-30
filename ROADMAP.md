@@ -7149,3 +7149,22 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - M40's B2 and B5 are kept.
 - **Slices:** 1, `serve`; 2, a cluster's front; 3, the exit review.
 - **Waiting:** the owner's word on the defaults.
+
+### 1 Dec 2026: M41 slices 1 and 2, a long copy's answer kept alive (ADR-0148 §1 to §6)
+
+- **The owner:** "go ahead", taking ADR-0148's defaults.
+- **Built:** a copy past `copyKeepaliveMs` (10 s) answers 200, the XML declaration and a space each 10 s, then its
+  result or an `<Error>`. On `serve` its S3 server races the copy against the keep-alive; on a cluster the client's
+  node's front races its routing against it. `--copy-keepalive-ms` sets the time for tests.
+- **Checked:**
+  - the S3 smoke (a CopyObject and an UploadPartCopy kept alive, the CLI reading them, a failure at the commit as an
+    `<Error>` in the 200, read by the CLI as PreconditionFailed);
+  - the cluster S3 smoke (245, the same through node 3's front between two shards);
+  - the stream smokes and 582 unit tests;
+  - by hand, boto3 with its default timeouts: one CopyObject of 4 GiB between two shards in 113.6 s, one version;
+    M40's build timed out after three tries.
+- **Found:**
+  - on a cluster, a 200 sent early carries none of the shard's headers;
+  - under a load average past 40, a shard's leader can change mid-copy, which answers 503 for the client to try again
+    (so before M41 too). The smoke's raw copies try again as a client does, and its kept-alive checks run last, after
+    the extent counts their failed copy's orphans would change.

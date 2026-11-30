@@ -168,6 +168,8 @@ struct NodeS3Setup {
     tablesCopyPauseMs: u64;
     /// `--stream-idle-ms` (ADR-0142 §2).
     streamIdleMs: u64;
+    /// `--copy-keepalive-ms` (ADR-0148 §3).
+    copyKeepaliveMs: u64;
     /// `--tables-compactions` (ADR-0128 §4).
     tablesCompactions: u64;
     /// `--restore-hour-seconds` (ADR-0102 §6), in ms.
@@ -239,6 +241,8 @@ fn clusterS3App(
         rates: RateLimiter.create(0, 0)?,
         cluster: true,
         prepared: AsyncMutex<Vector<PreparedCopy>>.create(Vector<PreparedCopy>.create())?,
+        // A shard's S3 server answers its front, which keeps the client's answer alive (ADR-0148 §3).
+        copyKeepaliveMs: COPY_KEEPALIVE_MS,
         // Its node's front, for a copy's read of a source on another shard (ADR-0144 §3).
         front: Some(ReplicationTarget {
             id: copyBytes("self".bytes())?,
@@ -1653,6 +1657,10 @@ impl Handler<FrontApp> for FrontHandler {
         if (method == Method.Get && bucket.length > 0) {
             return await routeStreamed(shared, shardOfBucket(borrow shared.file, routed), borrow raw, exchange);
         }
+        // A copy: its client's answer kept alive while its destination's leader copies (ADR-0148 §3).
+        if (method == Method.Put && bucket.length > 0 && sourceBucket.length > 0) {
+            return await relayCopyKeptAlive(shared, shardOfBucket(borrow shared.file, routed), borrow raw, exchange);
+        }
         let answered = if (bucket.length == 0) {
             if (method == Method.Get) await listAllBuckets(
                 shared,
@@ -1690,6 +1698,66 @@ fn shownOf(answer: RawMessage) -> RawMessage {
 
 /// Sends a response as a shard's S3 server gave it: its status, its headers but the framing ones, its body. A HEAD's
 /// answer keeps its Content-Length, the length GET would send, with no content.
+/// A copy routed to its destination's leader, its client's answer kept alive while it runs (ADR-0148 §3): a copy
+/// done within `copyKeepaliveMs` is relayed as any answer, every header with it. After that the client has a 200, the
+/// XML declaration and a space every so often, then the answer's body: its result element, or an `<Error>`.
+async fn relayCopyKeptAlive(
+    shared: borrow NodeShared,
+    shard: u32,
+    raw: borrow RawMessage,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let raced = await Async.race(
+        async () => await routeRequest(shared, shard, raw),
+        async () => await keepFrontCopyAlive(exchange, shared.copyKeepaliveMs),
+    );
+    let answer = match (raced) {
+        Ok(r) => r.value,
+        Err(_) => {
+            // The client gone (the keep-alive could not write), or the routing failed.
+            if (exchange.headSent()) { return Err(HandlerError.Internal); }
+            frontError("InternalError", 500)
+        }
+    };
+    if (!exchange.headSent()) { return await relay(exchange, answer, false); }
+    // After the spaces: the answer's body without its declaration, which went first. A failure's is its `<Error>`;
+    // one with no body (a 503 of the front's own) gets one.
+    var body = Vector<u8>.create();
+    if (answer.status != 200 && answer.body.length == 0) {
+        let code = if (answer.status == 503) "ServiceUnavailable" else "InternalError";
+        if (body.extend("<Error><Code>".bytes()).isErr() || body.extend(code.bytes()).isErr() ||
+            body.extend("</Code><Message>".bytes()).isErr() || body.extend(code.bytes()).isErr() ||
+            body.extend("</Message></Error>".bytes()).isErr()) {
+            return Err(HandlerError.Internal);
+        }
+    } else {
+        let declaration = XML_DECLARATION.bytes();
+        let rest = if (startsWithBytes(answer.body.view(), declaration)) answer.body.view()[declaration.length..]
+            else answer.body.view();
+        if (body.extend(rest).isErr()) { return Err(HandlerError.Internal); }
+    }
+    await exchange.write(body.view())?;
+    await exchange.finish()?;
+    return Ok();
+}
+
+/// The front's `keepCopyAlive`: a 200, the declaration, and a space every `afterMs`, until it is cancelled.
+async fn keepFrontCopyAlive(exchange: borrow mut Exchange, afterMs: u64) -> Result<RawMessage, NodeFault> {
+    if (!(await frontPause(afterMs))) { return Err(NodeFault.Net); }
+    exchange.setStatus(Status.ok());
+    if (exchange.header("content-type", "application/xml".bytes()).isErr()) { return Err(NodeFault.OutOfMemory); }
+    if ((await exchange.write(XML_DECLARATION.bytes())).isErr() || (await exchange.flush()).isErr()) {
+        return Err(NodeFault.Net);
+    }
+    while (true) {
+        if (!(await frontPause(afterMs))) { return Err(NodeFault.Net); }
+        if ((await exchange.write(" ".bytes())).isErr() || (await exchange.flush()).isErr()) {
+            return Err(NodeFault.Net);
+        }
+    }
+    return Err(NodeFault.Net);
+}
+
 async fn relay(exchange: borrow mut Exchange, m: RawMessage, head: bool) -> Result<void, HandlerError> {
     var declared: u64? = null;
     for (i in 0..m.names.length) {

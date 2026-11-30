@@ -370,9 +370,10 @@ bucket's policy decides it, as for a GET. A copy is of up to 5 GiB, as on S3. It
 to the shard's other replicas outside the shard's one-write-at-a-time gate, and only its commit is under it, so a
 long copy does not hold the shard's other writes (ADR-0146). The front waits up to 30 minutes for a copy's answer.
 If the destination's leader changes mid-copy, the copy answers 503, and the client's retry copies it again.
-A copy answers only when it is done: raise a client's read timeout for a single CopyObject of a few GiB (botocore's
-default is 60 s), or copy it by multipart copy, as the CLI and the SDKs' managed transfers do (the M40 exit review's
-B1).
+A copy still running after 10 seconds answers 200 then and sends a space every 10 seconds, as AWS does, so an SDK's
+default read timeout does not run out (ADR-0148). Its result, or an `<Error>` if it fails after all, follows in the
+body. Such an answer carries no `x-amz-version-id`: read the new version from a HEAD of the key. On a cluster it also
+carries no `x-amz-copy-source-version-id` or encryption fields.
 SSE-C is not taken on a cluster's S3 port, which has no TLS, so neither is a copy's SSE-C key.
 A streamed answer whose shard's node sends nothing for 30 s (its first byte, or the next bytes of its body) is cut
 short, and the client's transfer ends before its length: the client retries. `--stream-idle-ms` changes the 30 s, for

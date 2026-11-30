@@ -632,6 +632,77 @@ async fn runCopyIn(
     }
 }
 
+/// A whole copy's parts, for its run beside its kept-alive answer (ADR-0148).
+struct WholeCopy {
+    plan: CopyPlan;
+    opener: SseStream?;
+    sealer: SseSealer?;
+}
+
+/// A part copied and committed: its ETag and its checksum's extras.
+struct PartCopied {
+    md5: [u8; 16];
+    extras: Vector<u8>;
+}
+
+/// A whole CopyObject's run and commit, beside its kept-alive answer: it does not touch the exchange.
+async fn commitWholeObject(
+    app: borrow S3App,
+    req: borrow S3Request,
+    parts: borrow mut (WholeCopy?),
+    spared: borrow mut Vector<u64>,
+    contentType: StringView,
+    metadata: Slice<u8>,
+    condition: PutIf,
+    etags: Slice<u8>,
+) -> Result<PutOutcome, S3Fail> {
+    let none: WholeCopy? = null;
+    let p = replace(mut parts, none) ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
+    let whole = CopyPhase.Whole;
+    let copied = await runCopyIn(app, borrow whole, p.plan, p.opener, p.sealer, spared)?;
+    var extras = Vector<u8>.create();
+    singlePartExtras(copied.algorithm, copied.checksum.view(), mut extras)?;
+    return await commitPut(
+        app,
+        req.bucket.view(),
+        req.key.view(),
+        contentType,
+        metadata,
+        extras.view(),
+        borrow copied.finished,
+        condition,
+        etags,
+    );
+}
+
+/// A whole UploadPartCopy's run and commit, beside its kept-alive answer.
+async fn commitWholePart(
+    app: borrow S3App,
+    req: borrow S3Request,
+    parts: borrow mut (WholeCopy?),
+    spared: borrow mut Vector<u64>,
+    id: [u8; 16],
+    number: u32,
+) -> Result<PartCopied, S3Fail> {
+    let none: WholeCopy? = null;
+    let p = replace(mut parts, none) ?? { return Err(S3Fail.Code(S3Code.InternalError)); };
+    let whole = CopyPhase.Whole;
+    let copied = await runCopyIn(app, borrow whole, p.plan, p.opener, p.sealer, spared)?;
+    let md5 = await commitPart(
+        app,
+        req.bucket.view(),
+        req.key.view(),
+        id,
+        number,
+        copied.checksum.view(),
+        borrow copied.finished,
+    )?;
+    // A part's checksum, alone: COMPOSITE parts have no type of their own to show.
+    var extras = Vector<u8>.create();
+    singlePartExtras(copied.algorithm, copied.checksum.view(), mut extras)?;
+    return Ok(PartCopied { md5: md5, extras: extras });
+}
+
 /// `<CopyObjectResult>` or `<CopyPartResult>`: the new ETag and modification time.
 async fn sendCopyResult(
     exchange: borrow mut Exchange,
@@ -650,6 +721,8 @@ async fn sendCopyResult(
     body.extend("</".bytes())?;
     body.extend(element.bytes())?;
     body.extend(">".bytes())?;
+    // Its 200 started while it ran (ADR-0148): the element, in the body after the spaces.
+    if (exchange.headSent()) { return await writeLateResult(exchange, body.view()); }
     return await sendXml(exchange, borrow body);
 }
 
@@ -828,6 +901,34 @@ async fn copyObject(
     }
     let sealing = sealer.isSome();
     var spared = Vector<u64>.create();
+    // A whole copy on `serve`: its answer kept alive while it runs (ADR-0148 §2). Its encryption's fields are known
+    // now, and go in its head whenever that is sent; its version only at its commit.
+    if (!app.cluster) {
+        if (sealing) { sseAnswerOf(exchange, envelope.view(), customerKeyOf(borrow asked))?; }
+        var parts: WholeCopy? = Some(WholeCopy { plan: plan, opener: opener, sealer: sealer });
+        let partsRef = borrow mut parts;
+        let sparedRef = borrow mut spared;
+        let raced = await Async.race(
+            async () => await commitWholeObject(
+                app,
+                req,
+                partsRef,
+                sparedRef,
+                contentType.view(),
+                metadata.view(),
+                condition,
+                etags.view(),
+            ),
+            async () => await keepCopyAlive<PutOutcome>(exchange, app.copyKeepaliveMs),
+        );
+        let outcome = match (raced) {
+            Ok(r) => r.value,
+            Err(e) => { return await copyFailed(exchange, e); }
+        };
+        if (!exchange.headSent()) { writtenVersionHeader(exchange, borrow outcome)?; }
+        let directory = inDirectoryBucket(req.bucket.view());
+        return await sendCopyResult(exchange, "CopyObjectResult", borrow outcome.md5, directory, outcome.extras.view());
+    }
     let copied = await runCopyIn(app, borrow phase, plan, opener, sealer, mut spared)?;
     var extras = Vector<u8>.create();
     singlePartExtras(copied.algorithm, copied.checksum.view(), mut extras)?;
@@ -928,6 +1029,22 @@ async fn uploadPartCopy(
     let sourceVersioned = plan.source.versioned;
     let sourceVersionId = plan.source.versionId;
     var spared = Vector<u64>.create();
+    // A whole copy on `serve`: its answer kept alive while it runs (ADR-0148 §2).
+    if (!app.cluster) {
+        if (sealing) { sseAnswerOf(exchange, envelope.view(), customer)?; }
+        var parts: WholeCopy? = Some(WholeCopy { plan: plan, opener: opener, sealer: sealer });
+        let partsRef = borrow mut parts;
+        let sparedRef = borrow mut spared;
+        let raced = await Async.race(
+            async () => await commitWholePart(app, req, partsRef, sparedRef, id, number),
+            async () => await keepCopyAlive<PartCopied>(exchange, app.copyKeepaliveMs),
+        );
+        let done = match (raced) {
+            Ok(r) => r.value,
+            Err(e) => { return await copyFailed(exchange, e); }
+        };
+        return await sendCopyResult(exchange, "CopyPartResult", borrow done.md5, false, done.extras.view());
+    }
     let copied = await runCopyIn(app, borrow phase, plan, opener, sealer, mut spared)?;
     if (isPrepare(borrow phase)) {
         var partExtras = Vector<u8>.create();

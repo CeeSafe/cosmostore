@@ -1,0 +1,56 @@
+// A long copy's answer kept alive (ADR-0148), as AWS keeps it: a copy still running after `copyKeepaliveMs` answers
+// 200 then, its body the XML declaration and a space every so often while it runs, then its result element, or an
+// `<Error>` when it fails after all.
+import web_core;
+import web_http;
+import web_server;
+
+/// A copy runs this long before its answer starts (ADR-0148 §1), by default; `--copy-keepalive-ms` sets another.
+const COPY_KEEPALIVE_MS: u64 = 10000;
+
+const XML_DECLARATION: StringView = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+
+/// Starts a copy's answer once it has run `afterMs`, then sends a space each `afterMs` until it is cancelled (the copy
+/// ended). It ends on its own only when the client is gone, which cancels the copy.
+async fn keepCopyAlive<T>(exchange: borrow mut Exchange, afterMs: u64) -> Result<T, S3Fail> {
+    if ((await Timer.sleep(afterMs)).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+    exchange.setStatus(Status.ok());
+    exchange.header("content-type", "application/xml".bytes())?;
+    await exchange.write(XML_DECLARATION.bytes())?;
+    await exchange.flush()?;
+    while (true) {
+        if ((await Timer.sleep(afterMs)).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+        await exchange.write(" ".bytes())?;
+        await exchange.flush()?;
+    }
+    return Err(S3Fail.Code(S3Code.InternalError));
+}
+
+/// A copy's failure after its 200 started (ADR-0148 §1): an `<Error>` in its body, with the code and message its
+/// standard error would have had. Before, the failure is answered as any.
+async fn copyFailed(exchange: borrow mut Exchange, fail: S3Fail) -> Result<void, S3Fail> {
+    if (!exchange.headSent()) { return Err(fail); }
+    let code = match (fail) {
+        S3Fail.Code(c) => c,
+        // The client is gone: nothing to write to.
+        S3Fail.Http(e) => { return Err(S3Fail.Http(e)); }
+        S3Fail.OutOfMemory(_) => S3Code.InternalError,
+    };
+    var body = copyBytes("<Error><Code>".bytes())?;
+    body.extend(s3CodeName(code).bytes())?;
+    body.extend("</Code><Message>".bytes())?;
+    body.extend(s3Message(code).bytes())?;
+    body.extend("</Message></Error>".bytes())?;
+    await exchange.write(body.view())?;
+    await exchange.finish()?;
+    return Ok();
+}
+
+/// A copy's result element after its 200 started: without the declaration, which went first.
+async fn writeLateResult(exchange: borrow mut Exchange, body: Slice<u8>) -> Result<void, S3Fail> {
+    let declaration = XML_DECLARATION.bytes();
+    let rest = if (startsWithBytes(body, declaration)) body[declaration.length..] else body;
+    await exchange.write(rest)?;
+    await exchange.finish()?;
+    return Ok();
+}

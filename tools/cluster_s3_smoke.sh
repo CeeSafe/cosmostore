@@ -86,7 +86,7 @@ replicator 3600 {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":
 ROLES
 start() {
     mkdir -p "d$1"
-    "$BIN" node "$WORK/d$1" --init --cluster-file cluster.conf --node "$1" --listen $((BASE + 10 + $1)) --credentials credentials --users-file users --sts-key-file sts.keys --roles-file "${ROLES_FILE:-roles}" --sse-key-file sse.keys --kms-key-file kms.keys --website-domain web.localhost --domain localhost --notify-targets targets --replication-targets reptargets --access-log-seconds 2 --inventory-day-seconds 4 --tables-day-seconds 24 --lifecycle-seconds 2 --zone-id local-az1 --restore-hour-seconds 1 >> "log$1" 2>&1 &
+    "$BIN" node "$WORK/d$1" --init --cluster-file cluster.conf --node "$1" --listen $((BASE + 10 + $1)) --credentials credentials --users-file users --sts-key-file sts.keys --roles-file "${ROLES_FILE:-roles}" --sse-key-file sse.keys --kms-key-file kms.keys --website-domain web.localhost --domain localhost --notify-targets targets --replication-targets reptargets --access-log-seconds 2 --inventory-day-seconds 4 --tables-day-seconds 24 --lifecycle-seconds 2 --zone-id local-az1 --restore-hour-seconds 1 $([ "$1" = 3 ] && echo --copy-keepalive-ms 50) >> "log$1" 2>&1 &
     PIDS[$1]=$!
 }
 # The AWS CLI against node n's S3 port.
@@ -760,6 +760,18 @@ check "/cluster/iam answers a node's signed ask" "$(python3 -I "$OLDPWD/tools/pe
 check "and refuses an unsigned one" "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$((BASE + 2))/cluster/iam")" 403
 head -c 32 /dev/urandom | base64 > other.key
 check "and one under another secret" "$(python3 -I "$OLDPWD/tools/peer_get.py" cluster.conf other.key $((BASE + 2)) /cluster/iam | cut -d' ' -f1)" 403
+
+head -c $((100 << 20)) /dev/urandom > kept100.bin
+on 1 s3 cp kept100.bin s3://alpha/kept100 > /dev/null 2>&1
+# A long copy's answer kept alive by the client's node's front (ADR-0148 §3): a 200, the XML declaration, spaces,
+# then its result, or an <Error> when it fails at its commit.
+# - Node 3 runs with --copy-keepalive-ms 50, so copies through nodes 1 and 2 answer with every header.
+# - Last in the smoke: its copy that fails at its commit leaves orphan extents until the sweep, which the extent
+#   counts above would see.
+# Tried again on ServiceUnavailable, as a client does: on a busy machine a shard's leader may change mid-copy.
+copyraw() { local r=""; for t in 1 2 3; do r=$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-raw "$@"); case "$r" in *ServiceUnavailable*|503*) pause 2 ;; *) break ;; esac; done; echo "$r"; }
+check "a long copy between two shards answered 200, kept alive, then its result" "$(copyraw "http://127.0.0.1:$((BASE + 13))" beta kept alpha/kept100 | awk '{ print $1, $2, ($3 > 0) ? "spaces" : "none", $4 }')" "200 chunked spaces CopyObjectResult"
+check "a failure at its commit: an <Error> in its body" "$(copyraw "http://127.0.0.1:$((BASE + 13))" beta kept alpha/kept100 'if-none-match:*' | awk '{ print $1, $4 }')" "200 Error:PreconditionFailed"
 
 echo "cluster s3 smoke: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]
