@@ -6825,3 +6825,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   about 2 s), their bytes the same; PyIceberg reads a replica whose one row group is 100 MB.
 - **Checks:** the cluster S3 smoke reads the 72 MiB replica in one GET through each node (217); the PyIceberg check's
   large table back to one 96 MiB row group, on `serve` and a cluster (80 each); 571 unit tests; the S3 smoke.
+
+### 30 Nov 2026: M37 slice 2, tables found by id without a scan (ADR-0140 §2, M36's B3)
+
+- **Built:** `tableKeyOfId` looks a table up by the key the store noted for its id (`lookupHint`, memory only, beside
+  its rename tokens), trusted only once its record is read and holds the id; a miss scans every table record, as
+  before, and notes each one's id. The five replication calls that look a table up by id take the store mutably.
+- **As built, against ADR-0140:** a miss scans under the hold, not off it: it runs once per table bucket after a start
+  (and for an id no table holds), 36 ms at 10,000 tables; moving it would split five synchronous calls for that once.
+- **Measured** (`tableLookupByIdMeasured`): 10,000 tables, the first lookup 36 ms, each after it at most 11 µs; 2,000
+  in CI, 7 ms and 4 µs.
+- **Checks:** `tablesFoundByIdThroughHints` (a rename, another table at the old key, a removal; mutation-checked:
+  trusting the hint unread fails it); 573 unit tests; the S3 smoke; the cluster S3 smoke (217).

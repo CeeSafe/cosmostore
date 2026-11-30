@@ -53,6 +53,13 @@
    - **a miss scans off the hold,** as the orphan sweep's reads (M36 slice 0), and its answer is verified under the
      hold;
    - **no new record or format:** the hints go with the process, and the first lookup after a start scans.
+   - **As built** (slice 2): the hints are the store's (`lookupHint`, `noteLookupHint`: memory only, beside its
+     rename tokens), named by the hidden bucket and the id, and `tableKeyOfId` takes the store mutably to note them.
+     **A miss scans under the hold, as before, not off it:** the scan notes every table's id it reads, so it runs once
+     per table bucket after a start, and then only for an id no table holds (a replica dropped and its copy started
+     again). Measured: at 10,000 tables the scan is 36 ms and a hinted lookup at most 11 µs (2,000 in CI: 7 ms and
+     4 µs), so the hold no longer grows with the catalog after the first; moving the one scan off the hold would
+     split five synchronous calls around an await, for 36 ms once.
 3. **The cluster's finish and the other items** (slice 3):
    - **B4, the files:** `_replica/finish` carries the replica's keys and their sizes, and the destination's shard
      checks them in the finish's own step, as `serve` does. The HEADs through the front go.

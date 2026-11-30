@@ -591,3 +591,93 @@ async fn replicaIdsNotShared() -> Result<void, TestFailure> {
     await Async.blocking(() => removeTree(d));
     return Ok();
 }
+
+/// A table found by its id through the store's hint (ADR-0140 §2): the same key as a scan finds, again after a
+/// rename, and never the table now at the hinted key when that one's id is another's; none once the table is gone.
+@test
+fn tablesFoundByIdThroughHints() -> Result<void, TestFailure> {
+    let d = scratchDirectory("table-id-hints");
+    deletesStore(d.view().bytes(), storeConfig());
+    var s = ObjectStore.open(d.view(), storeConfig())!;
+    let hidden = "compact--table-s3".bytes();
+    let atT = catalogKey(CATALOG_TABLES, "ns".bytes(), "t".bytes())!;
+    let atU = catalogKey(CATALOG_TABLES, "ns".bytes(), "u".bytes())!;
+    // A scan, then its hint.
+    Check.isTrue(tableKeyOfId(mut s, hidden, COMPACT_ID.bytes())!.view() == atT.view(), "found by a scan")?;
+    Check.isTrue(s.lookupHint(idHintName(hidden, COMPACT_ID.bytes())!.view())!.isSome(), "its key noted")?;
+    Check.isTrue(tableKeyOfId(mut s, hidden, COMPACT_ID.bytes())!.view() == atT.view(), "found by its hint")?;
+    // Renamed, and another table made at its old name: the hint names that one, whose id is not this one's.
+    Check.isTrue(
+        renameTableIn(mut s, "compact".bytes(), "ns".bytes(), "t".bytes(), "{\"newName\":\"u\"}".bytes(), false).isOk(),
+        "renamed",
+    )?;
+    let other = parseJson("{\"id\":\"0f0f0f0f-1111-4222-8333-444444444444\"}".bytes())!!;
+    let _ = writeRecord(mut s, hidden, atT.view(), borrow other, PutCondition.None)!;
+    Check.isTrue(tableKeyOfId(mut s, hidden, COMPACT_ID.bytes())!.view() == atU.view(), "found after its rename")?;
+    Check.isTrue(
+        tableKeyOfId(mut s, hidden, "0f0f0f0f-1111-4222-8333-444444444444".bytes())!.view() == atT.view(),
+        "the other found at its key",
+    )?;
+    // Gone: not found, its hint notwithstanding.
+    let _ = s.deleteObject(catalogText(hidden), catalogText(atU.view()))!;
+    Check.isTrue(
+        match (tableKeyOfId(mut s, hidden, COMPACT_ID.bytes())) {
+            Err(TablesError.NotFound) => true,
+            _ => false,
+        },
+        "not found once gone",
+    )?;
+    removeTree(d.view());
+    return Ok();
+}
+
+/// Tables in the catalog of the measured lookup: 2,000 in CI; 10,000 measured by hand (ADR-0140 §2).
+const ID_HINT_TABLES: usize = 2000;
+
+/// A replication call's lookup of a table by id (ADR-0140 §2, M36's B3): the first a scan of every table record, every
+/// one after it a read of one record, whatever the catalog's size. Its times printed with `--show-output`.
+@test
+fn tableLookupByIdMeasured() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("table-id-measured");
+    var s = ObjectStore.open(dir.view(), storeConfig())!;
+    let hidden = tableWarehouseBucket("cat".bytes())!;
+    s.createBucket(catalogText(hidden.view()))!;
+    var ids = Vector<Vector<u8>>.create();
+    for (i in 0..ID_HINT_TABLES) {
+        var name = copyBytes("t".bytes())!;
+        appendDecimal(mut name, truncate<u64>(i))!;
+        var id = Vector<u8>.create();
+        newUuid(mut id)!;
+        var rec = jsonObject();
+        jsonSet(mut rec, "id", jsonString(id.view())!)!;
+        let key = catalogKey(CATALOG_TABLES, "ns".bytes(), name.view())!;
+        let _ = writeRecord(mut s, hidden.view(), key.view(), borrow rec, PutCondition.None)!;
+        ids.push(id)!;
+    }
+    let first = Clock.monotonicNanos();
+    let _ = tableKeyOfId(mut s, hidden.view(), ids[ID_HINT_TABLES / 2].view())!;
+    let scanNs = Clock.monotonicNanos() - first;
+    // Every other table's lookup after it, each its own call.
+    let rest = Clock.monotonicNanos();
+    var longest: u64 = 0;
+    for (i in 0..100) {
+        let one = Clock.monotonicNanos();
+        let _ = tableKeyOfId(mut s, hidden.view(), ids[i * (ID_HINT_TABLES / 100)].view())!;
+        let took = Clock.monotonicNanos() - one;
+        if (took > longest) { longest = took; }
+    }
+    let restNs = Clock.monotonicNanos() - rest;
+    var line = copyBytes("tables: ".bytes())!;
+    appendDecimal(mut line, ID_HINT_TABLES as u64)!;
+    line.extend("; the first lookup (a scan): ".bytes())!;
+    appendDecimal(mut line, scanNs / 1000)!;
+    line.extend(" us; 100 more: ".bytes())!;
+    appendDecimal(mut line, restNs / 1000)!;
+    line.extend(" us, the longest ".bytes())!;
+    appendDecimal(mut line, longest / 1000)!;
+    line.extend(" us".bytes())!;
+    Console.writeLine(StringView.fromUtf8(line.view()) ?? "");
+    Check.isTrue(longest * 20 < scanNs, "a hinted lookup is a small part of a scan")?;
+    removeTree(dir.view());
+    return Ok();
+}
