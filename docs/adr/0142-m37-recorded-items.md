@@ -1,6 +1,7 @@
 # ADR-0142: M37's recorded items (M38)
 
-**Status:** proposed, 30 Nov 2026; the owner took its defaults ("Go ahead"). M38 is ADR-0141's item A. The owner chose "Switch to A" after B was found to need
+**Status:** accepted, 30 Nov 2026 (the owner: "Yes, I accept ADR-0142 and close M38"). Proposed the same day; the
+owner took its defaults ("Go ahead"). M38 is ADR-0141's item A. The owner chose "Switch to A" after B was found to need
 a Glue Data Catalog.
 
 ## Context

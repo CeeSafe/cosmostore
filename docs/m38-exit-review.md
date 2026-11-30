@@ -1,6 +1,7 @@
 # M38 exit review: M37's recorded items (30 Nov 2026)
 
-**Waiting:** ADR-0142's acceptance and M38's close, the owner's.
+**M38 closed, 30 Nov 2026** (the owner: "Yes, I accept ADR-0142 and close M38"), with ADR-0142 accepted and B1 to
+B3 recorded below.
 
 **M38's exit (ADR-0141 item A; ADR-0142, with the owner's defaults):**
 - a lookup of an id no table holds answered without a scan;

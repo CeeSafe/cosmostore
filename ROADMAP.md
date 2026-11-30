@@ -6969,3 +6969,12 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Recorded:** B1 (an old leader's whole answer has no limit on the whole), B2 (ADR-0142 §4's kept items), B3 (two
   tests not written).
 - **Waiting:** ADR-0142's acceptance and M38's close, the owner's.
+
+### 30 Nov 2026: M38 closed
+
+- **The owner:** "Yes, I accept ADR-0142 and close M38". ADR-0142 is accepted, and M38's B1 to B3 are recorded in
+  `docs/m38-exit-review.md`.
+- **Next:** M39, when the owner asks. The candidates on record:
+  - M38's recorded items (an old leader's whole answer bounded overall, the two tests not written);
+  - Iceberg v3's remaining parts (ADR-0137's C);
+  - S3 Tables' migrations, which need a Glue Data Catalog first (ADR-0141).
