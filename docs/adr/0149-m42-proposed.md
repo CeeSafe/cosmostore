@@ -1,6 +1,9 @@
 # ADR-0149: M42, after M41 (proposed)
 
-**Status:** proposed, 1 Dec 2026, after M41 was closed (the owner: "Go ahead start M42").
+**Status:** decided, 1 Dec 2026. The owner chose A, a shard's leader that holds while its node is busy ("Go ahead
+with A"); its design is ADR-0150.
+
+Proposed the same day, after M41 was closed (the owner: "Go ahead start M42").
 
 ## Context
 

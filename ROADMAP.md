@@ -7206,3 +7206,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - C: Iceberg v3's remaining parts;
   - D: a Glue Data Catalog.
 - **Recommended:** A. Waiting for the owner's choice.
+
+### 1 Dec 2026: M42 decided: a shard's leader that holds under load (ADR-0149 A); ADR-0150 proposed
+
+- **The owner:** "Go ahead with A".
+- **Measured:** with 16 busy processes, about four elections a copy of 70 MiB or more between two shards. The leader's
+  ticks waited a second or more for a replica's lock, or inside `tickOf`.
+- **ADR-0150:**
+  - slice 1 logs long lock holds with their holder and adds a load check;
+  - slice 2 fixes: no blocking I/O under a replica's lock, a task per shard, the upkeep out of the tick, and the
+    election timeout raised only if needed, with the owner's word;
+  - slice 3, a load check in CI;
+  - slice 4, the exit review.
+- **Waiting:** the owner's word on the defaults.
