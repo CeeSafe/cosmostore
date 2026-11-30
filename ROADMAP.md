@@ -6895,3 +6895,12 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     written);
   - Iceberg v3's remaining parts (ADR-0137's C);
   - S3 Tables' migrations.
+
+### 30 Nov 2026: M38 proposed (ADR-0141)
+
+- **The owner:** "Go ahead start M38", after M37 was closed.
+- **ADR-0141 proposes three items:**
+  - A: M37's recorded items;
+  - B: S3 Tables' migrations;
+  - C: Iceberg v3's remaining parts.
+- **Recommended:** B, the last of S3 Tables' API not served. Waiting for the owner's choice.
