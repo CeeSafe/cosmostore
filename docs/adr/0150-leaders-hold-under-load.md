@@ -1,6 +1,7 @@
 # ADR-0150: a shard's leader holds while its node is busy (M42)
 
-**Status:** proposed, 1 Dec 2026. M42 is ADR-0149's item A (the owner: "Go ahead with A").
+**Status:** proposed, 1 Dec 2026; the owner took its defaults ("go ahead"), then chose a 3 s election timeout from
+the measurements ("3 s"). M42 is ADR-0149's item A (the owner: "Go ahead with A").
 
 ## Context
 
@@ -50,9 +51,37 @@
      heartbeat.
    - **The election timeout, only if the above is not enough:** raised from 1 s to at most 3 s (30 ticks). A dead
      leader is then replaced within about 3 s instead of 1. The owner decides before it is changed.
+   - **As found** (slices 1 and 2, measured with 16 busy processes on one machine of 8 cores, debug lines in scratch
+     builds, none committed):
+     - **Every election began with a follower that heard no heartbeat for its timeout.** None began with a leader
+       stepping down for want of a quorum.
+       - Each needed both followers late, since a follower that hears from its leader refuses another's pre-vote
+         (leader stickiness, Raft §4.2.3).
+       - So the leader's heartbeats reached its followers more than a second late.
+     - **The tick's own work was not slow:** tick and drain, the upkeep, a re-wrap, each under 300 ms. A slow tick's
+       "working" second was its wait for a CPU. The blocking pool has no bound on its threads (CeeSafe ADR 0094), so
+       nothing waited for a thread.
+     - **Store-lock waits under a replica's lock over 300 ms were rare** (two in a run).
+     - **A follower installed each pushed extent under its store's lock.** That is a 64 MiB write and two syncs, which
+       held its Raft messages. It now installs and reads extents without the lock (`installExtentFile`,
+       `readExtentFile`), as M40 made pushes read them. Alone, this did not change the elections.
+     - **What did:** the election timeout.
+
+       | Election timeout | Elections over three copies | Copies refused |
+       |---|---|---|
+       | 1 s (before) | 12 | 3 of 3 |
+       | 2 s | 2 | 1 of 3 |
+       | 3 s | 0 | 0 of 3 |
+
+       The owner chose 3 s: `electionTicks: 30`, randomized up to 6 s.
+     - **A dead leader replaced** (`failover.sh` by hand, node killed, five rounds): 1.5 to 1.8 s at 1 s; 4.2 to 7.7 s
+       at 3 s.
+     - **Not done, since the measurement showed no need:** the per-shard tick tasks, the upkeep out of the tick, and a
+       log of long lock holds. The slow-tick log stays as it was.
 3. **Slice 3: held by a test.**
    - **In CI:** the load check with 4 busy processes (a CI runner has few cores), failing on any term change during
-     its copies.
+     its copies. (As built: twice the machine's cores, since 4 on 8 cores did not fail the 1 s timeout. At twice the
+     cores the 1 s build failed every copy, its terms 9 to 21, and the 3 s build passed.)
    - **By hand:** with 16 busy processes.
    - **And:** a leader killed is replaced within the time measured before M42.
 4. **Slice 4: the exit review,** by an independent agent reading only, with its fixes; `docs/m42-exit-review.md`.

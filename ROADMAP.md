@@ -7219,3 +7219,21 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - slice 3, a load check in CI;
   - slice 4, the exit review.
 - **Waiting:** the owner's word on the defaults.
+
+### 1 Dec 2026: M42 slices 1 to 3, a shard's leader that holds under load (ADR-0150)
+
+- **The owner:** "go ahead", taking ADR-0150's defaults; then "3 s" for the election timeout, from the measurements.
+- **Found:**
+  - every election began with followers that heard no heartbeat for a second: the leader's heartbeats came late on a
+    machine busier than its cores, not slow work;
+  - a follower installed pushed extents under its store's lock.
+- **Built:**
+  - extents installed and read without the store's lock (`installExtentFile`, `readExtentFile`);
+  - an election timeout of 3 s (`electionTicks: 30`, randomized up to 6 s);
+  - `tools/cluster_load_check.sh`, in CI, with twice the cores in busy processes.
+- **Measured** (16 busy processes, three copies of 70 to 256 MiB between two shards): 12 elections and 3 copies
+  refused at 1 s, 2 and 1 at 2 s, none at 3 s. A dead leader is replaced in 4.2 to 7.7 s (1.5 to 1.8 s before).
+- **Checked:**
+  - the load check fails the 1 s build (its terms 9 to 21) and passes the 3 s one;
+  - 582 unit tests, the S3 smoke, the cluster S3 smoke (249), the stream smokes, the cluster maintenance smoke.
+- **Next, the owner's:** M43, the production findings (a graceful SIGTERM, a startup progress line and its time).
