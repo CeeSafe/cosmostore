@@ -21,6 +21,8 @@ import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.deletes.BaseDVFileWriter;
+import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.DeleteWriteResult;
@@ -306,6 +308,42 @@ public class V3Check {
                     if (f == 0 && i < 2) continue;
                     System.out.println("row " + (f * 100 + i) + " " + (firstId + i));
                 }
+            }
+            print(table);
+        } else if (args[2].equals("v2pos")) {
+            // A v2 merge-on-read table of one file of ten rows (ADR-0140 §4, M36's B7); its deletes come in
+            // `v2pos-delete`, once its compaction is off, so they stay delete files.
+            TableIdentifier v2 = TableIdentifier.of(Namespace.of("javans"), "v2pos");
+            Table table = c.buildTable(v2, SCHEMA).withProperty("format-version", "2")
+                .withProperty("write.delete.mode", "merge-on-read").create();
+            table.newAppend().appendFile(writeFile(table, 0, 10)).commit();
+            table.refresh();
+            print(table);
+        } else if (args[2].equals("v2pos-delete")) {
+            // Its file's positions 0 and 3 deleted by Iceberg's own position writer: positions only, no rows, as
+            // merge-on-read deletes are written.
+            Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "v2pos"));
+            DataFile victim = null;
+            for (FileScanTask t : table.newScan().planFiles()) victim = t.file();
+            OutputFile out = table.io().newOutputFile(
+                table.locationProvider().newDataLocation(UUID.randomUUID() + "-deletes.parquet"));
+            PositionDeleteWriter<Record> w = Parquet.writeDeletes(out).withSpec(table.spec()).overwrite()
+                .buildPositionWriter();
+            try (w) {
+                PositionDelete<Record> pd = PositionDelete.create();
+                w.write(pd.set(victim.location(), 0L, null));
+                w.write(pd.set(victim.location(), 3L, null));
+            }
+            table.newRowDelta().addDeletes(w.toDeleteFile()).commit();
+            table.refresh();
+            try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
+                for (Record r : rows) System.out.println("id " + r.getField("id"));
+            }
+            print(table);
+        } else if (args[2].equals("read-v2pos")) {
+            Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "v2pos"));
+            try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
+                for (Record r : rows) System.out.println("id " + r.getField("id"));
             }
             print(table);
         } else {

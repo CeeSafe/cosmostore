@@ -129,6 +129,13 @@ next_before = int(before["next-row-id"])
 check("its rows given ids", next_before >= 30, True)
 # Table replication (ADR-0138 §6): the v3 table with its deletion vector replicated, its replica read by Iceberg Java
 # with the same rows (its Puffin footer's data file, and its manifests' paths, the replica's own).
+# A v2 table's position deletes written by Iceberg Java (ADR-0140 §4, M36's B7), replicated with the v3 table below.
+java("v2pos")
+tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="v2pos",
+                                           type="icebergCompaction", value={"status": "disabled"})
+v2pos, _, v2ids = java("v2pos-delete")
+check("Java's position deletes: 8 live rows of 10", (sorted(v2ids), v2pos.get("deletes")),
+      ([1, 2, 4, 5, 6, 7, 8, 9], "1"))
 if encrypted:
     replica_arn = tables.create_table_bucket(name="java-replica", encryptionConfiguration={"sseAlgorithm": "aws:kms",
                                                                                            "kmsKeyArn": KMS_KEY})["arn"]
@@ -151,16 +158,27 @@ replicated, _, replica_ids = java("read", replica_arn)
 check("Iceberg Java reads its replica: the same rows", sorted(replica_ids), sorted(r[0] for r in rows))
 check("its replica keeps the deletion vector", replicated.get("deletes"), "1")
 check("and is v3", replicated.get("format"), "3")
+v2_arn = tables.get_table(tableBucketARN=arn, namespace="javans", name="v2pos")["tableARN"]
+for _ in range(90):
+    v2_status = tables.get_table_replication_status(tableArn=v2_arn)["destinations"][0]
+    if v2_status["replicationStatus"] == "completed":
+        break
+    time.sleep(1)
+check("the v2 table replicated", (v2_status["replicationStatus"], v2_status.get("failureMessage")), ("completed", None))
+v2read, _, v2replica = java("read-v2pos", replica_arn)
+check("Iceberg Java reads its replica, its position deletes applied", sorted(v2replica), sorted(v2ids))
+check("its replica keeps the delete file", v2read.get("deletes"), "1")
 tables.delete_table_bucket_replication(tableBucketARN=arn, versionToken=tables.get_table_bucket_replication(
     tableBucketARN=arn)["versionToken"])
 # A copy under way when its replication was removed (the source's own compaction asks for one) writes no replica;
 # one that had just finished may have made it again, so the replica goes until it stays gone.
 from botocore.exceptions import ClientError
 for _ in range(20):
-    try:
-        tables.delete_table(tableBucketARN=replica_arn, namespace="javans", name="v3")
-    except ClientError:
-        pass
+    for t in ("v3", "v2pos"):
+        try:
+            tables.delete_table(tableBucketARN=replica_arn, namespace="javans", name=t)
+        except ClientError:
+            pass
     try:
         tables.delete_namespace(tableBucketARN=replica_arn, namespace="javans")
         break
@@ -171,10 +189,11 @@ for _ in range(20):
         tables.delete_table_bucket(tableBucketARN=replica_arn)
         break
     except ClientError:
-        try:
-            tables.delete_table(tableBucketARN=replica_arn, namespace="javans", name="v3")
-        except ClientError:
-            pass
+        for t in ("v3", "v2pos"):
+            try:
+                tables.delete_table(tableBucketARN=replica_arn, namespace="javans", name=t)
+            except ClientError:
+                pass
         try:
             tables.delete_namespace(tableBucketARN=replica_arn, namespace="javans")
         except ClientError:

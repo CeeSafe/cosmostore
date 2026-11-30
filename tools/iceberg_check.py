@@ -6,6 +6,7 @@ usage: tools/iceberg_check.py ENDPOINT     with AWS_ACCESS_KEY_ID and AWS_SECRET
        (needs pyiceberg with pyarrow, and boto3)
 """
 import os
+import urllib.parse
 import sys
 
 import boto3
@@ -472,6 +473,51 @@ source.delete("id == 2")
 source = src_cat.load_table("rs.t")
 replicated(source.metadata_location)
 check("a delete replicated", sorted(dst_cat.load_table("rs.t").scan().to_arrow().column("id").to_pylist()), [1, 3])
+# Two commits one after the other, their copies perhaps at once (ADR-0140 §4, M36's B7): the replica ends at the
+# later, with both appends, never left at the earlier.
+source.append(pa.table({"id": [4], "item": ["d"]}, schema=schema))
+source = src_cat.load_table("rs.t")
+source.append(pa.table({"id": [5], "item": ["e"]}, schema=schema))
+source = src_cat.load_table("rs.t")
+status = replicated(source.metadata_location)
+check("two commits replicated", (status["replicationStatus"],
+                                 sorted(dst_cat.load_table("rs.t").scan().to_arrow().column("id").to_pylist())),
+      ("completed", [1, 3, 4, 5]))
+# A client's own replica field and `_replica` calls (ADR-0140 §4, M36's B7): a cluster's node takes them only from its
+# own copy (its stamp), and `serve` from none; the replica is not written.
+import urllib.request
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+
+
+def signed(method, url, service, body=b"", headers=None):
+    """A request signed as the CLI signs one, its fields signed with it: its status."""
+    req = AWSRequest(method=method, url=url, data=body, headers=dict(headers or {}))
+    SigV4Auth(Credentials(os.environ["AWS_ACCESS_KEY_ID"], os.environ["AWS_SECRET_ACCESS_KEY"]), service,
+              region).add_auth(req)
+    r = urllib.request.Request(url, data=body or None, method=method, headers=dict(req.headers))
+    try:
+        with urllib.request.urlopen(r) as answer:
+            return answer.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+replica_wh = replica["warehouseLocation"][len("s3://"):]
+forged_key = replica_wh + "/data/forged.parquet"
+check("a client's replica field refused", signed("PUT", endpoint + "/" + forged_key, "s3", b"forged",
+                                                 {"x-cosmo-replica-table": "1"}) >= 400, True)
+s3c = boto3.client("s3", endpoint_url=endpoint, region_name=region)
+check("and nothing written", s3c.list_objects_v2(Bucket=replica_wh.split("/", 1)[0],
+                                                 Prefix=forged_key.split("/", 1)[1]).get("KeyCount"), 0)
+start = json.dumps({"sourceBucket": "repl-source", "sourceId": source_arn.rsplit("/", 1)[1], "namespace": "rs",
+                    "name": "forged", "replicaId": ""}).encode()
+check("a client's _replica/start refused",
+      signed("POST", endpoint + "/_replica/start?tableBucketARN=" + urllib.parse.quote(dst_arn, safe=""), "s3tables",
+             start, {"content-type": "application/json"}) >= 400, True)
+check("and no replica made", [t["name"] for t in tables.list_tables(tableBucketARN=dst_arn, namespace="rs")["tables"]
+                              if t["name"] == "forged"], [])
 try:
     dst_cat.load_table("rs.t").append(pa.table({"id": [9], "item": ["z"]}, schema=schema))
     check("an append to the replica refused", "appended", "refused")
@@ -480,7 +526,7 @@ except Exception:
 tables.disassociate_table_replication(tableArn=replica["tableARN"])
 check("disassociated", tables.get_table(tableBucketARN=dst_arn, namespace="rs", name="t").get("managedByService"), None)
 dst_cat.load_table("rs.t").append(pa.table({"id": [9], "item": ["z"]}, schema=schema))
-check("then written", sorted(dst_cat.load_table("rs.t").scan().to_arrow().column("id").to_pylist()), [1, 3, 9])
+check("then written", sorted(dst_cat.load_table("rs.t").scan().to_arrow().column("id").to_pylist()), [1, 3, 4, 5, 9])
 tables.delete_table_bucket_replication(tableBucketARN=src_arn,
                                        versionToken=tables.get_table_bucket_replication(tableBucketARN=src_arn)["versionToken"])
 for c, a in ((src_cat, src_arn), (dst_cat, dst_arn)):

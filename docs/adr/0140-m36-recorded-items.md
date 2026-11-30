@@ -90,6 +90,13 @@
      (sent in parts; a copy taken up again finds its file there);
    - **measured once, recorded:** a 1 GiB data file through a cluster; the replication calls on a table bucket of
      10,000 tables, their longest hold against today's.
+   - **As built** (slice 4): the Java check writes a v2 merge-on-read table's position deletes with Iceberg's own
+     writer (positions only), its compaction turned off first so they stay delete files, and reads its replica with
+     them applied (64 checks, 67 on KMS); the PyIceberg check (85, on `serve` and a cluster) has a client's
+     `x-cosmo-replica-table` write and `_replica/start` refused with nothing made, and two commits one after the other
+     replicated to the later. Two copies' finishes out of order are the version check's (`renamedSourceStore`, M36),
+     not raced in a smoke. Measured: a table of 1 GiB of rows (PyIceberg's files up to 536 MB) replicated across a
+     cluster's shards and read back whole by PyIceberg, 119 s for the write, the copy and the read.
 5. **The exit review** (slice 5), by an independent reader.
 6. **Answers streamed through a cluster's front** (slice 1b, added below): a whole GET past 64 MiB, through any node.
    - **A GET naming a bucket is streamed** (`routeStreamed`, `src/cluster/front.cee`): routed as a read is, its

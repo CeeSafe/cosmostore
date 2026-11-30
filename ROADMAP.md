@@ -6852,3 +6852,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Checks:** `replicaFinishChecksItsFiles` and `replicaForeignWritePathsDropped` (each mutation-checked); the S3
   smoke refuses an unknown role and another account's; the smokes and the Java check name a `replicator` role their
   servers have; 575 unit tests; the S3 smoke; the cluster S3 smoke (217); the Java check (60, and 63 on KMS).
+
+### 30 Nov 2026: M37 slice 4, M36's missing tests (ADR-0140 §4, M36's B7)
+
+- **A real engine's position deletes:** Iceberg Java writes a v2 merge-on-read table's position deletes with its own
+  writer, its compaction turned off first (S3 Tables' compaction, on by default, applies them); its replica read by
+  Iceberg Java with them applied (`V3Check` `v2pos`, `v2pos-delete`, `read-v2pos`).
+- **A client outside the cluster:** its `x-cosmo-replica-table` write into a replica and its `_replica/start` refused,
+  nothing made, on `serve` and through a cluster's node (the PyIceberg check).
+- **Two commits one after the other:** the replica ends at the later, with both appends. Finishes out of order stay
+  the version check's unit test (M36).
+- **Measured:** 1 GiB of rows (PyIceberg's files up to 536 MB) replicated across a cluster's shards and read back by
+  PyIceberg, 119 s for the write, the copy and the read.
+- **Checks:** the PyIceberg check (85, on `serve` and a cluster); the Java check (64, and 67 on KMS); the S3 smoke; the
+  cluster S3 smoke (217).
+- **Next:** slice 5, the exit review.
