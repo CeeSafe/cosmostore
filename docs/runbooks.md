@@ -63,6 +63,20 @@ ADMIN="cosmostore admin https://s3.example:9000 /etc/cosmostore/credentials"
   cannot be written. Keep it.
 - **A 5xx** other than SlowDown is the server's fault and is on stderr. `ServiceUnavailable` on writes with
   reads still working is a failed journal: *Integrity*.
+- **A GET cut off** (ADR-0153): `cosmostore: GET (serve) <bucket>/<key> ended short: <sent> of <planned> bytes sent:
+  <why>`. The client saw a body shorter than its `Content-Length` (`IncompleteRead` in Python, a size mismatch in
+  the CLI) and should try again; the object itself is whole. By `<why>`:
+  - `a write to the client failed: connection reset by peer` or `connection closed`: the client went away. Normal in
+    small numbers (a cancelled download, a client's own timeout). Many of them: look at the clients' timeouts and
+    the network.
+  - `a write to the client failed: timed out`: the client stopped reading for 30 s (CeeSafe.Web's write limit).
+  - `a write to the client failed: Input/output error (errno N)`: an error CeeSafe does not name. Note N and the
+    time, and report it: this is the failure M44 is after.
+  - `the store's read ended early` or `the store's read failed: <code>`: the store, not the client. Run `fsck` on a
+    copy (*Integrity*) and report it.
+  - On a cluster, `GET (front)` or `GET (leader)` with `the shard's answer ended early`, `the shard's answer
+    stalled` or `a read of the shard's answer failed`: the node leading the bucket's shard stopped answering mid-body; its own stderr says
+    more. The path is given without its query.
 
 ## Access keys
 
@@ -415,6 +429,14 @@ tests (ADR-0142 §2).
 - **Watch it** with `cosmostore cluster-status --cluster-file <file> --node <id>`: a line per replica (shard, role,
   term, leader, last entry, commit, applied). Each shard should have one leader, and the nodes the same applied
   index once writes stop.
+- **A slow tick** on a node's stderr: `cosmostore: a slow tick of shard S: A ms for its replica's lock, B for its
+  store's, C working (D before its thread ran, E its tick and drain, F its upkeep, G before the loop went on)`. A
+  node's ticks carry its leaders' heartbeats, so ticks past about 3 s cost elections, and a term that keeps rising
+  in `cluster-status`. The largest number says where:
+  - `G before the loop went on`: the node's event loop was busy with something else. Too few cores for the load
+    (busy neighbours, a small VM); report it with the time, as M44 fixed one such cause (ADR-0153 slice 5).
+  - `E`, `F`: the shard's own work (a large batch, a checkpoint or compaction): its disk is slow.
+  - `A`, `B`: another request held the shard's locks.
 - **The peer port is plain HTTP** for now: every request is signed (HMAC-SHA256 under the secret, with a time and a
   nonce), so a node takes only messages its peers sent, but the traffic itself can be read. Run the peer ports on a
   private network until their TLS comes.
