@@ -124,6 +124,20 @@ findings from `serve` in production on 1 Dec 2026, reported by another session t
      sweep took 35 ms. Recorded as CEESAFE_GAPS G46.
    - **The fix is CeeSafe's:** a heap sort in `Directory.list`, released in CeeSafe 0.95.40 (1 Dec 2026). CosmoStore's
      floor is 0.95.40. With it, the open lists 276,979 extent names in 1.5 s here.
+   - **In production** (hanan, 1 Dec 2026, `f0ad213` on 0.95.40): opened in **2.482 s**, from 85.8 s.
+     - It listed 276,996 extents in 0.268 s.
+     - The checkpoint read, 2.0 s for 1.1 million versions, is now the largest phase.
+     - Its journal replayed 0 records: the stop before it had drained and written a checkpoint (slice 2).
+     - binfadel opens in 0.244 s.
+4. **Transparent huge pages off** (the owner's suggestion, from production): `serve` and `node` call
+   `ProcessMemory.disableTransparentHugePages()` first (CeeSafe ADR 0284; Linux `prctl(PR_SET_THP_DISABLE)`, nothing
+   elsewhere), as cee-proxy does.
+   - **hanan before it** (THP `always`, `f0ad213`): RSS 523 MB, of which AnonHugePages grew from 116 MB to 455 MB
+     in the hours after the start, without RSS growing.
+   - **Its request times:** HEAD p50 0.12 ms, p99 0.13 to 0.14 ms; GET of about 310 KB p50 0.54 to 0.67 ms, p99 0.96
+     to 1.30 ms. Local, sequential, three rounds.
+   - **To be measured after its rollout:** the same, against these. The index is dense and long-lived, so 4 KB pages
+     may save little memory and cost some lookups; if they cost more than they save, the call goes.
    - **In CosmoStore:** the sweep's lines are split, `live extents gathered`, `extents directory listed` and `orphan
      extents found and removed`, so a listing's time is its own line.
 

@@ -7332,3 +7332,22 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the stream smoke;
   - the cluster maintenance smoke;
   - the load check.
+
+### 1 Dec 2026: M43 in production
+
+- **hanan** (`f0ad213` on 0.95.40) opened in 2.482 s, from 85.8 s:
+  - checkpoint read 2.0 s;
+  - 276,996 extents listed in 0.268 s;
+  - 0 journal records after a graceful stop.
+- **binfadel** opened in 0.244 s.
+- **Waiting:** ADR-0151's acceptance and M43's close, the owner's.
+
+### 1 Dec 2026: transparent huge pages off for `serve` and `node` (the owner's suggestion)
+
+- **The change:** `ProcessMemory.disableTransparentHugePages()` at the start (CeeSafe ADR 0284), as cee-proxy.
+- **hanan's baseline,** before it:
+  - RSS 523 MB, AnonHugePages 455 MB;
+  - HEAD p50 0.12 ms;
+  - GET (310 KB) p50 0.54 to 0.67 ms.
+- **Next:** the same measured after its rollout, recorded in ADR-0151. macOS has no THP: here the unit tests and the
+  S3, TLS and stop smokes pass.

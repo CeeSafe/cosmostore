@@ -1,7 +1,11 @@
 # M43 exit review: a graceful stop, and a start that says where its time goes (1 Dec 2026)
 
-**Waiting:** ADR-0151's acceptance and M43's close, the owner's. Slice 3's fix is CeeSafe 0.95.40, now CosmoStore's
-floor; hanan's open on it is still to be reported.
+**Waiting:** ADR-0151's acceptance and M43's close, the owner's.
+
+**In production** (1 Dec 2026, `f0ad213` on CeeSafe 0.95.40, CosmoStore's floor since `1719df0`):
+- hanan opened in 2.482 s, from 85.8 s (1.1 million versions, 276,996 extents listed in 0.268 s);
+- its journal replayed nothing, as the graceful stop before it wrote a checkpoint;
+- binfadel opens in 0.244 s.
 
 **M43's exit (ADR-0151, with the owner's defaults):** `serve` and `node` stop on SIGTERM without losing what is in
 flight, and a start says where its time goes, so a slow one is seen and its cause named.
