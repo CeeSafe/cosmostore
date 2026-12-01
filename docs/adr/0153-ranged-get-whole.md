@@ -137,7 +137,19 @@
 7. **Slice 3, in CI:** after the load check, `range_check.sh` on `serve` (objects of 64 and 200 MiB, two rounds, 16
    workers, mixed readers: 66 answers) and on a cluster of three (one round through the three fronts: 33 answers),
    about 30 s in all. A short, wrong or failed answer fails the job, and the server's lines say why.
-8. **Slice 4, the exit review** (`docs/m44-exit-review.md`): nothing important; its minor findings fixed:
+8. **Slice 2, a reader that ends early:** CeeSafe.Web already closes an HTTP/1.1 connection whose answer is shorter
+   than its `Content-Length` (`Exchange.finish`), and one whose handler fails after its head; CosmoStore serves only
+   HTTP/1.1. So a client is told at once, and never reads the next answer as the rest of this one.
+   `tools/short_answer_check.sh` (in CI) proves it: a 64 MiB object with half of one extent file cut away, then GET
+   with a small object's GET after it on the same curl. 7 checks:
+   - the body is cut off within a second, and curl sees the connection closed;
+   - the small object comes whole on a new connection;
+   - the server writes its line and goes on serving.
+   Mutation-checked: with a failed read ending the body as an early end does (`break`, then `finish`), the 7 still
+   pass, so both ways a body can end short close the connection. **The cut-off's cause** (item 3) waits, until
+   about 8 Dec 2026, for a line with its errno, here or on hanan; with none, it is recorded as instrumented, not
+   reproduced, and a cause seen later is a milestone of its own.
+9. **Slice 4, the exit review** (`docs/m44-exit-review.md`): nothing important; its minor findings fixed:
    - **A peer request's headers are checked before its body is hashed** (`peerPrecheck`: its cluster, sender, time and
      the form of its nonce and signature), so an unsigned large body sent to a peer port costs no hash on the blocking
      threads a node's ticks need.

@@ -7415,3 +7415,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Checked:** 588 tests; the S3 (all), cluster (5), cluster stream (15) smokes; the range check on `serve` (66
   answers) and a cluster (33), none short; the load check with 24 busy processes.
 - **Left before closing:** slice 2 waits for a line that names the cut-off; ten CI load checks in a row.
+
+### 1 Dec 2026: M44 slice 2: a reader that ends early closes its connection, proved in CI (ADR-0153)
+
+- **Found already true:** CeeSafe.Web closes an HTTP/1.1 connection whose answer is shorter than its length, so a
+  client fails at once and never reads the next answer as this one's rest.
+- **`tools/short_answer_check.sh`** (new, in CI) cuts half an extent file away under a 64 MiB object and GETs it:
+  7 checks pass, and the same 7 with a failed read ending the body early instead (mutation-checked).
+- **The cut-off's cause** waits until about 8 Dec 2026 for a line with its errno; with none, M44 records it as not
+  reproduced.
+- **CI's load check:** reruns of one commit, toward ten green in a row.

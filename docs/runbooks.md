@@ -75,7 +75,8 @@ ADMIN="cosmostore admin https://s3.example:9000 /etc/cosmostore/credentials"
   - `a write to the client failed: Input/output error (errno N)`: an error CeeSafe does not name. Note N and the
     time, and report it: this is the failure M44 is after.
   - `the store's read ended early` or `the store's read failed: <code>`: the store, not the client. Run `fsck` on a
-    copy (*Integrity*) and report it.
+    copy (*Integrity*) and report it. The connection is closed, so the client fails at once and tries again; every
+    try fails the same way until the object is repaired.
   - On a cluster, `GET (front)` or `GET (leader)` with `the shard's answer ended early`, `the shard's answer
     stalled` or `a read of the shard's answer failed`: the node leading the bucket's shard stopped answering
     mid-body; its own stderr says more. The path is given without its query (for a copy, its source's), and an answer
