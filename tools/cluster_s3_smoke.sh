@@ -780,5 +780,30 @@ for n in 1 2 3; do
     check "and beta's shard takes the next write through node $n" "$(echo "next $n" | AWS_MAX_ATTEMPTS=1 on "$n" s3 cp - "s3://beta/next$n" > /dev/null 2>&1 && on "$n" s3 cp "s3://beta/next$n" - 2>&1)" "next $n"
 done
 
+# A node's graceful stop (ADR-0151 slice 2): SIGTERM while a large PUT runs through its S3 port. The PUT completes,
+# the node says it stopped and exits 0 within its drain; restarted, it serves again. SIGHUP is ignored.
+# 60 MiB: one PUT through a front takes up to 64 (FRONT_MAX_BODY).
+head -c 62914560 /dev/urandom > "$WORK/stop.body"
+(on 2 s3api put-object --bucket alpha --key stopping --body "$WORK/stop.body" > /dev/null 2> "$WORK/stop.err"; echo $? > "$WORK/stop.code") &
+stopPut=$!
+pause 1
+stopAt=$(date +%s)
+kill -TERM "${PIDS[2]}"
+wait "${PIDS[2]}" 2> /dev/null
+stopCode=$?
+stopTook=$(($(date +%s) - stopAt))
+wait "$stopPut"
+check "a node's SIGTERM: exit 0" "$stopCode" 0
+check "a node's SIGTERM: within its drain's 20 s and 5 ($stopTook s)" "$([ "$stopTook" -le 25 ] && echo within)" within
+check "the PUT through it, in flight at SIGTERM, completed" "$(cat "$WORK/stop.code")" 0
+check "its lines: stopping, stopped" "$(grep -c 'cosmostore: stopping (SIGTERM)\|^cosmostore: stopped$' log2)" 2
+check "its shards' opens said their times" "$([ "$(grep -c 'store .*: opened in ' log2)" -gt 0 ] && echo said)" said
+start 2
+for i in $(seq 1 60); do on 2 s3api head-object --bucket alpha --key stopping > /dev/null 2>&1 && break; pause 0.5; done
+check "restarted, it serves the object written through it" "$(on 2 s3api head-object --bucket alpha --key stopping --query ContentLength --output text 2>/dev/null)" 62914560
+kill -HUP "${PIDS[1]}"
+pause 1
+check "a node's SIGHUP: ignored, still serving" "$(on 1 s3api head-object --bucket alpha --key stopping > /dev/null 2>&1 && echo serving)" serving
+
 echo "cluster s3 smoke: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

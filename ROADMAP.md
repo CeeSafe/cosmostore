@@ -7275,3 +7275,29 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - slice 3, the start made fast once hanan's lines name the slow phase;
   - slice 4, the runbook and the exit review.
 - **Waiting:** the owner's word on the defaults.
+
+### 1 Dec 2026: M43 slices 1 and 2: a start that says where its time goes, and a graceful stop (ADR-0151)
+
+- **The owner's go** on ADR-0151's defaults ("Go ahead").
+- **Slice 1:** a store's open writes a line per phase with its time (`StoreConfig.reportOpen`, on for `serve` and
+  `node`), a line every 10 s in a long phase, and `opened in N s`.
+  - On a million 128-byte objects: checkpoint read 0.93 s, journal 0.65 s, opened in 1.64 s.
+  - Checked: two unit tests, and a build with a 0.1 s interval showed the progress lines.
+- **Slice 2:** SIGTERM and SIGINT stop `serve` and `node` gracefully. SIGHUP is ignored; before, it ended the
+  process.
+  - **`serve`:** the server drains (20 s for the requests in flight), then writes a checkpoint, and exits 0. A second
+    signal exits 1 at once.
+  - **`node`:** drains its S3 servers while its Raft goes on, and exits 0.
+  - **Checked:**
+    - `tools/stop_smoke.sh` (new, in CI), 20 checks;
+    - the cluster S3 smoke's node stop, 5 checks;
+    - mutation-checked: a drain with no grace fails the in-flight PUT, and no checkpoint at the stop fails "the next
+      start replays no record".
+- **Smokes fitted:** the TLS smoke finds its serving line after the open's lines. The cluster smoke's stop check uses
+  a 60 MiB PUT, as a front takes 64 MiB in one PUT.
+- **Seen, not explained:** in about 1 run in 15 under load, the CLI's download of a 512 MiB object failed; it printed
+  nothing, and the next run passed (as in M42's B5). The stop smoke now prints the CLI's error if it happens again.
+- **All pass:**
+  - 584 unit tests;
+  - the S3, TLS, stop, cluster S3, stream and cluster maintenance smokes;
+  - the load check.

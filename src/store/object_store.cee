@@ -36,6 +36,8 @@ struct StoreConfig {
     uploadExpiryMillis: u64;
     /// How often `maintain` applies buckets' lifecycle rules (0: never); S3 runs them about daily (ADR-0020).
     lifecycleEveryMillis: u64;
+    /// Whether `open` writes a line per phase to standard error (ADR-0151 slice 1): `serve` and `node` do.
+    reportOpen: bool;
 
     fn defaults() -> StoreConfig => StoreConfig {
         journal: JournalConfig.defaults(),
@@ -51,6 +53,7 @@ struct StoreConfig {
         maxUploadBytes: 5497558138880,
         uploadExpiryMillis: 604800000, // 7 days
         lifecycleEveryMillis: 3600000, // an hour
+        reportOpen: false,
     };
 }
 
@@ -1798,25 +1801,32 @@ struct ObjectStore {
     /// Opens the store in `dir`: loads the newest checkpoint, if any, then replays the journal
     /// records after it.
     fn open(dir: StringView, config: StoreConfig) -> Result<ObjectStore, StoreError> {
+        // A line per phase, with its time, when `serve` or `node` opens it (ADR-0151 slice 1).
+        var report = OpenReport.create(config.reportOpen, dir);
+        report.opening();
         sio(Fs.ensureDirectory(dir))?;
         removeCheckpoints(dir, 0, true); // interrupted checkpoint writes
         let complete = listCheckpoints(dir, false)?;
+        report.done("checkpoints listed");
         var state = StoreState.create();
         var start = JournalStart.beginning();
         var startTerm = 0u64;
         if (complete.length > 0) {
-            let loaded = readCheckpoint(dir, complete[complete.length - 1])?;
+            let loaded = readCheckpointReporting(dir, complete[complete.length - 1], mut report)?;
             start = JournalStart { segment: loaded.segment, lsn: loaded.lsn };
             startTerm = loaded.term;
             state = loaded.state;
             // The checkpointed versions' inline records are live in the segments they cover.
             var live = Vector<SegmentFile>.create();
             var cursor = state.index.first();
+            var keys: u64 = 0;
             while (true) {
                 let i = match (cursor) {
                     Some(c) => c,
                     null => { break; }
                 };
+                keys += 1;
+                if (keys % 65536 == 0) { report.progress("checkpoint's records counted", keys, 0, "keys"); }
                 cursor = state.index.next(i);
                 var slot = state.index.slotAt(i);
                 while (slot != NO_VERSION_SLOT) {
@@ -1828,6 +1838,7 @@ struct ObjectStore {
                 }
             }
             for (i in 0..live.length) { state.addSegmentBytes(live[i].id, 0, live[i].size)?; }
+            report.done("checkpoint's records counted in their segments");
         }
         // The outbox: the checkpoint's events the cursor is not past, then those of the records replayed
         // (ADR-0048 §3).
@@ -1846,8 +1857,14 @@ struct ObjectStore {
         let raft = config.journal.raftLog;
         var recoveredTerms = Vector<u64>.create();
         var recoveredConfigs = Vector<RecoveredConfig>.create();
+        var replayed: u64 = 0;
+        var replayedBytes: u64 = 0;
+        report.begin();
         let journal = Journal.openFrom(dir, config.journal, start, (segment, offset, header, bytes) => {
             if (failure.isSome()) { return; }
+            replayed += 1;
+            replayedBytes += header.totalLen as u64;
+            if (replayed % 4096 == 0) { report.progress("journal", replayed, 0, "records replayed"); }
             if (raft) {
                 // A Raft log's entries after the checkpoint may yet be cut off: applied when Raft commits them.
                 match (recoveredTerms.push(header.term)) {
@@ -1889,6 +1906,7 @@ struct ObjectStore {
             Some(e) => { return Err(e); }
             null => {}
         }
+        report.doneCounted("journal replayed", replayed, "records", replayedBytes, "bytes");
         let skipped = journal.skippedSegments();
         for (i in 0..skipped.length) { state.addSegmentBytes(skipped[i].id, skipped[i].size, 0)?; }
         let unscanned = journal.unscannedSegments();
@@ -1913,6 +1931,7 @@ struct ObjectStore {
         }
         for (id in gone.view()) { let _ = state.segments.remove(borrow id); }
         if (complete.length > 0) { removeCheckpoints(dir, start.lsn, false); }
+        report.done("segments accounted");
         var root = String.create();
         root.append(dir)?;
         var extentDir = String.create();
@@ -1975,7 +1994,10 @@ struct ObjectStore {
         store.state.deadExtents.clear();
         // Not in a Raft log: the entries after the checkpoint are not applied yet, and their extents would look like
         // orphans (ADR-0061 §4). Upkeep sweeps there, carefully.
-        if (!store.raft) { store.sweepOrphanExtents()?; }
+        if (!store.raft) {
+            let swept = store.sweepOrphanExtents()?;
+            report.doneCount("orphan extents swept", swept as u64, "removed");
+        }
         store.measureVolume();
         // Which coded extents have a whole copy here.
         for (i in 0..store.state.coded.length()) {
@@ -1983,6 +2005,8 @@ struct ObjectStore {
             let path = store.wholePathOf(id)?;
             if (ObjectStore.fileExists(path.view())) { let _ = store.wholeCoded.put(id, true)?; }
         }
+        report.done("volume measured, coded extents checked");
+        report.opened();
         return Ok(store);
     }
 

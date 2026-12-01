@@ -53,7 +53,8 @@ server=$!
 until curl -s -o /dev/null --cacert ca.pem "https://localhost:$port/"; do
     kill -0 "$server" 2> /dev/null || { fail "server exited"; cat server.log; exit 1; }
 done
-check "notice" "$(head -1 server.log)" "cosmostore: serving S3 over TLS on 0.0.0.0:$port"
+# The serving line, after the store's open lines (ADR-0151).
+check "notice" "$(grep -v "^cosmostore: store " server.log | head -1)" "cosmostore: serving S3 over TLS on 0.0.0.0:$port"
 
 # Clients that verify the certificate.
 export AWS_CA_BUNDLE="$work/ca.pem"

@@ -16,9 +16,24 @@ ADMIN="cosmostore admin https://s3.example:9000 /etc/cosmostore/credentials"
   the credentials, the targets file and the certificate, opens the audit log, then recovers the store (the newest
   checkpoint, then the journal after it) and listens. A file it cannot read stops it before recovery, with the
   reason on stderr.
-- **Stop:** end the process. There is nothing to flush: a write is acknowledged only after it is synced
-  (ADR-0001), so a stop at any moment, a `kill -9` included, loses no acknowledged write. Requests in progress
-  fail and their clients retry.
+- **The start's lines** (ADR-0151): `cosmostore: store <dir>: …`, one per phase of the recovery with its time, then
+  `opened in N s` and `serving S3 on …`. A phase past 10 s says how far it has got every 10 s. A slow start names
+  its slow phase there.
+- **How long a start takes:** reading the checkpoint is about 1 s per million objects, and replaying the journal
+  about 3 s per million records written since the checkpoint (measured on an M1 with 128-byte objects: 1.6 s in all
+  for a million objects). After a graceful stop the journal holds nothing to replay. Give a health check's start
+  period several times the `opened in` of the last start, and at least 60 s; a health check that restarts the
+  server during its recovery restarts the recovery.
+- **Stop:** SIGTERM (or SIGINT). The server stops accepting connections, lets the requests in flight finish for up
+  to 20 s, writes a checkpoint (so the next start replays nothing), says `cosmostore: stopped, …` and exits 0. A
+  second SIGTERM ends it at once (exit 1). SIGHUP is ignored. Give the stop more than 20 s: `docker stop -t 30`,
+  systemd's `TimeoutStopSec=30`.
+- **In a container, run it with an init** (`docker run --init`, or `init: true` in compose). As PID 1 without one,
+  a SIGTERM during the recovery, before the server subscribes to it, is ignored, and `docker stop` waits out its
+  timeout.
+- **Any stop is safe.** A write is acknowledged only after it is synced (ADR-0001), so a stop at any moment, a
+  `kill -9` included, loses no acknowledged write; after a kill the requests in progress fail and their clients
+  retry, and the next start replays the journal.
 - **Restart:** stop and start. Recovery replays the journal since the last checkpoint: seconds, unless the upkeep
   was failing (see *Watching it*).
 - **Options are the command line.** Changing one is a restart. The credentials file and the certificate files
@@ -433,6 +448,10 @@ tests (ADR-0142 §2).
   bucket holding exactly the source's versions (ADR-0078 §4).
 - **Rolling restarts and upgrades:** restart one node at a time, the next only once the status shows the first's
   replicas at the others' applied index; a node reads older formats, so upgrade forwards, never back.
+- **Stopping a node:** SIGTERM. It stops accepting S3 connections and lets the requests in flight finish for up to
+  20 s, while its Raft goes on so their writes commit; then `cosmostore: stopped`, exit 0. The shards it led elect
+  another leader in 3 to 6 s (ADR-0150), and requests through the other nodes wait for it. A second SIGTERM ends it
+  at once; SIGHUP is ignored. Each shard's open writes its lines as `serve`'s does.
 - **Adding and removing nodes** (ADR-0062): put every node that may take part in the cluster file from the start,
   the ones to add later with the word `standby`, and start them; `cosmostore cluster-join --cluster-file <file>
   --node <id>` makes one active and shards move onto it, one replica at a time; `cluster-leave` moves every shard

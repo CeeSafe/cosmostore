@@ -118,6 +118,8 @@ enum NodeFault {
     Store,
     /// A peer refused the connection: nothing was sent.
     Unreached,
+    /// SIGTERM or SIGINT, and the node's S3 servers drained (ADR-0151 slice 2): not a fault, the node's end.
+    Stopped,
 }
 
 fn replicaConfigOf(
@@ -129,6 +131,7 @@ fn replicaConfigOf(
     lifecycleEveryMs: u64,
 ) -> ReplicaConfig {
     var store = StoreConfig.defaults();
+    store.reportOpen = true; // a line per phase of each shard's open, with its time (ADR-0151 slice 1)
     store.lifecycleEveryMillis = lifecycleEveryMs;
     store.journal.shardId = shard;
     // Smaller segments, checkpoints as often: a sealed segment is covered (and may be coded) soon after (ADR-0070).
@@ -1499,6 +1502,7 @@ async fn runNode(
     front: Server<FrontApp>?,
     frontAddress: SocketAddress,
     rotation: Rotation?,
+    signals: borrow ProcessSignals,
 ) -> Result<void, NodeFault> {
     let frontListener = match (front) {
         Some(_) => match (listenOn(frontAddress)) {
@@ -1528,6 +1532,17 @@ async fn runNode(
     let _ = await AsyncConsole.write(line.view());
     let peers = node.peers.length;
     var servers = internals;
+    // A stop drains the S3 servers (the shards' and the front), while the peer port and Raft go on, so the writes in
+    // flight can commit; each drained server says so on `drained` (ADR-0151 slice 2).
+    let clients = servers.length + (if (front.isSome()) 1usize else 0usize);
+    let clientDrain = match (Drain.create()) {
+        Ok(d) => d,
+        Err(_) => { return Err(NodeFault.OutOfMemory); }
+    };
+    let drained = match (Channel<u8>.create(clients + 1)) {
+        Ok(c) => c,
+        Err(_) => { return Err(NodeFault.OutOfMemory); }
+    };
     let scoped = await Async.scope(NodeFault.OutOfMemory, (s) => {
         s.spawn(async move () => {
             match (await server.run(listener, borrow plain, ConnectionLimits.defaults(), drain)) {
@@ -1541,32 +1556,24 @@ async fn runNode(
                 Some(i) => i,
                 null => { break; }
             };
+            let d = clientDrain.share();
+            let told = drained.clone();
             s.spawn(async move () => {
-                let d = match (Drain.create()) {
-                    Ok(d) => d,
-                    Err(_) => { return Err(NodeFault.OutOfMemory); }
-                };
                 let p = PlainAcceptor {};
-                match (await inner.server.run(inner.listener, borrow p, ConnectionLimits.defaults(), d)) {
-                    Ok(_) => { return Err(NodeFault.Net); }
-                    Err(_) => { return Err(NodeFault.Net); }
-                }
+                let ran = await inner.server.run(inner.listener, borrow p, stopLimits(), d);
+                return serverEnded(ran.isOk(), borrow d, borrow told);
             });
         }
         match (front) {
             Some(f) => {
                 match (frontListener) {
                     Some(fl) => {
+                        let d = clientDrain.share();
+                        let told = drained.clone();
                         s.spawn(async move () => {
-                            let d = match (Drain.create()) {
-                                Ok(d) => d,
-                                Err(_) => { return Err(NodeFault.OutOfMemory); }
-                            };
                             let p = PlainAcceptor {};
-                            match (await f.run(fl, borrow p, ConnectionLimits.defaults(), d)) {
-                                Ok(_) => { return Err(NodeFault.Net); }
-                                Err(_) => { return Err(NodeFault.Net); }
-                            }
+                            let ran = await f.run(fl, borrow p, stopLimits(), d);
+                            return serverEnded(ran.isOk(), borrow d, borrow told);
                         });
                     }
                     null => {}
@@ -1579,6 +1586,7 @@ async fn runNode(
             Some(r) => { s.spawn(async move () => await credentialsForever(r, node)); }
             null => {}
         }
+        s.spawn(async () => await stopNodeOnSignal(signals, borrow clientDrain, borrow drained, clients));
         s.spawn(async () => await tickForever(node));
         s.spawn(async () => await fetchForever(node));
         s.spawn(async () => await rebalanceForever(node));
@@ -1598,6 +1606,72 @@ async fn runNode(
         }
     });
     return scoped;
+}
+
+/// An S3 server's run ended: when a stop drained it, it says so on `drained` and ends; otherwise its end is the
+/// node's (as before ADR-0151).
+fn serverEnded(ok: bool, drain: borrow Drain, drained: borrow Channel<u8>) -> Result<void, NodeFault> {
+    if (ok && drain.isDraining()) {
+        let _ = drained.trySend(1);
+        return Ok();
+    }
+    return Err(NodeFault.Net);
+}
+
+/// Waits for SIGTERM or SIGINT, then drains the node's S3 servers, and when all `clients` have drained ends the node
+/// (`NodeFault.Stopped`, so the scope's other tasks are cancelled). A second signal ends the process at once; SIGHUP
+/// is noted and ignored (ADR-0151 slice 2).
+async fn stopNodeOnSignal(
+    signals: borrow ProcessSignals,
+    clientDrain: borrow Drain,
+    drained: borrow Channel<u8>,
+    clients: usize,
+) -> Result<void, NodeFault> {
+    loop {
+        let signal = match (await signals.waitAsync()) {
+            Ok(s) => s,
+            Err(_) => { return Err(NodeFault.Net); }
+        };
+        let _ = await AsyncConsole.writeError(stoppingLine(signal, false));
+        match (signal) {
+            ProcessSignal.Hangup => {}
+            _ => { break; }
+        }
+    }
+    clientDrain.start();
+    let raced = await Async.race(
+        async () => await serversDrained(drained, clients),
+        async () => await stopAtOnce(signals),
+    );
+    let _ = raced;
+    return Err(NodeFault.Stopped);
+}
+
+/// Waits until `clients` servers have said they drained.
+async fn serversDrained(drained: borrow Channel<u8>, clients: usize) -> Result<bool, NodeFault> {
+    var left = clients;
+    while (left > 0) {
+        match (await drained.recvAsync()) {
+            Ok(Some(_)) => { left -= 1; }
+            _ => { return Ok(false); }
+        }
+    }
+    return Ok(true);
+}
+
+/// During a stop's drain: a second SIGTERM or SIGINT ends the process at once.
+async fn stopAtOnce(signals: borrow ProcessSignals) -> Result<bool, NodeFault> {
+    loop {
+        let signal = match (await signals.waitAsync()) {
+            Ok(s) => s,
+            Err(_) => { return Ok(false); }
+        };
+        let _ = await AsyncConsole.writeError(stoppingLine(signal, true));
+        match (signal) {
+            ProcessSignal.Hangup => {}
+            _ => { Process.exit(1); }
+        }
+    }
 }
 
 /// `cosmostore node <dir> --cluster-file <path> --node <id>`.
@@ -2117,8 +2191,23 @@ fn nodeCommand() -> i32 {
             Err(_) => { return 1; }
         };
     }
-    match (Async.run(runNode(borrow arc, server, address, parts.internals, front, frontAddress, rotation))) {
+    // SIGTERM and SIGINT stop the node gracefully from here on (ADR-0151 slice 2); during the shards' opens above, the
+    // system's default applies.
+    let signals = match (ProcessSignals.subscribe()) {
+        Ok(s) => s,
+        Err(_) => {
+            Console.writeErrorLine("cosmostore: SIGTERM and SIGINT could not be subscribed to");
+            return 1;
+        }
+    };
+    match (Async.run(
+        runNode(borrow arc, server, address, parts.internals, front, frontAddress, rotation, borrow signals),
+    )) {
         Ok(_) => { return 1; }
+        Err(NodeFault.Stopped) => {
+            Console.writeErrorLine("cosmostore: stopped");
+            return 0;
+        }
         Err(_) => { return 1; }
     }
 }

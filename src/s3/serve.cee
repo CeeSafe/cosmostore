@@ -893,16 +893,108 @@ async fn servePlain(
     targets: borrow Arc<Reloaded<NotifyTarget>>,
     rotation: borrow mut Rotation,
     audit: borrow AuditWriter,
+    signals: borrow ProcessSignals,
 ) -> Result<ServerReport, NetError> {
     let listener = listenOn(address)?;
     let drain = Drain.create()?;
+    let stopper = drain.share();
     let plain = PlainAcceptor {};
     await notice(address, false);
     let raced = await Async.race(
-        async move () => await server.run(listener, borrow plain, ConnectionLimits.defaults(), drain),
-        async () => await maintainAndDeliver(store, everyMs, targets, rotation, audit),
+        async move () => await server.run(listener, borrow plain, stopLimits(), drain),
+        async () => {
+            let upkeep = await Async.race(
+                async () => await maintainAndDeliver(store, everyMs, targets, rotation, audit),
+                async () => await stopOnSignal(signals, borrow stopper),
+            );
+            return Ok(upkeep?.value);
+        },
     );
-    return Ok(raced?.value);
+    let report = raced?.value;
+    if (stopper.isDraining()) { await finishStop(store, borrow report); }
+    return Ok(report);
+}
+
+/// How long a stop lets the requests in flight finish before they are cut off (ADR-0151 slice 2).
+const STOP_DRAIN_MS: u64 = 20000;
+
+/// The server's limits, with a stop's drain of `STOP_DRAIN_MS`.
+fn stopLimits() -> ConnectionLimits {
+    var limits = ConnectionLimits.defaults();
+    limits.graceMs = STOP_DRAIN_MS;
+    return limits;
+}
+
+/// Waits for SIGTERM or SIGINT, then starts the server's drain: it accepts no more connections, and the requests in
+/// flight have `STOP_DRAIN_MS` to finish (ADR-0151 slice 2). A second signal ends the process at once. It never
+/// returns: the server's run ends the race when the drain is done. SIGHUP, which a subscription also keeps, is not
+/// a stop: it is noted and ignored, as `serve` reloads its files when they change.
+async fn stopOnSignal(signals: borrow ProcessSignals, drain: borrow Drain) -> Result<ServerReport, NetError> {
+    var stops = 0;
+    loop {
+        let signal = match (await signals.waitAsync()) {
+            Ok(s) => s,
+            Err(e) => { return Err(NetErrors.fromAsync(e)); }
+        };
+        let line = stoppingLine(signal, stops > 0);
+        let _ = await AsyncConsole.writeError(line);
+        match (signal) {
+            ProcessSignal.Hangup => {}
+            _ => {
+                if (stops > 0) { Process.exit(1); }
+                stops += 1;
+                drain.start();
+            }
+        }
+    }
+}
+
+/// `cosmostore: stopping (SIGTERM): no new connections; requests in flight have 20 s`, or for a second signal,
+/// `cosmostore: stopping at once (SIGTERM, the second)`.
+fn stoppingLine(signal: ProcessSignal, again: bool) -> StringView => match (signal) {
+    ProcessSignal.Hangup => "cosmostore: SIGHUP ignored (files are reloaded when they change; SIGTERM stops)\n",
+    ProcessSignal.Terminate => if (again) "cosmostore: stopping at once (SIGTERM, the second)\n"
+        else "cosmostore: stopping (SIGTERM): no new connections; requests in flight have 20 s\n",
+    ProcessSignal.Interrupt => if (again) "cosmostore: stopping at once (SIGINT, the second)\n"
+        else "cosmostore: stopping (SIGINT): no new connections; requests in flight have 20 s\n",
+};
+
+/// After a stop's drain: a checkpoint, so the next start replays nothing, then `cosmostore: stopped …`. The upkeep
+/// was cancelled with the race, and no request is in flight.
+async fn finishStop(store: borrow Arc<AsyncMutex<ObjectStore>>, report: borrow ServerReport) {
+    if (report.forced) {
+        let _ = await AsyncConsole.writeError("cosmostore: requests still in flight after 20 s were cut off\n");
+    }
+    var guard = match (await store.get().lock()) {
+        Ok(g) => g,
+        Err(_) => {
+            let _ = await AsyncConsole.writeError("cosmostore: stopped without a checkpoint\n");
+            return;
+        }
+    };
+    let s = guard.data();
+    let started = Clock.monotonicNanos();
+    let written = await Async.blocking(() => s.checkpoint());
+    var line = Vector<u8>.create();
+    match (written) {
+        Ok(true) => {
+            let _ = line.extend("cosmostore: stopped, a checkpoint written in ".bytes());
+            appendSeconds(mut line, Clock.monotonicNanos() - started);
+            let _ = line.extend(" s\n".bytes());
+        }
+        Ok(false) => {
+            let _ = line.extend("cosmostore: stopped, nothing written since the last checkpoint\n".bytes());
+        }
+        Err(e) => {
+            // Nothing is lost: every acknowledged write is in the journal, which the next start replays.
+            let _ = line.extend(
+                "cosmostore: stopped without a checkpoint (the next start replays the journal): ".bytes(),
+            );
+            let _ = line.extend(describe(e).bytes());
+            let _ = line.push('\n');
+        }
+    }
+    let _ = await AsyncConsole.writeError(StringView.fromUtf8(line.view()) ?? "cosmostore: stopped\n");
 }
 
 /// The upkeep, and beside it the delivery of event notifications (ADR-0048): neither ends until it is cancelled.
@@ -948,16 +1040,26 @@ async fn serveTls(
     targets: borrow Arc<Reloaded<NotifyTarget>>,
     rotation: borrow mut Rotation,
     audit: borrow AuditWriter,
+    signals: borrow ProcessSignals,
 ) -> Result<ServerReport, NetError> {
     let listener = listenOn(address)?;
     let drain = Drain.create()?;
+    let stopper = drain.share();
     await notice(address, true);
     let config = acceptor.configuration();
     let raced = await Async.race(
-        async move () => await server.run(listener, acceptor, ConnectionLimits.defaults(), drain),
-        async () => await maintainReloadAndDeliver(store, everyMs, config, watch, targets, rotation, audit),
+        async move () => await server.run(listener, acceptor, stopLimits(), drain),
+        async () => {
+            let upkeep = await Async.race(
+                async () => await maintainReloadAndDeliver(store, everyMs, config, watch, targets, rotation, audit),
+                async () => await stopOnSignal(signals, borrow stopper),
+            );
+            return Ok(upkeep?.value);
+        },
     );
-    return Ok(raced?.value);
+    let report = raced?.value;
+    if (stopper.isDraining()) { await finishStop(store, borrow report); }
+    return Ok(report);
 }
 
 /// The certificate and key files of a TLS server, and when each was last seen modified.
@@ -1455,6 +1557,7 @@ fn serve() -> i32 {
     var perAddress: u64 = 0;
     var perKey: u64 = 0;
     var storeConfig = StoreConfig.defaults();
+    storeConfig.reportOpen = true; // a line per phase of the open, with its time (ADR-0151 slice 1)
     var at: usize = 5;
     match (Process.argument(5)) {
         Some(d) => {
@@ -1947,6 +2050,12 @@ fn serve() -> i32 {
         Ok(s) => s,
         Err(_) => { die("cannot build the routes"); }
     };
+    // SIGTERM and SIGINT stop the server gracefully from here on (ADR-0151 slice 2). During the open above, the
+    // system's default applies: such a request ends the process (except as a container's PID 1: run it with an init).
+    let signals = match (ProcessSignals.subscribe()) {
+        Ok(s) => s,
+        Err(_) => { die("SIGTERM and SIGINT could not be subscribed to"); }
+    };
     let result = match (tls) {
         Some(config) => {
             let acceptor = match (TlsAcceptor.create(config)) {
@@ -1964,6 +2073,7 @@ fn serve() -> i32 {
                 borrow notifyTargets,
                 mut rotation,
                 borrow auditWriter,
+                borrow signals,
             ))
         }
         null => {
@@ -1975,6 +2085,7 @@ fn serve() -> i32 {
                 borrow notifyTargets,
                 mut rotation,
                 borrow auditWriter,
+                borrow signals,
             ))
         }
     };

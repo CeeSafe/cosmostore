@@ -76,6 +76,43 @@ findings from `serve` in production on 1 Dec 2026, reported by another session t
    - **The exit review,** by an independent agent reading only, with its fixes; `docs/m43-exit-review.md`.
 5. **The other session is told when slices 1 and 2 ship,** so it builds them into its image.
 
+## As built
+
+1. **Slice 1:**
+   - `StoreConfig.reportOpen`, on for `serve` and `node`, off for tests and tools. `ObjectStore.open` writes, to
+     standard error, `cosmostore: store <dir>: …`:
+     - `opening`;
+     - `checkpoints listed in N s`;
+     - `checkpoint read: V versions, B bytes in N s`;
+     - `checkpoint's records counted in their segments in N s`;
+     - `journal replayed: R records, B bytes in N s`;
+     - `segments accounted in N s`;
+     - `orphan extents swept: N removed in N s` (not on a Raft log);
+     - `volume measured, coded extents checked in N s`;
+     - `opened in N s`.
+   - **In a phase past 10 s:** the checkpoint's read, its records' count and the journal's replay each write
+     `<phase>: <done> [of <total>] <unit> after N s`, every 10 s.
+   - **Measured** (a million objects of 128 bytes, killed and opened): checkpoint read 0.93 s, journal 0.65 s (213,247
+     records), opened in 1.64 s.
+2. **Slice 2:**
+   - **Subscribed after the store's open,** just before the server starts. During the open the system's default
+     applies: a SIGTERM ends the process (as a container's PID 1, it is ignored until the open ends: run with an
+     init, `docker run --init`).
+   - **SIGHUP:** a subscription keeps it too (CeeSafe ADR 0140). Neither `serve` nor `node` stops on it: a line says it
+     is ignored, since both reload their files as they change. Before M43 it ended the process.
+   - **`serve`:**
+     - the stop task races the upkeep; the server's run, with a grace of 20 s (`STOP_DRAIN_MS`, the limits'
+       `graceMs`), ends the race when it has drained, and so cancels the upkeep;
+     - then a checkpoint under the store's lock (`stopped, a checkpoint written in N s`, or `nothing written since the
+       last checkpoint`; on an error, `stopped without a checkpoint`, as the journal still holds everything);
+     - a second SIGTERM or SIGINT exits 1 at once.
+   - **`node`:**
+     - drains its S3 servers (the front and its shards'), while its peer port and Raft go on, so the writes in flight
+       can commit;
+     - when each has drained, the node ends (`cosmostore: stopped`, exit 0); its shards write no checkpoint;
+     - a second signal exits 1 at once.
+   - **Checked by `tools/stop_smoke.sh`:** 20 checks. The node's stop is checked at the end of the cluster S3 smoke.
+
 ## For the owner to decide
 
 - **The design's defaults:**
