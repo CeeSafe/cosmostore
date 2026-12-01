@@ -7403,3 +7403,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Measured:** 20 load checks in a row with 24 busy processes pass, with no slow tick; the cluster smokes pass.
 - **Production:** hanan runs `581398f` since 12:09Z, no short answers yet.
 
+
+### 1 Dec 2026: M44 slice 4: the runbook, and the exit review's findings fixed (ADR-0153)
+
+- **The runbook** reads a cut-off GET's line, by its reason, and a slow tick's.
+- **The exit review** (`docs/m44-exit-review.md`): nothing important; 3 minor and 5 nits, all fixed:
+  - a peer request's headers are checked before its body is hashed (`peerPrecheck`);
+  - a failed last flush and the inline object write a line;
+  - a chunked answer's line no longer says `of 0`;
+  - the nits: a failed tick's timing, a copy's source named, and the range check's tool.
+- **Checked:** 588 tests; the S3 (all), cluster (5), cluster stream (15) smokes; the range check on `serve` (66
+  answers) and a cluster (33), none short; the load check with 24 busy processes.
+- **Left before closing:** slice 2 waits for a line that names the cut-off; ten CI load checks in a row.

@@ -88,9 +88,12 @@
      write one line to standard error:
      `cosmostore: GET (serve) <bucket>/<key> ended short: <sent> of <planned> bytes sent: <why>[: <detail>][ (errno N)]`.
    - **Its reasons:** the store's read ended early, or failed (its S3 code); a write to the client failed (CeeSafe.Web's
-     reason); the shard's answer ended early, stalled for `--stream-idle-ms`, or a read of it failed.
+     reason); the answer's last flush failed (`finishAnswer`, after the body); the shard's answer ended early, stalled
+     for `--stream-idle-ms`, or a read of it failed.
+   - **`<sent>`** counts the bytes handed to the connection, which buffers them: some may not have reached the client.
+     A shard's answer with no declared length (chunked) reads `of an undeclared number of bytes`.
    - **On a cluster** the line names the request's path without its query, as a presigned URL's query holds its
-     credentials.
+     credentials; for a copy, its source's.
    - **The errno:** CeeSafe names an error it does not know as `IoError.Other`, "Input/output error"; the line adds its
      number.
    - **Not done: the access log's bytes sent.** Getting the count from the GET's handler into the log's facts would
@@ -134,4 +137,12 @@
 7. **Slice 3, in CI:** after the load check, `range_check.sh` on `serve` (objects of 64 and 200 MiB, two rounds, 16
    workers, mixed readers: 66 answers) and on a cluster of three (one round through the three fronts: 33 answers),
    about 30 s in all. A short, wrong or failed answer fails the job, and the server's lines say why.
+8. **Slice 4, the exit review** (`docs/m44-exit-review.md`): nothing important; its minor findings fixed:
+   - **A peer request's headers are checked before its body is hashed** (`peerPrecheck`: its cluster, sender, time and
+     the form of its nonce and signature), so an unsigned large body sent to a peer port costs no hash on the blocking
+     threads a node's ticks need.
+   - **The last flush and the inline object** write a line too (above), and a chunked answer's line no longer says
+     `of 0`.
+   - **Nits:** a failed tick's line splits its time right; a copy's line names its source; `range_check.py` counts a
+     refused connection as FAILED; `range_check.sh` cleans up on INT and TERM; the runbook.
 

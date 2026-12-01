@@ -70,13 +70,16 @@ ADMIN="cosmostore admin https://s3.example:9000 /etc/cosmostore/credentials"
     small numbers (a cancelled download, a client's own timeout). Many of them: look at the clients' timeouts and
     the network.
   - `a write to the client failed: timed out`: the client stopped reading for 30 s (CeeSafe.Web's write limit).
+  - `the last flush to the client failed: …`: as a failed write, at the body's end. `<sent>` counts what was handed
+    to the connection, so the client may have got less.
   - `a write to the client failed: Input/output error (errno N)`: an error CeeSafe does not name. Note N and the
     time, and report it: this is the failure M44 is after.
   - `the store's read ended early` or `the store's read failed: <code>`: the store, not the client. Run `fsck` on a
     copy (*Integrity*) and report it.
   - On a cluster, `GET (front)` or `GET (leader)` with `the shard's answer ended early`, `the shard's answer
     stalled` or `a read of the shard's answer failed`: the node leading the bucket's shard stopped answering
-    mid-body; its own stderr says more. The path is given without its query.
+    mid-body; its own stderr says more. The path is given without its query (for a copy, its source's), and an answer
+    with no declared length reads `of an undeclared number of bytes`.
 
 ## Access keys
 

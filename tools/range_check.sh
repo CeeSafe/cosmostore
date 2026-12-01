@@ -26,6 +26,9 @@ work=$(mktemp -d)
 server=
 busyPids=
 trap 'kill -9 $server $busyPids 2>/dev/null; rm -rf "$work"' EXIT
+# A shell such as dash runs no EXIT trap on a signal it does not trap: so INT and TERM exit through it.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 export AWS_ACCESS_KEY_ID=AKIARANGECHECK000001
 export AWS_SECRET_ACCESS_KEY=range/secret/0123456789abcdefghijk

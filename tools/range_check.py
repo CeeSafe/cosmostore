@@ -6,7 +6,8 @@ usage:
   range_check.py ENDPOINT[,ENDPOINT...] BUCKET ROUNDS WORKERS PART MODE KEY=FILE [KEY=FILE...]
 
 Each round reads every object whole in PART-byte ranges, WORKERS ranges at once, each on its own connection, as the
-CLI's downloads do. Several endpoints (a cluster's nodes) are used in turn, one for each range. MODE says how each worker reads its answer:
+CLI's downloads do. Several endpoints (a cluster's nodes) are used in turn, one for each range. MODE says how each
+worker reads its answer:
   fast       1 MiB reads, as fast as they come;
   slow       64 KiB reads, 4 ms apart (about 16 MB/s for each);
   pause:S    as fast, but one worker in eight stops reading for S seconds halfway through its part;
@@ -48,7 +49,11 @@ def read_head(s):
 
 def ranged_get(endpoint, bucket, key, first, last, mode, pause):
     """One ranged GET on a connection of its own: (status, got, length, body, why) where why says how it ended."""
-    s, host = s3_raw.connect(endpoint)
+    try:
+        s, host = s3_raw.connect(endpoint)
+    except OSError as e:
+        # Counted as a FAILED range, not a traceback (the M44 exit review).
+        return 0, 0, -1, b"", f"connect error {e.__class__.__name__}"
     s.settimeout(120)
     target = "/" + bucket + "/" + urllib.parse.quote(key, safe="/~")
     headers, *_ = s3_raw.authorize("GET", host, target, {"range": f"bytes={first}-{last}"}, EMPTY)
