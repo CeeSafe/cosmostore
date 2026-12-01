@@ -131,4 +131,7 @@
    - **Measured:** 20 runs in a row of the load check with 24 busy processes passed, with no slow tick at all;
      the cluster stream (15), S3 (255) and cluster (5) smokes pass.
    - **Left:** `BytesBody.of` still copies a pushed body on the event loop (about 5% of its busy samples).
+7. **Slice 3, in CI:** after the load check, `range_check.sh` on `serve` (objects of 64 and 200 MiB, two rounds, 16
+   workers, mixed readers: 66 answers) and on a cluster of three (one round through the three fronts: 33 answers),
+   about 30 s in all. A short, wrong or failed answer fails the job, and the server's lines say why.
 
