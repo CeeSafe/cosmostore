@@ -2,7 +2,7 @@
 
 **Open.** ADR-0153 is proposed, with the owner's defaults taken. Before the owner is asked to accept it and close M44:
 - **slice 2:** the cut-off's cause, once a line names it, here or in production;
-- **slice 5:** ten CI runs of the load check in a row.
+- ~~**slice 5:** ten CI runs of the load check in a row~~: done, 1 Dec 2026 (45889d9 to c2b08ed and three reruns).
 
 **M44's exit (ADR-0153):**
 - a GET answer that ends short writes why;

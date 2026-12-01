@@ -139,6 +139,9 @@
    - `cluster_load_check.sh` prints every slow tick, pass or fail.
    - **Measured:** 20 runs in a row of the load check with 24 busy processes passed, with no slow tick at all;
      the cluster stream (15), S3 (255) and cluster (5) smokes pass.
+   - **In CI:** ten runs in a row of the load check passed: 45889d9 to c2b08ed, then three reruns of c2b08ed (three
+     more GitHub never started, for want of a macOS runner, not counted). Before the fix it had failed three times
+     since M42.
    - **Left:** `BytesBody.of` still copies a pushed body on the event loop (about 5% of its busy samples).
 7. **Slice 3, in CI:** after the load check, `range_check.sh` on `serve` (objects of 64 and 200 MiB, two rounds, 16
    workers, mixed readers: 66 answers) and on a cluster of three (one round through the three fronts: 33 answers),

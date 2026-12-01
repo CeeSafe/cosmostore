@@ -7432,3 +7432,9 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   its store: a hard-linked copy would share production's files, and nothing logs its GETs to replay).
 - **Results (Debian, kernel 6.1):** 483 ranged answers on `serve` and 66 on a cluster, none short; the short answer
   check 7 of 7. Production's CPU pressure peaked at 9%; everything was removed afterwards.
+
+### 1 Dec 2026: M44 slice 5 done: ten CI load checks in a row (ADR-0153)
+
+- Seven commits since the fix (45889d9 to c2b08ed) and three reruns of c2b08ed, each with the short answer check;
+  three reruns GitHub never started (no macOS runner) were not counted.
+- **Left for M44:** the cut-off's cause, watched on hanan until about 8 Dec 2026.
