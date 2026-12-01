@@ -7363,3 +7363,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   `Directory.list` sorts in O(n log n) (G46, CeeSafe 0.95.40, CosmoStore's floor).
 - **Transparent huge pages off** for `serve` and `node`, at no measured cost.
 - **Next:** the owner's choice of M44.
+
+### 1 Dec 2026: M44 proposed (ADR-0152)
+
+- **The choices:** A, a ranged GET that is never cut off (M43 B7, M42 B5, M41, the one unexplained failure on the
+  data path); B, the smaller recorded items of M42 and M43; C, Iceberg v3's remaining parts; D, a Glue Data Catalog.
+- **The recommendation is A:** `serve` answers GETs in production, and the cause is still unknown.
+- **Waiting:** the owner's choice.
