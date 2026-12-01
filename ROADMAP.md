@@ -7262,3 +7262,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   on 1 Dec 2026.
   - it does not stop on SIGTERM (as PID 1 in a container it ignores it), so every stop is a hard kill and a recovery;
   - its startup on a store of 1.1 million objects takes about 95 s, with no line until it serves.
+
+### 1 Dec 2026: M43 started: a graceful stop, and a start that says where its time goes; ADR-0151 proposed
+
+- **The owner's choice** ("Finish M42 first, then these as M43"): `serve` in production does not stop on SIGTERM, and
+  hanan's start takes about 95 s.
+- **Measured here:** 1,000,000 objects of 128 bytes serving after 1.512 s, and 200,000 of 17,000 bytes after 0.268 s.
+  Neither the count nor the size explains hanan's 95 s.
+- **ADR-0151:**
+  - slice 1, a line per phase of a store's open with its time;
+  - slice 2, a graceful stop on SIGTERM and SIGINT (drain up to 20 s, a checkpoint on `serve`, exit 0);
+  - slice 3, the start made fast once hanan's lines name the slow phase;
+  - slice 4, the runbook and the exit review.
+- **Waiting:** the owner's word on the defaults.
