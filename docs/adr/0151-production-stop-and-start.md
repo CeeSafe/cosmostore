@@ -1,6 +1,7 @@
 # ADR-0151: a graceful stop, and a start that says where its time goes (M43)
 
-**Status:** proposed, 1 Dec 2026. M43 is the owner's choice after M42 ("Finish M42 first, then these as M43"): the
+**Status:** accepted, 1 Dec 2026 (the owner: "I accept ADR-0151 and closing M43"). Proposed the same day; the owner
+took its defaults ("Go ahead"). M43 is the owner's choice after M42 ("Finish M42 first, then these as M43"): the
 findings from `serve` in production on 1 Dec 2026, reported by another session that runs it.
 
 ## Context
@@ -30,7 +31,7 @@ findings from `serve` in production on 1 Dec 2026, reported by another session t
   - CeeSafe.Web's `Drain`, which `serve` already makes for its server, stops its accepting and lets its exchanges
     finish when it is started.
 
-## Decision (proposed)
+## Decision
 
 1. **Slice 1: a start that says where its time goes.**
    - `serve` and `node` write a line as they open a store, and one per phase, with its time:

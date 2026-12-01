@@ -1,6 +1,7 @@
 # M43 exit review: a graceful stop, and a start that says where its time goes (1 Dec 2026)
 
-**Waiting:** ADR-0151's acceptance and M43's close, the owner's.
+**M43 closed, 1 Dec 2026** (the owner: "I accept ADR-0151 and closing M43"), with ADR-0151 accepted and B1 to
+B8 recorded below.
 
 **In production** (1 Dec 2026, `f0ad213` on CeeSafe 0.95.40, CosmoStore's floor since `1719df0`):
 - hanan opened in 2.482 s, from 85.8 s (1.1 million versions, 276,996 extents listed in 0.268 s);

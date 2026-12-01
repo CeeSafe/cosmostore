@@ -7352,3 +7352,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **After it,** two hours on `fd27d80`: RSS 522 MB, AnonHugePages 0; HEAD p50 0.11 to 0.12 ms; GET of fresh keys
   p50 0.57 ms, p99 0.89 ms. No measurable cost, so it stays (ADR-0151 item 4). macOS has no THP: here the unit tests
   and the S3, TLS and stop smokes pass.
+
+### 1 Dec 2026: M43 closed
+
+- **The owner:** "I accept ADR-0151 and closing M43". ADR-0151 is accepted, and M43's B1 to B8 are recorded in
+  `docs/m43-exit-review.md`.
+- **`serve` and `node` stop on SIGTERM:** they drain their clients' requests (20 s), write a checkpoint and exit 0; a
+  second signal exits at once. SIGHUP no longer ends them.
+- **A store's open says where its time goes,** a line per phase. hanan opens in 2.5 s, from 85.8 s, once
+  `Directory.list` sorts in O(n log n) (G46, CeeSafe 0.95.40, CosmoStore's floor).
+- **Transparent huge pages off** for `serve` and `node`, at no measured cost.
+- **Next:** the owner's choice of M44.
