@@ -75,8 +75,8 @@ ADMIN="cosmostore admin https://s3.example:9000 /etc/cosmostore/credentials"
   - `the store's read ended early` or `the store's read failed: <code>`: the store, not the client. Run `fsck` on a
     copy (*Integrity*) and report it.
   - On a cluster, `GET (front)` or `GET (leader)` with `the shard's answer ended early`, `the shard's answer
-    stalled` or `a read of the shard's answer failed`: the node leading the bucket's shard stopped answering mid-body; its own stderr says
-    more. The path is given without its query.
+    stalled` or `a read of the shard's answer failed`: the node leading the bucket's shard stopped answering
+    mid-body; its own stderr says more. The path is given without its query.
 
 ## Access keys
 
