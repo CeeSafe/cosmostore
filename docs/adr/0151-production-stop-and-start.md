@@ -136,8 +136,12 @@ findings from `serve` in production on 1 Dec 2026, reported by another session t
      in the hours after the start, without RSS growing.
    - **Its request times:** HEAD p50 0.12 ms, p99 0.13 to 0.14 ms; GET of about 310 KB p50 0.54 to 0.67 ms, p99 0.96
      to 1.30 ms. Local, sequential, three rounds.
-   - **To be measured after its rollout:** the same, against these. The index is dense and long-lived, so 4 KB pages
-     may save little memory and cost some lookups; if they cost more than they save, the call goes.
+   - **After its rollout** (`fd27d80`, two hours, 1 Dec 08:48 UTC): RSS 522 MB, AnonHugePages 0, peak 538 MB.
+     - HEAD p50 0.11 to 0.12 ms, p99 0.13 to 0.18 ms (3,000 per round, four rounds).
+     - GET, fresh keys: p50 0.57 ms, p90 0.73 ms, p99 0.89 ms, the baseline's range. Keys read before: p50 0.32 to
+       0.37 ms, faster from the page cache, not from the pages' size.
+   - **So the call stays:** no measurable cost, and about 1 MB less RSS. Its use is that huge pages no longer build
+     up over the hours, not a smaller process.
    - **In CosmoStore:** the sweep's lines are split, `live extents gathered`, `extents directory listed` and `orphan
      extents found and removed`, so a listing's time is its own line.
 

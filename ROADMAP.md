@@ -7349,5 +7349,6 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - RSS 523 MB, AnonHugePages 455 MB;
   - HEAD p50 0.12 ms;
   - GET (310 KB) p50 0.54 to 0.67 ms.
-- **Next:** the same measured after its rollout, recorded in ADR-0151. macOS has no THP: here the unit tests and the
-  S3, TLS and stop smokes pass.
+- **After it,** two hours on `fd27d80`: RSS 522 MB, AnonHugePages 0; HEAD p50 0.11 to 0.12 ms; GET of fresh keys
+  p50 0.57 ms, p99 0.89 ms. No measurable cost, so it stays (ADR-0151 item 4). macOS has no THP: here the unit tests
+  and the S3, TLS and stop smokes pass.
