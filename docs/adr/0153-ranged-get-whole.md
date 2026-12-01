@@ -1,0 +1,69 @@
+# ADR-0153: a ranged GET is never cut off (M44)
+
+**Status:** proposed, 1 Dec 2026. M44 is ADR-0152's item A (the owner: "Go ahead with A").
+
+## Context
+
+- **The failure** (M41, M42 B5, M43 B7): under load, the CLI's download of a large object sometimes fails. Once it
+  failed as `IncompleteRead(6291456 bytes read, 2097152 more expected)`: one 8 MiB ranged part's answer ended after
+  6 MiB. The stored object was whole, and the download passed on a later run. It failed in about 2 runs of 20 under
+  load, and 12 runs in a row did not fail.
+- **How `serve` sends a GET's body** (`getObject`, `src/s3/objects.cee`; `sendOpened`, `src/s3/sse.cee`):
+  - its status, headers and `Content-Length` go first;
+  - then, in a loop, it reads up to 1 MiB (`BODY_STEP`) from the `ObjectReader` through `Async.blocking`, and calls
+    `exchange.write` with it.
+  - 6 MiB of 8 is six whole steps, so the answer stopped between two reads.
+- **Where it can stop:**
+  - **The store's reader returns 0 before the planned length.** The loop then breaks without a word ("the response's
+    length tells the client") and finishes the exchange short.
+  - **The store's reader fails** after the headers are sent. The handler returns an error, and the connection is
+    closed mid-body.
+  - **CeeSafe.Web gives up on a write.** `ConnectionLimits.writeMs` is 30 s for one write. A slow reader on a loaded
+    machine, or a client with eight parts in flight, could hold one write that long.
+  - **The client gives up.** botocore's read timeout is 60 s between bytes. A body read waiting in a full blocking
+    pool could stall that long, and the client would then close the connection itself.
+  - **CeeSafe.Web or CeeSafe:** a partial write that is counted as whole, or a buffer handed back to the pool while
+    it is still being written.
+- **Nothing records which one it was:** a GET that ends short leaves no line on the server, and its access log line
+  shows the planned length.
+
+## Decision (proposed)
+
+1. **Slice 1: the server says when an answer ends short, and the failure is reproduced on demand.**
+   - **A line for each short answer:** when a GET's body ends before its `Content-Length`, `serve` and a node's front
+     write one line with the bytes sent, the bytes planned, and why: the reader ended early, the reader failed (its
+     error), the write failed (its error), or the client went away.
+   - **The access log** records the bytes actually sent, not the planned length.
+   - **A reproduction, `tools/range_check.sh`:**
+     - objects of 200 MiB, 512 MiB and 1 GiB;
+     - many concurrent ranged GETs of 8 MiB parts, with and without the M42 load (busy processes);
+     - one reader that is slow and one that pauses, as well as the CLI and boto3;
+     - each answer's bytes counted against its `Content-Length` and compared with the object;
+     - on `serve` and through a cluster's front.
+   - **Done when:** the failure happens on demand, or 200 runs of the check pass without it. In the second case the
+     lines stay in place, and production's lines are read for a week before the milestone is closed.
+2. **Slice 2: the cause fixed, at its layer.**
+   - **In CosmoStore** (the reader, the loop, the front's stream): fixed with a unit test that holds it.
+   - **In CeeSafe.Web or CeeSafe:** a gap in `CEESAFE_GAPS.md` with its repro, fixed there and released, as G46 was;
+     CosmoStore's floor follows.
+   - **A timeout that is right but too short for a loaded server:** the limit set for large bodies, and a body read
+     never waiting behind the blocking pool's queue for longer than a client's timeout. Measured.
+   - **A reader that ends early is an error:** the loop no longer finishes an answer short without a word. It closes
+     the connection, so the client sees a failure and tries again, and the line says why.
+3. **Slice 3: held in CI.** A shorter form of `range_check.sh` (fewer and smaller objects, fewer runs) runs in CI, on
+   `serve` and on a cluster.
+4. **Slice 4: the runbook, the exit review and production.**
+   - The runbook says what a short-answer line means and what to do about it.
+   - An independent exit review, then its findings fixed.
+   - The other session, which runs `serve` on hanan, is told when it ships, and asked for any short-answer lines.
+
+## For the owner to decide
+
+- **The defaults above:** a line for every short answer; the reproduction on `serve` and a cluster; 200 runs as the
+  bar; a week of production's lines if it is not reproduced.
+
+## Consequences
+
+- **The cause is known,** or the next time it happens in production, its line says where.
+- **A large download is whole on its first try under load,** on `serve` and through a cluster's front.
+- **Every short answer leaves a line,** so a client's report can be matched to the server's.

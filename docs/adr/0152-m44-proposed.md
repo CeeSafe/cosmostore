@@ -1,6 +1,9 @@
 # ADR-0152: M44, after M43 (proposed)
 
-**Status:** proposed, 1 Dec 2026, after M43 was closed (the owner: "I accept ADR-0151 and closing M43").
+**Status:** decided, 1 Dec 2026. The owner chose A, a ranged GET that is never cut off ("Go ahead with A"); its
+design is ADR-0153.
+
+Proposed the same day, after M43 was closed (the owner: "I accept ADR-0151 and closing M43").
 
 ## Context
 

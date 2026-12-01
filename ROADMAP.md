@@ -7369,4 +7369,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The choices:** A, a ranged GET that is never cut off (M43 B7, M42 B5, M41, the one unexplained failure on the
   data path); B, the smaller recorded items of M42 and M43; C, Iceberg v3's remaining parts; D, a Glue Data Catalog.
 - **The recommendation is A:** `serve` answers GETs in production, and the cause is still unknown.
-- **Waiting:** the owner's choice.
+- **The owner chose A** ("Go ahead with A").
+
+### 1 Dec 2026: M44 started: a ranged GET is never cut off; ADR-0153 proposed
+
+- **The design:** a line for every GET answer that ends short (sent, planned, why), and a reproduction on `serve` and
+  a cluster (slice 1); the cause fixed at its layer (slice 2); a shorter form in CI (slice 3); the runbook and the
+  exit review (slice 4).
+- **Waiting:** the owner's go on ADR-0153's defaults.
