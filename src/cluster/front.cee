@@ -1829,9 +1829,27 @@ fn relayHead(exchange: borrow mut Exchange, m: borrow RawMessage) -> Result<void
 
 /// The rest of a shard's answer to the client as it arrives, a piece at a time. A failure cuts the client's transfer
 /// short (its connection closes before the length it was told), never a short success.
-async fn pipeBody(s: borrow mut ShardStream, exchange: borrow mut Exchange) -> Result<void, HandlerError> {
+async fn pipeBody(
+    s: borrow mut ShardStream,
+    exchange: borrow mut Exchange,
+    at: StringView,
+    target: Slice<u8>,
+    planned: u64?,
+) -> Result<void, HandlerError> {
     var buf = Vector<u8>.create();
     if (buf.resize(262144, 0).isErr()) { return Err(HandlerError.Internal); }
+    // The path without its query, for a short answer's line (ADR-0153 slice 1): a presigned URL's query holds its
+    // credentials.
+    var path = target.length;
+    for (i in 0..target.length) {
+        if (target[i] == '?') {
+            path = i;
+            break;
+        }
+    }
+    let name = target[0..path];
+    let whole = planned ?? 0;
+    var sent: u64 = 0;
     while (true) {
         let read: Result<usize, u8> = await Async.timeout(s.idleMs, 1u8, async () => {
             return match (await s.response.read(buf.viewMut())) {
@@ -1841,10 +1859,36 @@ async fn pipeBody(s: borrow mut ShardStream, exchange: borrow mut Exchange) -> R
         });
         let n = match (read) {
             Ok(n) => n,
-            Err(_) => { return Err(HandlerError.Internal); }
+            Err(why) => {
+                // 1: the timeout's value, nothing for `idleMs`; 0: the read failed.
+                let short = if (why == 1u8) ShortWhy.ShardStalled else ShortWhy.ShardFailed;
+                await reportShortAnswer(at, name, "".bytes(), sent, whole, short, "", null);
+                return Err(HandlerError.Internal);
+            }
         };
-        if (n == 0) { break; }
-        await exchange.write(buf.view()[0..n])?;
+        if (n == 0) {
+            if (planned.isSome() && sent < whole) {
+                await reportShortAnswer(at, name, "".bytes(), sent, whole, ShortWhy.ShardEnded, "", null);
+            }
+            break;
+        }
+        match (await exchange.write(buf.view()[0..n])) {
+            Ok() => {}
+            Err(e) => {
+                await reportShortAnswer(
+                    at,
+                    name,
+                    "".bytes(),
+                    sent,
+                    whole,
+                    ShortWhy.WriteFailed,
+                    handlerErrorText(borrow e),
+                    handlerErrno(borrow e),
+                );
+                return Err(e);
+            }
+        }
+        sent += n as u64;
     }
     let _ = await s.response.finish(borrow s.client);
     await s.client.shutdown();
@@ -1852,7 +1896,11 @@ async fn pipeBody(s: borrow mut ShardStream, exchange: borrow mut Exchange) -> R
 }
 
 /// A shard's answer streamed to the client: as `shownOf` shows it when it is the shard's 421 or 503 with no body.
-async fn relayStreamed(exchange: borrow mut Exchange, s: borrow mut ShardStream) -> Result<void, HandlerError> {
+async fn relayStreamed(
+    exchange: borrow mut Exchange,
+    s: borrow mut ShardStream,
+    target: Slice<u8>,
+) -> Result<void, HandlerError> {
     // Empty: a length of 0, or none and not chunked (a status with no body), as `shownOf` decides on the body.
     var chunked = false;
     for (i in 0..s.head.names.length) {
@@ -1866,7 +1914,8 @@ async fn relayStreamed(exchange: borrow mut Exchange, s: borrow mut ShardStream)
         return await relay(exchange, frontError("ServiceUnavailable", 503), false);
     }
     relayHead(exchange, borrow s.head)?;
-    return await pipeBody(s, exchange);
+    let planned = declaredLength(borrow s.head);
+    return await pipeBody(s, exchange, "front", target, planned);
 }
 
 /// `n` bytes of a response's body, or null when it ends first.
@@ -1993,7 +2042,7 @@ async fn routeStreamed(
                         match (await openRaw(shared, url, raw, null, raw.body.view(), true, 0)) {
                             Ok(opened) => {
                                 var s = opened;
-                                return await relayStreamed(exchange, mut s);
+                                return await relayStreamed(exchange, mut s, raw.target.view());
                             }
                             Err(_) => {}
                         }
@@ -2035,7 +2084,7 @@ async fn routeStreamed(
                                             // A node not yet upgraded answered whole (the M37 exit review's H1).
                                             if (h.whole) { return await relay(exchange, shownOf(h.head), false); }
                                             s.head = h.head;
-                                            return await relayStreamed(exchange, mut s);
+                                            return await relayStreamed(exchange, mut s, raw.target.view());
                                         }
                                     }
                                     null => {}
@@ -2111,7 +2160,8 @@ async fn leadStreamed(
                 null => {}
             }
             await exchange.write(prefix.view())?;
-            return await pipeBody(mut st, exchange);
+            let planned = declaredLength(borrow head);
+            return await pipeBody(mut st, exchange, "leader", raw.target.view(), planned);
         }
         null => { return await exchange.send(Status.ok(), prefix.view()); }
     }

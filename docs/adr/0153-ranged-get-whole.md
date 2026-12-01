@@ -1,6 +1,7 @@
 # ADR-0153: a ranged GET is never cut off (M44)
 
-**Status:** proposed, 1 Dec 2026. M44 is ADR-0152's item A (the owner: "Go ahead with A").
+**Status:** proposed, 1 Dec 2026; its defaults taken by the owner ("Go ahead"). M44 is ADR-0152's item A (the owner:
+"Go ahead with A").
 
 ## Context
 
@@ -27,7 +28,7 @@
 - **Nothing records which one it was:** a GET that ends short leaves no line on the server, and its access log line
   shows the planned length.
 
-## Decision (proposed)
+## Decision
 
 1. **Slice 1: the server says when an answer ends short, and the failure is reproduced on demand.**
    - **A line for each short answer:** when a GET's body ends before its `Content-Length`, `serve` and a node's front
@@ -67,3 +68,35 @@
 - **The cause is known,** or the next time it happens in production, its line says where.
 - **A large download is whole on its first try under load,** on `serve` and through a cluster's front.
 - **Every short answer leaves a line,** so a client's report can be matched to the server's.
+
+## As built
+
+1. **Slice 1, the line** (`src/s3/short_answer.cee`):
+   - `serve`'s GET, plain and SSE, and a cluster node's stream of a shard's answer, as the front (`front`) and as the
+     leader answering a peer (`leader`), count the body's bytes they send. When the body ends before its length, they
+     write one line to standard error:
+     `cosmostore: GET (serve) <bucket>/<key> ended short: <sent> of <planned> bytes sent: <why>[: <detail>][ (errno N)]`.
+   - **Its reasons:** the store's read ended early, or failed (its S3 code); a write to the client failed (CeeSafe.Web's
+     reason); the shard's answer ended early, stalled for `--stream-idle-ms`, or a read of it failed.
+   - **On a cluster** the line names the request's path without its query, as a presigned URL's query holds its
+     credentials.
+   - **The errno:** CeeSafe names an error it does not know as `IoError.Other`, "Input/output error"; the line adds its
+     number.
+   - **Not done: the access log's bytes sent.** Getting the count from the GET's handler into the log's facts would
+     mean threading it through the request's whole dispatch; the line says more for a short answer, and the audit log
+     already marks a request whose connection failed (`aborted`). The access log's field stays `-`.
+2. **Slice 1, the reproduction** (`tools/range_check.sh`, `tools/range_check.py`):
+   - large objects read whole in ranged parts (8 MiB by default) by many workers at once, each on its own connection;
+     each answer counted against its `Content-Length` and compared with the object;
+   - readers that are fast, slow (64 KiB every 4 ms), or pause once halfway, or a mix; busy processes beside it;
+   - on `serve`, or (`RANGE_CLUSTER=1`) a cluster of three, read through all three fronts in turn.
+3. **What it found so far** (an M1 Mac, 1 Dec 2026):
+   - **A reader that stops for 40 s** past its first megabytes is cut off by CeeSafe.Web's write limit (30 s for one
+     write): `a write to the client failed: timed out`. As designed; botocore would itself give up after 60 s.
+   - **Once, six answers of eight cut off at 22 to 32 MiB of 64 MiB** with `a write to the client failed:
+     Input/output error`, with no reader pausing (before the line gave the errno). Not seen again in the runs after
+     it: 12 of 64 MiB parts, 3 under 16 busy processes, 2 mixed of 200 MiB to 1 GiB (434 answers each), a slow one of
+     1 GiB.
+   - **Not ENOBUFS, as far as a probe shows:** 64 and 128 loopback senders of 1 and 8 MiB writes, without blocking,
+     half to slow readers, got EAGAIN and EPIPE only.
+

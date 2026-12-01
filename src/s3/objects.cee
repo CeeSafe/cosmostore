@@ -1416,7 +1416,18 @@ async fn getObject(app: borrow S3App, req: borrow S3Request, exchange: borrow mu
     match (opener.asBorrowMut()) {
         Some(o) => {
             match (plan.reader.asBorrowMut()) {
-                Some(reader) => { await sendOpened(app, exchange, reader, o, skip, plan.end - plan.start)?; }
+                Some(reader) => {
+                    await sendOpened(
+                        app,
+                        exchange,
+                        reader,
+                        o,
+                        skip,
+                        plan.end - plan.start,
+                        req.bucket.view().bytes(),
+                        req.key.view().bytes(),
+                    )?;
+                }
                 null => {}
             }
             await exchange.finish()?;
@@ -1437,16 +1448,58 @@ async fn getObject(app: borrow S3App, req: borrow S3Request, exchange: borrow mu
             }
             var buf = takeBodyBuffer(app, plan.end - plan.start)?;
             // Read until the planned length is sent: no last read to find the end, which would cost a worker thread.
-            var left = plan.end - plan.start;
+            let planned = plan.end - plan.start;
+            var left = planned;
             while (left > 0) {
                 let chunk = buf.viewMut();
                 let got = await Async.blocking(() => reader.read(chunk));
                 let n = match (got) {
                     Ok(n) => n,
-                    Err(e) => { return Err(storeFail(e, 0)); }
+                    Err(e) => {
+                        let fail = storeFail(e, 0);
+                        await reportShortAnswer(
+                            "serve",
+                            req.bucket.view().bytes(),
+                            req.key.view().bytes(),
+                            planned - left,
+                            planned,
+                            ShortWhy.ReadFailed,
+                            failText(borrow fail),
+                            null,
+                        );
+                        return Err(fail);
+                    }
                 };
-                if (n == 0) { break; } // shorter than planned: the response's length tells the client
-                await exchange.write(buf.view()[0..n])?;
+                if (n == 0) {
+                    // Shorter than planned: the response's length tells the client (ADR-0153 slice 2 decides more).
+                    await reportShortAnswer(
+                        "serve",
+                        req.bucket.view().bytes(),
+                        req.key.view().bytes(),
+                        planned - left,
+                        planned,
+                        ShortWhy.ReadEnded,
+                        "",
+                        null,
+                    );
+                    break;
+                }
+                match (await exchange.write(buf.view()[0..n])) {
+                    Ok() => {}
+                    Err(e) => {
+                        await reportShortAnswer(
+                            "serve",
+                            req.bucket.view().bytes(),
+                            req.key.view().bytes(),
+                            planned - left,
+                            planned,
+                            ShortWhy.WriteFailed,
+                            handlerErrorText(borrow e),
+                            handlerErrno(borrow e),
+                        );
+                        return Err(S3Fail.Http(e));
+                    }
+                }
                 left -= if (n as u64 > left) left else n as u64;
             }
             giveBodyBuffer(app, buf);

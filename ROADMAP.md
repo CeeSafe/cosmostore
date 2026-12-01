@@ -7376,4 +7376,20 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The design:** a line for every GET answer that ends short (sent, planned, why), and a reproduction on `serve` and
   a cluster (slice 1); the cause fixed at its layer (slice 2); a shorter form in CI (slice 3); the runbook and the
   exit review (slice 4).
-- **Waiting:** the owner's go on ADR-0153's defaults.
+- **The owner:** "Go ahead", with its defaults.
+
+### 1 Dec 2026: M44 slice 1, first part: a short answer says why, and a check that looks for one (ADR-0153)
+
+- **A GET whose body ends before its length writes a line:** `serve`'s GET (plain and SSE) and a node's stream of a
+  shard's answer give the bytes sent and planned, and why (the store's read ended or failed, a write to the client
+  failed, the shard's answer ended, stalled or failed), with the errno CeeSafe leaves unnamed.
+- **`tools/range_check.sh`:** many concurrent ranged GETs of large objects, counted and compared, with fast, slow and
+  pausing readers and busy processes, on `serve` or a cluster of three.
+- **Found so far:** a reader paused 40 s is cut off by the 30 s write limit, as designed. Once, six 64 MiB answers of
+  eight were cut off with `Input/output error` on a write; 30 runs after it (2,260 answers) were whole. Not reproduced
+  on demand yet.
+- **Not done:** the access log's bytes sent (ADR-0153's as-built notes say why).
+- **CI:** `0a3a656`'s load check saw an election during a 256 MiB copy with 6 busy processes (M42's failure, once on
+  CI's runner); rerun. `7760507`'s toolchain download failed (curl 618); rerun.
+- **Next:** production's lines, from hanan; the check on a cluster and under longer runs.
+

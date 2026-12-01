@@ -1,0 +1,116 @@
+// A GET's answer that ends before the length its head declared (ADR-0153 slice 1): one line on standard error, with
+// what was sent, what was planned, and why, so a client's `IncompleteRead` can be matched to the server's reason.
+import web_core;
+import web_http;
+
+/// Why a GET's body ended before its `Content-Length`.
+enum ShortWhy {
+    /// The store's read returned no more bytes before the planned length.
+    ReadEnded,
+    /// The store's read failed.
+    ReadFailed,
+    /// A write to the client failed: the client went away, or a write timed out.
+    WriteFailed,
+    /// On a cluster's front: the shard's streamed answer ended before its length.
+    ShardEnded,
+    /// On a cluster's front: the shard's streamed answer sent nothing for its idle limit.
+    ShardStalled,
+    /// On a cluster's front: a read of the shard's streamed answer failed.
+    ShardFailed,
+}
+
+fn shortWhyText(why: ShortWhy) -> StringView => match (why) {
+    ShortWhy.ReadEnded => "the store's read ended early",
+    ShortWhy.ReadFailed => "the store's read failed",
+    ShortWhy.WriteFailed => "a write to the client failed",
+    ShortWhy.ShardEnded => "the shard's answer ended early",
+    ShortWhy.ShardStalled => "the shard's answer stalled",
+    ShortWhy.ShardFailed => "a read of the shard's answer failed",
+};
+
+/// A handler error's reason, for a short answer's line.
+fn handlerErrorText(e: borrow HandlerError) -> StringView => match (e) {
+    HandlerError.Io(n) => NetErrors.describe(n),
+    HandlerError.Internal => "internal",
+    HandlerError.Status(_) => "a status",
+};
+
+/// The platform's error number behind a handler error, when CeeSafe names it only as `IoError.Other`
+/// ("Input/output error"), so the line says which it was.
+fn handlerErrno(e: borrow HandlerError) -> i32? => match (e) {
+    HandlerError.Io(NetError.Io(IoError.Other(n))) => Some(*n),
+    _ => null,
+};
+
+/// A failure's S3 code name, for a short answer's line.
+fn failText(f: borrow S3Fail) -> StringView => match (f) {
+    S3Fail.Code(c) => s3CodeName(*c),
+    S3Fail.Answered(c) => s3CodeName(*c),
+    S3Fail.Http(e) => handlerErrorText(e),
+    S3Fail.OutOfMemory(_) => "out of memory",
+};
+
+/// `cosmostore: GET (<where>) <bucket>/<key> ended short: <sent> of <planned> bytes sent: <why>[: <detail>][ (errno N)]`,
+/// where
+/// `<where>` is `serve`, `front` or `leader`. On a cluster's front, `bucket` is the request's path without its query
+/// (a presigned URL's query holds its credentials) and `key` is empty.
+fn shortAnswerLine(
+    out: borrow mut Vector<u8>,
+    at: StringView,
+    bucket: Slice<u8>,
+    key: Slice<u8>,
+    sent: u64,
+    planned: u64,
+    why: ShortWhy,
+    detail: StringView,
+    errno: i32?,
+) -> Result<void, AllocError> {
+    out.extend("cosmostore: GET (".bytes())?;
+    out.extend(at.bytes())?;
+    out.extend(") ".bytes())?;
+    out.extend(bucket)?;
+    if (key.length > 0) {
+        out.push('/')?;
+        out.extend(key)?;
+    }
+    out.extend(" ended short: ".bytes())?;
+    appendDecimal(out, sent)?;
+    out.extend(" of ".bytes())?;
+    appendDecimal(out, planned)?;
+    out.extend(" bytes sent: ".bytes())?;
+    out.extend(shortWhyText(why).bytes())?;
+    if (detail.length > 0) {
+        out.extend(": ".bytes())?;
+        out.extend(detail.bytes())?;
+    }
+    match (errno) {
+        Some(n) => {
+            out.extend(" (errno ".bytes())?;
+            if (n < 0) { out.push('-')?; }
+            appendDecimal(out, truncate<u64>(if (n < 0) -(n as i64) else n as i64))?;
+            out.push(')')?;
+        }
+        null => {}
+    }
+    out.push('\n')?;
+    return Ok();
+}
+
+/// Writes a short answer's line on standard error; nothing if it cannot be made.
+async fn reportShortAnswer(
+    at: StringView,
+    bucket: Slice<u8>,
+    key: Slice<u8>,
+    sent: u64,
+    planned: u64,
+    why: ShortWhy,
+    detail: StringView,
+    errno: i32?,
+) {
+    var line = Vector<u8>.create();
+    if (shortAnswerLine(mut line, at, bucket, key, sent, planned, why, detail, errno).isErr()) { return; }
+    match (StringView.fromUtf8(line.view())) {
+        Some(s) => { let _ = await AsyncConsole.writeError(s); }
+        null => {}
+    }
+}
