@@ -53,7 +53,18 @@ for n in 1 2 3; do
 done
 on() { local n="$1"; shift; aws --no-cli-pager --endpoint-url "http://127.0.0.1:$((BASE + 10 + n))" "$@"; }
 status() { "$BIN" cluster-status --cluster-file cluster.conf --node "$1" 2>/dev/null | tail -n +2 | grep -v "^#"; }
-terms() { status 1 | awk '$1 != 65535 { t += $3 } END { print t + 0 }'; }
+# Each shard's highest term any node reports, summed (the M42 exit review's M4): a node slow to answer under load
+# does not lower it.
+terms() { for n in 1 2 3; do status "$n"; done | awk '$1 != 65535 { if ($3 > t[$1]) t[$1] = $3 } END { s = 0; for (k in t) s += t[k]; print s }'; }
+# The shard a bucket's writes go to: the one whose log grows most for them.
+lasts() { status 1 | awk '$1 != 65535 { print $1, $5 }' | sort -n; }
+shardOf() {
+    local before after
+    before=$(lasts)
+    for k in 1 2 3 4 5; do echo "$k" | on 1 s3 cp - "s3://$1/probe$k" > /dev/null 2>&1; done
+    after=$(lasts)
+    paste -d' ' <(echo "$before") <(echo "$after") | awk '{ d = $4 - $2; if (d > best) { best = d; s = $1 } } END { print s }'
+}
 for i in $(seq 1 150); do
     leaders=$(status 1 | awk '$1 != 65535 && $4 != 0' | wc -l | tr -d ' ')
     [ "$leaders" = 8 ] && break
@@ -62,12 +73,14 @@ done
 check "every shard has a leader" "$leaders" 8
 on 1 s3api create-bucket --bucket alpha > /dev/null 2>&1
 on 1 s3api create-bucket --bucket beta > /dev/null 2>&1
+check "alpha and beta are on two shards" "$([ "$(shardOf alpha)" != "$(shardOf beta)" ] && echo two)" two
 for size in 70 100 256; do
     head -c $((size << 20)) /dev/urandom > "s$size.bin"
     on 1 s3 cp "s$size.bin" "s3://alpha/s$size" > /dev/null 2>&1
 done
 pause 2
-for i in $(seq 1 "$BUSY"); do (yes > /dev/null) & HOGS[$i]=$!; done
+# `exec`, so each PID is the busy process itself, which cleanup kills (the M42 exit review's L1).
+for i in $(seq 1 "$BUSY"); do (exec yes > /dev/null) & HOGS[$i]=$!; done
 pause 3
 before=$(terms)
 for size in 70 100 256; do
@@ -78,5 +91,18 @@ for size in 70 100 256; do
 done
 after=$(terms)
 check "no election during the copies (terms $before, then $after)" "$after" "$before"
+for p in "${HOGS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
+HOGS=()
+# A write while its shard's leader is replaced waits for the new one, not 503 (the M42 exit review's M1): the front
+# waits past an election of 3 to 6 s.
+betaShard=$(shardOf beta)
+leader=$(status 1 | awk -v s="$betaShard" '$1 == s { print $4 }')
+other=$(( leader % 3 + 1 ))
+kill -9 "${PIDS[$leader]}" 2>/dev/null
+wait "${PIDS[$leader]}" 2>/dev/null
+PIDS[$leader]=""
+began=$(date +%s)
+check "a write while beta's leader (node $leader) is replaced, one try" "$(AWS_MAX_ATTEMPTS=1 on "$other" s3api put-object --bucket beta --key during --body tiny.txt --cli-read-timeout 60 > /dev/null 2>&1 && echo written)" written
+echo "     (answered after $(( $(date +%s) - began )) s)"
 echo "cluster load check: $passed passed, $failed failed"
 [ "$failed" = 0 ]

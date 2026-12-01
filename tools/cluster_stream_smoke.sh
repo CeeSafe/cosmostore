@@ -76,7 +76,12 @@ status() { "$BIN" cluster-status --cluster-file cluster.conf --node "$1" 2>/dev/
 raw() { python3 -I "$TOOLS/s3_raw.py" "$@" 2>> raw.err; }
 endpoint() { echo "http://127.0.0.1:$((BASE + 10 + $1))"; }
 
-for n in 1 2 3; do start "$n"; done
+# Node 2 first, a little before the others: with an election timeout of 3 s (ADR-0150) the first node up tends to
+# win the shards' first elections, and the checks below need a shard node 2 leads.
+start 2
+pause 2
+start 1
+start 3
 for i in $(seq 1 150); do
     leaders=$(status 1 | awk '$1 != 65535 && $4 != 0' | wc -l | tr -d ' ')
     [ "$leaders" = "8" ] && break
@@ -133,7 +138,8 @@ if [ -n "$OLD" ]; then
 else
     check "a stalled peer: the head sent, the body cut short" "$status_ $short" "200 1"
 fi
-check "a stalled peer: ended within the idle limit and 5 s ($took s)" "$([ "$took" -le $((IDLE_MS / 1000 + 5)) ] && echo within)" within
+# Within the idle limit, the front's wait for a leader (8 s, ADR-0150) a stalled try may be tried again in, and 2 s.
+check "a stalled peer: ended within the idle limit, the front's wait and 2 s ($took s)" "$([ "$took" -le $((IDLE_MS / 1000 + 10)) ] && echo within)" within
 # A peer that answers nothing at all: the front's try ends at the idle limit, and it gives up as a read does.
 leads2 "the silence"
 echo 0 > stall
@@ -141,7 +147,7 @@ got=$(raw timed-get "$(endpoint 1)" "$bucket" big.bin 120 cut.bin)
 rm -f stall
 check "a silent peer: no 200" "$(echo "$got" | awk '{ print ($1 == 200) ? "200" : "none" }')" none
 took=$(echo "$got" | awk '{ print int($4) }')
-check "a silent peer: ended within twice the idle limit and 5 s ($took s)" "$([ "$took" -le $((2 * IDLE_MS / 1000 + 5)) ] && echo within)" within
+check "a silent peer: ended within twice the idle limit, the front's wait and 2 s ($took s)" "$([ "$took" -le $((2 * IDLE_MS / 1000 + 10)) ] && echo within)" within
 # The same for a request answered whole, not streamed (a HEAD, through `routeRequest`): its try ends at the front's
 # client's 30 s, and it gives up after it, not after 100 of them (the M38 exit review).
 leads2 "the silent HEAD"

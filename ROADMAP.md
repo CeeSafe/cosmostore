@@ -7237,3 +7237,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the load check fails the 1 s build (its terms 9 to 21) and passes the 3 s one;
   - 582 unit tests, the S3 smoke, the cluster S3 smoke (249), the stream smokes, the cluster maintenance smoke.
 - **Next, the owner's:** M43, the production findings (a graceful SIGTERM, a startup progress line and its time).
+
+### 1 Dec 2026: M42 slice 4, the exit review (`docs/m42-exit-review.md`)
+
+- **The review:** an independent agent, reading only, found one High, four Mediums and five Lows.
+- **Fixed:**
+  - H1: an extent's install without the store's lock raced a snapshot's install. It is reverted: installs are under
+    the lock again, and the 3 s timeout alone holds the load check;
+  - M1: the front waits 8 s for a leader and 10 s for a commit, past a failover. The load check writes once while a
+    leader is replaced (mutation-checked);
+  - M4 and L1: the load check reads every node's terms, checks its buckets are on two shards, and kills its busy
+    processes;
+  - the stream smoke starts node 2 first, and allows for the front's longer wait.
+- **Recorded:** B1 to B6.
+- **Waiting:** ADR-0150's acceptance and M42's close, the owner's.
