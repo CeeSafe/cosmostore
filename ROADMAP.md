@@ -7301,3 +7301,22 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - 584 unit tests;
   - the S3, TLS, stop, cluster S3, stream and cluster maintenance smokes;
   - the load check.
+
+### 1 Dec 2026: M43's exit review, and slice 3's slow phase named (`docs/m43-exit-review.md`)
+
+- **The review:** an independent agent, reading only, found one High, five Mediums and six Lows.
+- **Fixed:**
+  - H1: a node's stop drained its shards' S3 servers too, which refused the writes routed to them. Only the front
+    drains now;
+  - M2: the stop writes the audit log's queued lines;
+  - M3: a front that fails during the drain still ends the node with exit 0;
+  - M4: a second signal during serve's stop checkpoint exits at once;
+  - M5: the smokes wait for the client's connection before the signal (`2e4811b`'s CI failed that way);
+  - L5: the outbox has its own phase line.
+- **Recorded:** B1 to B8, including G45 (new connections hang during a drain) and an intermittent cut-off ranged GET,
+  earlier than M43.
+- **Slice 3, the slow phase:** hanan's lines on `2e4811b` named it. The orphan sweep took 83.7 s of 85.8.
+  - lib/std's `Directory.list` sorted 276,979 names with an insertion sort (158 s here): CEESAFE_GAPS G46.
+  - A heap sort (1.45 s) went into CeeSafe 0.95.40.
+  - The sweep's lines are split so the listing is a phase of its own.
+- **Next:** CosmoStore's floor to 0.95.40, then ADR-0151's acceptance and M43's close, the owner's.

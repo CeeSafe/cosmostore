@@ -87,7 +87,7 @@ findings from `serve` in production on 1 Dec 2026, reported by another session t
      - `checkpoint's records counted in their segments in N s`;
      - `journal replayed: R records, B bytes in N s`;
      - `segments accounted in N s`;
-     - `orphan extents swept: N removed in N s` (not on a Raft log);
+     - `live extents gathered: N extents`, `extents directory listed: N names` and `orphan extents found and removed: N removed`, each `in N s` (not on a Raft log);
      - `volume measured, coded extents checked in N s`;
      - `opened in N s`.
    - **In a phase past 10 s:** the checkpoint's read, its records' count and the journal's replay each write
@@ -103,15 +103,29 @@ findings from `serve` in production on 1 Dec 2026, reported by another session t
    - **`serve`:**
      - the stop task races the upkeep; the server's run, with a grace of 20 s (`STOP_DRAIN_MS`, the limits'
        `graceMs`), ends the race when it has drained, and so cancels the upkeep;
+     - then the audit log's queued lines (its writer was cancelled with the upkeep: the exit review's M2);
      - then a checkpoint under the store's lock (`stopped, a checkpoint written in N s`, or `nothing written since the
        last checkpoint`; on an error, `stopped without a checkpoint`, as the journal still holds everything);
-     - a second SIGTERM or SIGINT exits 1 at once.
+     - a second SIGTERM or SIGINT exits 1 at once, during the drain or the checkpoint (M4).
    - **`node`:**
-     - drains its S3 servers (the front and its shards'), while its peer port and Raft go on, so the writes in flight
-       can commit;
-     - when each has drained, the node ends (`cosmostore: stopped`, exit 0); its shards write no checkpoint;
+     - drains its front, the S3 port clients use. Its peer port, its shards' S3 servers and Raft go on, so a request
+       in flight through the front reaches its shard and commits, and the other nodes' requests to the shards it
+       leads are served until it ends. (As first built it drained the shards' servers too, which refused those: the
+       exit review's H1.)
+     - when the front has drained, however its run ended (M3), the node ends (`cosmostore: stopped`, exit 0); its
+       shards write no checkpoint;
      - a second signal exits 1 at once.
-   - **Checked by `tools/stop_smoke.sh`:** 20 checks. The node's stop is checked at the end of the cluster S3 smoke.
+   - **Checked by `tools/stop_smoke.sh`:** 22 checks. The node's stop is checked at the end of the cluster S3 smoke,
+     with writes through another node during its drain.
+3. **Slice 3: the slow phase, named by hanan's lines** (1 Dec 2026, on `2e4811b`): the sweep of orphan extents,
+   83.7 s of an 85.8 s open.
+   - **The cause:** lib/std's `Directory.list` sorts its names with an insertion sort, quadratic. The sweep lists the
+     extents directory once, and hanan's holds 276,979 files: listing them here took 158 s. Everything else in the
+     sweep took 35 ms. Recorded as CEESAFE_GAPS G46.
+   - **The fix is CeeSafe's:** a heap sort in `Directory.list`, which takes the same listing to 1.45 s. It is with the
+     session that releases CeeSafe; CosmoStore moves its floor to that release.
+   - **In CosmoStore:** the sweep's lines are split, `live extents gathered`, `extents directory listed` and `orphan
+     extents found and removed`, so a listing's time is its own line.
 
 ## For the owner to decide
 

@@ -784,11 +784,23 @@ done
 # the node says it stopped and exits 0 within its drain; restarted, it serves again. SIGHUP is ignored.
 # 60 MiB: one PUT through a front takes up to 64 (FRONT_MAX_BODY).
 head -c 62914560 /dev/urandom > "$WORK/stop.body"
-(on 2 s3api put-object --bucket alpha --key stopping --body "$WORK/stop.body" > /dev/null 2> "$WORK/stop.err"; echo $? > "$WORK/stop.code") &
+# Buckets on several shards, some of them led by node 2, for writes through node 1 during node 2's drain (the M43
+# exit review's H1: the shards' S3 servers must go on serving while the front drains).
+for b in 1 2 3 4 5 6; do on 1 s3 mb "s3://drain-$b" > /dev/null 2>&1; done
+(on 2 s3api put-object --bucket alpha --key stopping --body "$WORK/stop.body" > /dev/null 2> "$WORK/stop.err"; echo $? > "$WORK/stop.code"; python3 -c 'import time; print(time.time())' > "$WORK/stop.end") &
 stopPut=$!
-pause 1
+for i in $(seq 1 300); do lsof -nP -a -p "${PIDS[2]}" -iTCP:$((BASE + 12)) -sTCP:ESTABLISHED > /dev/null 2>&1 && break; pause 0.05; done
+pause 0.3
+stopAtF=$(python3 -c 'import time; print(time.time())')
 stopAt=$(date +%s)
 kill -TERM "${PIDS[2]}"
+pause 0.2
+drainWriters=()
+for b in 1 2 3 4 5 6; do
+    (echo "during $b" | AWS_MAX_ATTEMPTS=1 on 1 s3 cp - "s3://drain-$b/during" > /dev/null 2>&1 && echo ok > "$WORK/drain-$b") &
+    drainWriters+=($!)
+done
+for p in "${drainWriters[@]}"; do wait "$p"; done
 wait "${PIDS[2]}" 2> /dev/null
 stopCode=$?
 stopTook=$(($(date +%s) - stopAt))
@@ -796,6 +808,8 @@ wait "$stopPut"
 check "a node's SIGTERM: exit 0" "$stopCode" 0
 check "a node's SIGTERM: within its drain's 20 s and 5 ($stopTook s)" "$([ "$stopTook" -le 25 ] && echo within)" within
 check "the PUT through it, in flight at SIGTERM, completed" "$(cat "$WORK/stop.code")" 0
+check "it ended after the SIGTERM" "$(python3 -c "print('after' if $(cat "$WORK/stop.end") > $stopAtF else 'before')")" after
+check "writes through node 1 to six buckets during node 2's drain, one try each" "$(cat "$WORK"/drain-* 2>/dev/null | grep -c ok)" 6
 check "its lines: stopping, stopped" "$(grep -c 'cosmostore: stopping (SIGTERM)\|^cosmostore: stopped$' log2)" 2
 check "its shards' opens said their times" "$([ "$(grep -c 'store .*: opened in ' log2)" -gt 0 ] && echo said)" said
 start 2

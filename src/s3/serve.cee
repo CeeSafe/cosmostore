@@ -911,7 +911,7 @@ async fn servePlain(
         },
     );
     let report = raced?.value;
-    if (stopper.isDraining()) { await finishStop(store, borrow report); }
+    if (stopper.isDraining()) { await finishStop(store, borrow report, audit, signals); }
     return Ok(report);
 }
 
@@ -959,9 +959,63 @@ fn stoppingLine(signal: ProcessSignal, again: bool) -> StringView => match (sign
         else "cosmostore: stopping (SIGINT): no new connections; requests in flight have 20 s\n",
 };
 
-/// After a stop's drain: a checkpoint, so the next start replays nothing, then `cosmostore: stopped …`. The upkeep
-/// was cancelled with the race, and no request is in flight.
-async fn finishStop(store: borrow Arc<AsyncMutex<ObjectStore>>, report: borrow ServerReport) {
+/// After a stop's drain: the audit lines still queued, a checkpoint, so the next start replays nothing, then
+/// `cosmostore: stopped …`. The upkeep was cancelled with the race, and no request is in flight. A second SIGTERM or
+/// SIGINT meanwhile ends the process at once (the M43 exit review's M4).
+async fn finishStop(
+    store: borrow Arc<AsyncMutex<ObjectStore>>,
+    report: borrow ServerReport,
+    audit: borrow AuditWriter,
+    signals: borrow ProcessSignals,
+) {
+    let _ = await Async.race(
+        async () => await stopWork(store, report, audit),
+        async () => await secondSignal(signals),
+    );
+}
+
+/// During a stop's last work: a second SIGTERM or SIGINT ends the process at once; SIGHUP is noted and ignored.
+async fn secondSignal(signals: borrow ProcessSignals) -> Result<bool, AsyncError> {
+    loop {
+        let signal = await signals.waitAsync()?;
+        let _ = await AsyncConsole.writeError(stoppingLine(signal, true));
+        match (signal) {
+            ProcessSignal.Hangup => {}
+            _ => { Process.exit(1); }
+        }
+    }
+}
+
+/// The audit log's queued lines (the M43 exit review's M2: its writer was cancelled with the upkeep), then the
+/// checkpoint.
+async fn stopWork(
+    store: borrow Arc<AsyncMutex<ObjectStore>>,
+    report: borrow ServerReport,
+    audit: borrow AuditWriter,
+) -> Result<bool, AsyncError> {
+    if (audit.enabled) {
+        var batch = Vector<u8>.create();
+        loop {
+            match (audit.lines.tryRecv()) {
+                Some(line) => {
+                    if (batch.extend(line.view()).isErr()) { break; }
+                }
+                null => { break; }
+            }
+        }
+        if (batch.length > 0) {
+            let path = audit.path.view();
+            let written = await Async.blocking(() => appendAudit(path, batch.view()));
+            if (written.isErr()) {
+                let _ = await AsyncConsole.writeError("cosmostore: the audit log's last lines could not be written\n");
+            }
+        }
+    }
+    await checkpointAtStop(store, report);
+    return Ok(true);
+}
+
+async fn checkpointAtStop(store: borrow Arc<AsyncMutex<ObjectStore>>, report: borrow ServerReport) {
     if (report.forced) {
         let _ = await AsyncConsole.writeError("cosmostore: requests still in flight after 20 s were cut off\n");
     }
@@ -1058,7 +1112,7 @@ async fn serveTls(
         },
     );
     let report = raced?.value;
-    if (stopper.isDraining()) { await finishStop(store, borrow report); }
+    if (stopper.isDraining()) { await finishStop(store, borrow report, audit, signals); }
     return Ok(report);
 }
 

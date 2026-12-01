@@ -35,7 +35,7 @@ check() {
 
 start() {
     : > "$work/server.log"
-    "$bin" serve "$work/store" "$port" "$work/credentials" 2>> "$work/server.log" &
+    "$bin" serve "$work/store" "$port" "$work/credentials" --audit-log "$work/audit.log" 2>> "$work/server.log" &
     server=$!
     i=0
     while [ $i -lt 600 ]; do
@@ -57,6 +57,17 @@ waitExit() {
 
 now() { python3 -c 'import time; print(time.time())'; }
 
+# Waits until a client's connection to the server is open, then a little more, so a request is in flight when the
+# signal comes: the CLI hashes a body before it connects (the M43 exit review's M5).
+inFlight() {
+    i=0
+    while [ $i -lt 300 ] && ! lsof -nP -a -p "$server" -iTCP:"$port" -sTCP:ESTABLISHED > /dev/null 2>&1; do
+        sleep 0.05
+        i=$((i + 1))
+    done
+    sleep 0.3
+}
+
 start
 aws s3 mb s3://stop > /dev/null
 for i in 1 2 3 4 5; do echo "small $i" | aws s3 cp - "s3://stop/small-$i" > /dev/null; done
@@ -66,7 +77,7 @@ want=$(md5 -q "$work/large" 2> /dev/null || md5sum "$work/large" | cut -d' ' -f1
 # A large PUT in flight, then SIGTERM.
 (aws s3api put-object --bucket stop --key large --body "$work/large" > /dev/null 2> "$work/put.err"; echo $? > "$work/put.code"; now > "$work/put.end") &
 putter=$!
-sleep 1
+inFlight
 termAt=$(now)
 since=$(date +%s)
 kill -TERM "$server"
@@ -80,6 +91,9 @@ check "the large PUT, in flight at SIGTERM, completed" "$(cat "$work/put.code")"
 check "it ended after the SIGTERM" "$(python3 -c "print('after' if $(cat "$work/put.end") > $termAt else 'before')")" after
 check "a line: stopping (SIGTERM)" "$(grep -c 'cosmostore: stopping (SIGTERM)' "$work/server.log")" 1
 check "a line: stopped, a checkpoint written" "$(grep -c 'cosmostore: stopped, a checkpoint written' "$work/server.log")" 1
+# The last request's audit line, written at the stop though the audit writer was cancelled (the M43 exit review's M2).
+check "the audit log has the large PUT, the last request" "$(python3 -I -c 'import json,sys
+print(sum(1 for l in open(sys.argv[1]) if json.loads(l)["method"] == "PUT" and json.loads(l)["path"].endswith("/large")))' "$work/audit.log")" 1
 
 # The next start replays nothing, and everything is there.
 start
@@ -108,7 +122,7 @@ check "a line: nothing written since the last checkpoint" "$(grep -c 'stopped, n
 start
 (aws s3api put-object --bucket stop --key large2 --body "$work/large" > /dev/null 2>&1) &
 putter=$!
-sleep 1
+inFlight
 since=$(date +%s)
 # The second once the first is taken (the "stopping" line), while the PUT still runs: two sent back to back are
 # one, as the system merges a signal pending twice.
@@ -123,6 +137,14 @@ check "a second SIGTERM: at once ($took s)" "$([ "$took" -le 2 ] && echo prompt)
 check "a line: stopping at once" "$(grep -c 'stopping at once (SIGTERM, the second)' "$work/server.log")" 1
 start
 check "after a second SIGTERM, the next start finds every object" "$(aws s3api head-object --bucket stop --key large > /dev/null 2>&1 && echo found)" found
+# The PUT cut off by the second SIGTERM: absent, or whole if it was acknowledged first, never part of it.
+large2="absent or whole"
+if aws s3api head-object --bucket stop --key large2 > /dev/null 2>&1; then
+    aws s3 cp --only-show-errors s3://stop/large2 "$work/large2.back" 2> /dev/null
+    got2=$(md5 -q "$work/large2.back" 2> /dev/null || md5sum "$work/large2.back" 2> /dev/null | cut -d' ' -f1)
+    [ "$got2" = "$want" ] || large2="part of it ($got2)"
+fi
+check "the PUT cut off by it" "$large2" "absent or whole"
 kill -TERM "$server"
 waitExit
 

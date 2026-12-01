@@ -1532,9 +1532,11 @@ async fn runNode(
     let _ = await AsyncConsole.write(line.view());
     let peers = node.peers.length;
     var servers = internals;
-    // A stop drains the S3 servers (the shards' and the front), while the peer port and Raft go on, so the writes in
-    // flight can commit; each drained server says so on `drained` (ADR-0151 slice 2).
-    let clients = servers.length + (if (front.isSome()) 1usize else 0usize);
+    // A stop drains the front, the node's S3 port for clients, while the peer port, the shards' S3 servers and Raft go
+    // on: a request in flight through the front reaches its shard, and the other nodes' requests to the shards this
+    // node leads are served until it ends (the M43 exit review's H1). The front says it drained on `drained`
+    // (ADR-0151 slice 2).
+    let clients: usize = if (front.isSome()) 1 else 0;
     let clientDrain = match (Drain.create()) {
         Ok(d) => d,
         Err(_) => { return Err(NodeFault.OutOfMemory); }
@@ -1556,12 +1558,16 @@ async fn runNode(
                 Some(i) => i,
                 null => { break; }
             };
-            let d = clientDrain.share();
-            let told = drained.clone();
             s.spawn(async move () => {
+                let d = match (Drain.create()) {
+                    Ok(d) => d,
+                    Err(_) => { return Err(NodeFault.OutOfMemory); }
+                };
                 let p = PlainAcceptor {};
-                let ran = await inner.server.run(inner.listener, borrow p, stopLimits(), d);
-                return serverEnded(ran.isOk(), borrow d, borrow told);
+                match (await inner.server.run(inner.listener, borrow p, ConnectionLimits.defaults(), d)) {
+                    Ok(_) => { return Err(NodeFault.Net); }
+                    Err(_) => { return Err(NodeFault.Net); }
+                }
             });
         }
         match (front) {
@@ -1608,17 +1614,18 @@ async fn runNode(
     return scoped;
 }
 
-/// An S3 server's run ended: when a stop drained it, it says so on `drained` and ends; otherwise its end is the
-/// node's (as before ADR-0151).
+/// The front's run ended: during a stop's drain, however it ended (the M43 exit review's M3), it says so on `drained`
+/// and ends; otherwise its end is the node's (as before ADR-0151).
 fn serverEnded(ok: bool, drain: borrow Drain, drained: borrow Channel<u8>) -> Result<void, NodeFault> {
-    if (ok && drain.isDraining()) {
+    let _ = ok;
+    if (drain.isDraining()) {
         let _ = drained.trySend(1);
         return Ok();
     }
     return Err(NodeFault.Net);
 }
 
-/// Waits for SIGTERM or SIGINT, then drains the node's S3 servers, and when all `clients` have drained ends the node
+/// Waits for SIGTERM or SIGINT, then drains the node's front, and when it (`clients`, 1 or 0) has drained ends the node
 /// (`NodeFault.Stopped`, so the scope's other tasks are cancelled). A second signal ends the process at once; SIGHUP
 /// is noted and ignored (ADR-0151 slice 2).
 async fn stopNodeOnSignal(

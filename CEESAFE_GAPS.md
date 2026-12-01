@@ -778,6 +778,50 @@ wiped assume these stores happen.
 `Deflate.decompressPrefix(input, limit, out) -> Result<usize, DecodeError>`, so a container format can decide what
 follows. Avro's own spec says a block's data is "deflate-compressed", and Java's writer leaves no tail.
 
+### G45: a server's drain keeps its listener open, so new connections hang rather than being refused (P3, CeeSafe.Web)
+
+**Found:** CosmoStore's M43 exit review (M1), 1 Dec 2026, on the graceful stop of `serve` (ADR-0151).
+
+**What happens.**
+- `web_transport`'s `ConnectionServer.run` borrows its `Incoming` (the listener) for the whole run.
+- Once the drain starts, its workers stop accepting, but the listening socket stays open until `run` returns, up to
+  `graceMs` later.
+- Meanwhile the kernel completes new clients' handshakes into the listen backlog, and nothing answers them. A
+  client or a load balancer times out rather than getting a refused connection and trying another server at once.
+
+**Repro.** Start a drain on a server with a request in flight that lasts a few seconds. `curl --max-time 2` to its
+port gets no answer and no refusal (CosmoStore's `tools/stop_smoke.sh`, "a new request during the drain is not
+served", passes only through its timeout).
+
+**Suggested.** Close the listener when the drain starts: for example, `run` takes `Incoming` with a `close()` that
+the drain's waiter calls. CeeSafe ADR 0126's `shutdown()` is for a blocking `TcpListener`; the async listener
+CeeSafe.Web uses has nothing like it, so the fix may need lib/std as well.
+
+### G46: `Directory.list` sorts its names with an insertion sort, quadratic: 158 s for 277k names (P1, lib/std)
+
+**Found:** CosmoStore's M43, 1 Dec 2026. A production store of 1.1 million objects took 85.8 s to open. ADR-0151's
+open lines named the phase: the sweep of orphan extents, 83.7 s, which lists the store's extents directory (276,979
+files) once.
+
+**What happens.**
+- `Directory.list` (lib/std `host.cee`, still so in 0.95.39) reads the names with `readdir`, then sorts them with an
+  insertion sort. Its comment says the reason: lib/core's generic sort would be emitted in every hosted program.
+- On names in no order, as random extent ids give, that is about n²/4 comparisons and swaps of `String`s: 19 billion
+  for 277k names.
+- Everything else in the sweep is linear: CosmoStore's map of live extents and its lookups take 19 ms together.
+
+**Repro** (macOS, M1, ceesafec 0.95.38): 276,979 empty files named `ext-<16 random hex>.ce` in one directory.
+- `Directory.list` takes **157,768 ms**.
+- Parsing the names takes 16 ms, a `HashMap<u64, bool>` of the ids 13 ms, and a lookup of each 6 ms.
+- The program: CosmoStore's session scratch `sweepbench/bench/src/main.cee`; the measurement is in ADR-0151.
+
+**Suggested.**
+- An O(n log n) sort in `list`: a merge sort or heap sort written for `Vector<String>` in `host.cee` is not generic,
+  so nothing is emitted in other programs.
+- Or `list` unsorted (`readdir`'s order), with `listSorted` beside it, and a `Directory.entries(path)` iterator for a
+  caller that wants neither the sort nor the whole vector.
+- CosmoStore's sweep needs no order.
+
 ## Not gaps (checked)
 
 Things that worked well and are worth keeping:
