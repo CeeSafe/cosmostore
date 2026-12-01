@@ -23,6 +23,8 @@ cleanup() {
     for p in "${HOGS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
     for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
     wait 2>/dev/null
+    # Every slow tick, pass or fail (ADR-0153): where a node's ticks spent their time.
+    for n in 1 2 3; do grep -h "slow tick" "$WORK/log$n" 2>/dev/null | sed "s/^/node $n: /"; done
     if [ "$failed" != 0 ]; then for n in 1 2 3; do echo "--- log$n"; tail -20 "$WORK/log$n"; done; fi
     rm -rf "$WORK"
 }

@@ -478,16 +478,30 @@ fn drainOf(r: borrow mut ShardReplica, store: borrow mut ObjectStore) -> Result<
     return Ok(out);
 }
 
+/// Where a tick's work went, in milliseconds, for a slow tick's line.
+struct TickTiming {
+    /// When its blocking body began and ended (`Clock.unixMillis`), and between them its two parts.
+    began: i64;
+    ended: i64;
+    draining: i64;
+    upkeep: i64;
+}
+
 fn tickOf(
     r: borrow mut ShardReplica,
     store: borrow mut ObjectStore,
     maintain: bool,
     sseKeys: Slice<MasterKey>,
     iamShard: bool,
+    timing: borrow mut TickTiming,
 ) -> Result<Vector<RaftMessage>, StoreError> {
+    let began = Clock.unixMillis();
+    timing.began = began;
     r.tick()?;
     var out = Vector<RaftMessage>.create();
     r.drain(store, mut out)?;
+    let drained = Clock.unixMillis();
+    timing.draining = drained - began;
     if (maintain) {
         r.maintain(store)?;
         // The leader's re-wrap round (ADR-0100 §4), with the node's SSE-S3 keys as they are now.
@@ -495,7 +509,9 @@ fn tickOf(
         // The IAM API's hidden bucket, made by its shard's leader (ADR-0104 §3).
         if (iamShard) { r.ensureBucket(store, IAM_BUCKET)?; }
         r.drain(store, mut out)?;
+        timing.upkeep = Clock.unixMillis() - drained;
     }
+    timing.ended = Clock.unixMillis();
     return Ok(out);
 }
 
@@ -567,7 +583,7 @@ async fn deliver(shared: borrow NodeShared, sm: ShardMessage) -> Result<void, No
 /// A tick of one replica that took this long is logged, with where the time went.
 const SLOW_TICK_MS: i64 = 1000;
 
-async fn noteSlowTick(shard: u32, replicaMs: i64, storeMs: i64, workMs: i64) {
+async fn noteSlowTick(shard: u32, replicaMs: i64, storeMs: i64, workMs: i64, timing: borrow TickTiming, back: i64) {
     var line = textOf("cosmostore: a slow tick of shard ");
     let _ = line.appendNumber(shard as i64);
     let _ = line.append(": ");
@@ -576,7 +592,15 @@ async fn noteSlowTick(shard: u32, replicaMs: i64, storeMs: i64, workMs: i64) {
     let _ = line.appendNumber(storeMs);
     let _ = line.append(" for its store's, ");
     let _ = line.appendNumber(workMs);
-    let _ = line.append(" working\n");
+    let _ = line.append(" working (");
+    let _ = line.appendNumber(timing.began - (back - workMs));
+    let _ = line.append(" before its thread ran, ");
+    let _ = line.appendNumber(timing.draining);
+    let _ = line.append(" its tick and drain, ");
+    let _ = line.appendNumber(timing.upkeep);
+    let _ = line.append(" its upkeep, ");
+    let _ = line.appendNumber(back - timing.ended);
+    let _ = line.append(" before the loop went on)\n");
     let _ = await AsyncConsole.writeError(line.view());
 }
 
@@ -614,9 +638,12 @@ async fn tickForever(shared: borrow NodeShared) -> Result<void, NodeFault> {
             ) == gate) held
                 else held[0..0];
             let iamShard = slot.shard == shardOfBucket(borrow shared.file, IAM_BUCKET.bytes());
-            let ticked = await Async.blocking(() => tickOf(r, st, maintain, keys, iamShard));
+            var timing = TickTiming { began: t2, ended: t2, draining: 0, upkeep: 0 };
+            let ticked = await Async.blocking(() => tickOf(r, st, maintain, keys, iamShard, mut timing));
             let t3 = Clock.unixMillis();
-            if (t3 - t0 > SLOW_TICK_MS) { await noteSlowTick(slot.shard, t1 - t0, t2 - t1, t3 - t2); }
+            if (t3 - t0 > SLOW_TICK_MS) {
+                await noteSlowTick(slot.shard, t1 - t0, t2 - t1, t3 - t2, borrow timing, t3);
+            }
             match (ticked) {
                 Ok(out) => { await enqueue(shared, slot.shard, out)?; }
                 Err(e) => { await noteFailure(slot, e); }
@@ -647,9 +674,33 @@ fn signRequest(
     body: Slice<u8>,
     time: i64,
 ) -> bool {
+    let bodyHash = Sha256.of(body);
+    return signRequestOfHash(request, file, secret, node, method, path, bodyHash[..], time);
+}
+
+/// `signRequest`, given the body's SHA-256 (`peerBodyHash`) rather than the body.
+fn signRequestOfHash(
+    request: borrow mut ClientRequest,
+    file: borrow ClusterFile,
+    secret: Slice<u8>,
+    node: u32,
+    method: StringView,
+    path: StringView,
+    bodyHash: Slice<u8>,
+    time: i64,
+) -> bool {
     var nonce = [0u8; 16];
     if (Random.fill(mut nonce[..]).isErr()) { return false; }
-    let signature = match (peerSignature(secret, method, path, file.digest[..], node, time, nonce[..], body)) {
+    let signature = match (peerSignatureOfHash(
+        secret,
+        method,
+        path,
+        file.digest[..],
+        node,
+        time,
+        nonce[..],
+        bodyHash,
+    )) {
         Ok(s) => s,
         Err(_) => { return false; }
     };
@@ -673,14 +724,15 @@ async fn postBatch(client: borrow Client, shared: borrow NodeShared, url: String
         Ok(r) => r,
         Err(_) => { return false; }
     };
-    if (!signRequest(
+    let bodyHash = await peerBodyHash(body);
+    if (!signRequestOfHash(
         mut request,
         borrow shared.file,
         shared.secret.view(),
         shared.id,
         "POST",
         "/raft",
-        body,
+        bodyHash[..],
         peerNow(shared),
     )) {
         return false;
@@ -948,12 +1000,14 @@ impl Handler<NodeApp> for PeerHandler {
         };
         let method = if (isStatus || isIam) "GET" else "POST";
         var checked: Result<u32, PeerRefusal> = Err(PeerRefusal.Malformed);
+        // Hashed before the nonces' lock, and off the event loop when it is long (ADR-0153 slice 5).
+        let bodyHash = await peerBodyHash(body.view());
         {
             var guard = match (await shared.nonces.lock()) {
                 Ok(g) => g,
                 Err(_) => { return Err(HandlerError.Internal); }
             };
-            checked = checkPeerRequest(
+            checked = checkPeerRequestOfHash(
                 borrow shared.file,
                 shared.secret.view(),
                 shared.id,
@@ -961,7 +1015,7 @@ impl Handler<NodeApp> for PeerHandler {
                 method,
                 path,
                 borrow headers,
-                body.view(),
+                bodyHash[..],
                 peerNow(shared),
                 mut guard.data(),
             );

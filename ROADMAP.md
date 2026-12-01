@@ -7393,3 +7393,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   CI's runner); rerun. `7760507`'s toolchain download failed (curl 618); rerun.
 - **Next:** production's lines, from hanan; the check on a cluster and under longer runs.
 
+### 1 Dec 2026: M44 slice 5 (the owner's addition): a busy node's leaders hold, its event loop no longer hashes extents
+
+- **The owner:** "Yes. Fixt in M44", after the cluster load check failed in CI three times since M42.
+- **The cause, measured:** a node's ticks waited 1.3 to 2.8 s for its event loop, which was hashing (SHA-256) whole
+  extents of up to 64 MiB to sign and check peer requests. Reproduced locally with 24 busy processes (2 runs of 3
+  failed), and sampled.
+- **The fix:** a body of 256 KiB or more is hashed on a blocking thread; the signature is the same.
+- **Measured:** 20 load checks in a row with 24 busy processes pass, with no slow tick; the cluster smokes pass.
+- **Production:** hanan runs `581398f` since 12:09Z, no short answers yet.
+

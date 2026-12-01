@@ -13,6 +13,16 @@ const PEER_NONCE_MS: i64 = 120000;
 /// The nonces a node remembers per sender: about two minutes of requests at a few dozen a second.
 const PEER_NONCES_KEPT: usize = 8192;
 
+/// A body at least this long is hashed on a blocking thread (`peerBodyHash`): a 64 MiB extent's SHA-256 on the event
+/// loop held up every task on it, a shard's ticks and heartbeats too, for seconds on a busy machine (ADR-0153 slice 5).
+const PEER_HASH_INLINE: usize = 262144;
+
+/// A body's SHA-256, for a signature: on a blocking thread when it is long.
+async fn peerBodyHash(body: Slice<u8>) -> [u8; 32] {
+    if (body.length < PEER_HASH_INLINE) { return Sha256.of(body); }
+    return await Async.blocking(() => Sha256.of(body));
+}
+
 /// The lines a signature covers, signed.
 fn peerSignature(
     secret: Slice<u8>,
@@ -23,6 +33,21 @@ fn peerSignature(
     time: i64,
     nonce: Slice<u8>,
     body: Slice<u8>,
+) -> Result<[u8; 32], AllocError> {
+    let bodyHash = Sha256.of(body);
+    return peerSignatureOfHash(secret, method, path, digest, node, time, nonce, bodyHash[..]);
+}
+
+/// `peerSignature`, given the body's SHA-256 rather than the body.
+fn peerSignatureOfHash(
+    secret: Slice<u8>,
+    method: StringView,
+    path: StringView,
+    digest: Slice<u8>,
+    node: u32,
+    time: i64,
+    nonce: Slice<u8>,
+    bodyHash: Slice<u8>,
 ) -> Result<[u8; 32], AllocError> {
     var text = Vector<u8>.create();
     text.extend("cosmo-peer-v1\n".bytes())?;
@@ -39,8 +64,7 @@ fn peerSignature(
     text.push(0x0A)?;
     appendHexBytes(mut text, nonce)?;
     text.push(0x0A)?;
-    let bodyHash = Sha256.of(body);
-    appendHexBytes(mut text, bodyHash[..])?;
+    appendHexBytes(mut text, bodyHash)?;
     text.push(0x0A)?;
     var mac = HmacSha256.create(secret);
     mac.update(text.view());
@@ -123,6 +147,23 @@ fn checkPeerRequest(
     now: i64,
     nonces: borrow mut NonceWindow,
 ) -> Result<u32, PeerRefusal> {
+    let bodyHash = Sha256.of(body);
+    return checkPeerRequestOfHash(file, secret, self, operator, method, path, headers, bodyHash[..], now, nonces);
+}
+
+/// `checkPeerRequest`, given the body's SHA-256 (`peerBodyHash`) rather than the body.
+fn checkPeerRequestOfHash(
+    file: borrow ClusterFile,
+    secret: Slice<u8>,
+    self: u32,
+    operator: bool,
+    method: StringView,
+    path: StringView,
+    headers: borrow PeerHeaders,
+    bodyHash: Slice<u8>,
+    now: i64,
+    nonces: borrow mut NonceWindow,
+) -> Result<u32, PeerRefusal> {
     var digest = [0u8; 32];
     if (headers.cluster.length != 64 || !hexInto(
         headers.cluster.view(),
@@ -157,7 +198,7 @@ fn checkPeerRequest(
     if (headers.signature.length != 64 || !hexInto(headers.signature.view(), mut given[..])) {
         return Err(PeerRefusal.Malformed);
     }
-    let expected = match (peerSignature(secret, method, path, file.digest[..], node, time, nonce[..], body)) {
+    let expected = match (peerSignatureOfHash(secret, method, path, file.digest[..], node, time, nonce[..], bodyHash)) {
         Ok(s) => s,
         Err(_) => { return Err(PeerRefusal.Malformed); }
     };

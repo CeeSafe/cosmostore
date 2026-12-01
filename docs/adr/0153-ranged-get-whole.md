@@ -58,6 +58,17 @@
    - An independent exit review, then its findings fixed.
    - The other session, which runs `serve` on hanan, is told when it ships, and asked for any short-answer lines.
 
+5. **Added by the owner: a shard's leader holds under load on CI too** ("Yes. Fixt in M44", after the cluster load
+   check failed in CI three times since M42: `b297181`, `0a3a656` and `581398f`, each an election during a copy of
+   256 MiB beside busy processes, terms 8 to 10, 12 and 13, then passing on a rerun).
+   - **What `581398f`'s failure shows:** two of its nodes logged a slow tick, "0 ms for its replica's lock, 0 for its
+     store's, 1492 working" (2322 on the other): the time went in `tickOf`. A node ticks its shards one after another
+     in one loop, so one shard's slow tick delays every shard's heartbeats on that node.
+   - **The slice:** where that time goes (the tick and drain, or the upkeep that runs inside the tick every 5 s:
+     checkpoint, compaction, lifecycle), then heartbeats that no shard's work can hold up.
+   - **Done when:** the load check passes 20 runs in a row locally with three times the cores busy, and CI's next 10
+     runs pass it, with no slow tick past 1 s on a heartbeat's path.
+
 ## For the owner to decide
 
 - **The defaults above:** a line for every short answer; the reproduction on `serve` and a cluster; 200 runs as the
@@ -99,4 +110,25 @@
      1 GiB.
    - **Not ENOBUFS, as far as a probe shows:** 64 and 128 loopback senders of 1 and 8 MiB writes, without blocking,
      half to slow readers, got EAGAIN and EPIPE only.
+4. **In production** (the other session, 1 Dec 2026): hanan runs `581398f` since 12:09:14Z; its store opened in 2.56 s
+   (277,130 extents). No `ended short` line, no storage error yet; HEAD 300/300 and GET 50/50 answered 200.
+5. **Slice 5, a shard's leader under load: the cause.**
+   - **The slow tick's line, split:** its time before its blocking thread ran, its tick and drain, its upkeep, and
+     after, before the loop went on. Locally, with 24 busy processes (three times the cores), the load check failed
+     2 runs of 3 (terms 8 to 14 and 15), and every slow tick was 1.3 to 2.8 s **before the loop went on**: the tick's
+     thread ran at once, its work took 0 ms, and the event loop was busy elsewhere.
+   - **Sampled** (macOS `sample`, every node, during a failing run): about half of the main thread's busy samples
+     were SHA-256 in `peerSignature`, signing a peer request (`openRaw`, an extent pushed or a write forwarded) and
+     checking one (`checkPeerRequest` in the peer handler). A copy pushes extents of up to 64 MiB; each was hashed
+     whole on the sender's event loop and on each receiver's, and every task on that loop, a node's ticks and
+     heartbeats among them, waited.
+6. **Slice 5, the fix:**
+   - `peerBodyHash`: a body of 256 KiB or more (`PEER_HASH_INLINE`) is hashed on a blocking thread; signing
+     (`signRequestOfHash`) and checking (`checkPeerRequestOfHash`) take the hash. The signed lines are unchanged, so
+     nodes of either version agree (a test: the same signature in line and by hash).
+   - Used by the front's `openRaw`, a Raft batch's `postBatch`, and the peer handler's check.
+   - `cluster_load_check.sh` prints every slow tick, pass or fail.
+   - **Measured:** 20 runs in a row of the load check with 24 busy processes passed, with no slow tick at all;
+     the cluster stream (15), S3 (255) and cluster (5) smokes pass.
+   - **Left:** `BytesBody.of` still copies a pushed body on the event loop (about 5% of its busy samples).
 
