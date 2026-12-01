@@ -122,8 +122,8 @@ findings from `serve` in production on 1 Dec 2026, reported by another session t
    - **The cause:** lib/std's `Directory.list` sorts its names with an insertion sort, quadratic. The sweep lists the
      extents directory once, and hanan's holds 276,979 files: listing them here took 158 s. Everything else in the
      sweep took 35 ms. Recorded as CEESAFE_GAPS G46.
-   - **The fix is CeeSafe's:** a heap sort in `Directory.list`, which takes the same listing to 1.45 s. It is with the
-     session that releases CeeSafe; CosmoStore moves its floor to that release.
+   - **The fix is CeeSafe's:** a heap sort in `Directory.list`, released in CeeSafe 0.95.40 (1 Dec 2026). CosmoStore's
+     floor is 0.95.40. With it, the open lists 276,979 extent names in 1.5 s here.
    - **In CosmoStore:** the sweep's lines are split, `live extents gathered`, `extents directory listed` and `orphan
      extents found and removed`, so a listing's time is its own line.
 

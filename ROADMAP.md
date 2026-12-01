@@ -7320,3 +7320,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - A heap sort (1.45 s) went into CeeSafe 0.95.40.
   - The sweep's lines are split so the listing is a phase of its own.
 - **Next:** CosmoStore's floor to 0.95.40, then ADR-0151's acceptance and M43's close, the owner's.
+
+### 1 Dec 2026: CosmoStore's floor to ceesafec 0.95.40 (G46, ADR-0151 slice 3)
+
+- **CeeSafe 0.95.40** has `Directory.list`'s heap sort.
+- **The open's listing:** 276,979 extent names in 1.5 s here, from 158 s.
+- **All pass with it:**
+  - 584 unit tests;
+  - the S3, TLS and stop smokes;
+  - the cluster S3 smoke (255);
+  - the stream smoke;
+  - the cluster maintenance smoke;
+  - the load check.

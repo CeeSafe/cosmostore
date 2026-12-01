@@ -1,6 +1,7 @@
 # M43 exit review: a graceful stop, and a start that says where its time goes (1 Dec 2026)
 
-**Waiting:** slice 3's CeeSafe release, then ADR-0151's acceptance and M43's close, the owner's.
+**Waiting:** ADR-0151's acceptance and M43's close, the owner's. Slice 3's fix is CeeSafe 0.95.40, now CosmoStore's
+floor; hanan's open on it is still to be reported.
 
 **M43's exit (ADR-0151, with the owner's defaults):** `serve` and `node` stop on SIGTERM without losing what is in
 flight, and a start says where its time goes, so a slow one is seen and its cause named.
