@@ -7425,3 +7425,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The cut-off's cause** waits until about 8 Dec 2026 for a line with its errno; with none, M44 records it as not
   reproduced.
 - **CI's load check:** reruns of one commit, toward ten green in a row.
+
+### 1 Dec 2026: M44: a shadow on hanan, Linux, no cut-off (ADR-0153)
+
+- **The owner's OK:** `1946aea` on hanan with a fresh store of its own, production untouched (no restart, no copy of
+  its store: a hard-linked copy would share production's files, and nothing logs its GETs to replay).
+- **Results (Debian, kernel 6.1):** 483 ranged answers on `serve` and 66 on a cluster, none short; the short answer
+  check 7 of 7. Production's CPU pressure peaked at 9%; everything was removed afterwards.

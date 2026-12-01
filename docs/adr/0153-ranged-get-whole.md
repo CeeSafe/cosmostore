@@ -115,6 +115,12 @@
      half to slow readers, got EAGAIN and EPIPE only.
 4. **In production** (the other session, 1 Dec 2026): hanan runs `581398f` since 12:09:14Z; its store opened in 2.56 s
    (277,130 extents). No `ended short` line, no storage error yet; HEAD 300/300 and GET 50/50 answered 200.
+   - **A shadow on hanan** (the owner's OK, 1 Dec 2026, 15:56Z): `1946aea` built for Linux (Debian's 6.1 kernel,
+     ext4 on NVMe), on a fresh store of its own in a container with no network, 3 CPUs at nice 10; production's
+     store, port and proxy untouched. The range check on `serve` (objects of 64 MiB to 1 GiB, 3 rounds, 16 mixed
+     readers): 483 answers, none short; on a cluster of three: 66, none short; `short_answer_check.sh`: 7 of 7.
+     Production's CPU pressure peaked at 9%, its HEADs under 0.6 ms. A heavier run (32 fast readers) was left out,
+     as it would have pushed production past the shadow's own 3% quiet limit.
 5. **Slice 5, a shard's leader under load: the cause.**
    - **The slow tick's line, split:** its time before its blocking thread ran, its tick and drain, its upkeep, and
      after, before the loop went on. Locally, with 24 busy processes (three times the cores), the load check failed
