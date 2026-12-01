@@ -1,6 +1,7 @@
 # M42 exit review: a shard's leader that holds while its node is busy (1 Dec 2026)
 
-**Waiting:** ADR-0150's acceptance and M42's close, the owner's.
+**M42 closed, 1 Dec 2026** (the owner: "Yes, I accept ADR-0150 and close M42"), with ADR-0150 accepted and B1 to
+B6 recorded below.
 
 **M42's exit (ADR-0149 item A; ADR-0150, with the owner's defaults and the owner's "3 s"):** a cluster keeps its
 shards' leaders while its nodes are busy, so a large write no longer costs the writes beside it.

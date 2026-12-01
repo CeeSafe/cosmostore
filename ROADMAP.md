@@ -7251,3 +7251,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the stream smoke starts node 2 first, and allows for the front's longer wait.
 - **Recorded:** B1 to B6.
 - **Waiting:** ADR-0150's acceptance and M42's close, the owner's.
+
+### 1 Dec 2026: M42 closed
+
+- **The owner:** "Yes, I accept ADR-0150 and close M42". ADR-0150 is accepted, and M42's B1 to B6 are recorded in
+  `docs/m42-exit-review.md`.
+- **A cluster keeps its leaders while its nodes are busy:** no election in the load check with twice the cores in busy
+  processes. A dead leader is replaced in 3 to 6 s, and requests wait for it.
+- **Next: M43, chosen by the owner** ("Finish M42 first, then these as M43"): the findings from `serve` in production
+  on 1 Dec 2026.
+  - it does not stop on SIGTERM (as PID 1 in a container it ignores it), so every stop is a hard kill and a recovery;
+  - its startup on a store of 1.1 million objects takes about 95 s, with no line until it serves.

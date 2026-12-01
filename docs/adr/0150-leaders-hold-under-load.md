@@ -1,7 +1,7 @@
 # ADR-0150: a shard's leader holds while its node is busy (M42)
 
-**Status:** proposed, 1 Dec 2026; the owner took its defaults ("go ahead"), then chose a 3 s election timeout from
-the measurements ("3 s"). M42 is ADR-0149's item A (the owner: "Go ahead with A").
+**Status:** accepted, 1 Dec 2026 (the owner: "Yes, I accept ADR-0150 and close M42"). Proposed the same day; the
+owner took its defaults ("go ahead"), then chose a 3 s election timeout from the measurements ("3 s"). M42 is ADR-0149's item A (the owner: "Go ahead with A").
 
 ## Context
 
