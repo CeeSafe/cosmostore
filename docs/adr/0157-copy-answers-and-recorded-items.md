@@ -212,3 +212,30 @@ What the code shows today:
 
      The stall proxy's dribble of an old leader's answer was not made a smoke, since it would need an old node
      answering whole. The bound is a pure function of the bytes received.
+5. **Slice 4, the tests not written:** `s3_raw.py copy-during` sends a long copy, waits for its early 200 (so the copy
+   is still running), makes another request, then reads the copy's answer.
+   - **Written:**
+
+     | Test | On `serve` | Through a front |
+     |---|---|---|
+     | M41: an UploadPartCopy kept alive, completed and read back | (since M41) | the cluster S3 smoke |
+     | M41: an SSE copy kept alive; `x-amz-version-id` within the time | slice 1a | slice 1b |
+     | M40: a destination condition that fails only at the commit: a write of the key during the copy, then `PreconditionFailed` after the 200, and the write stands | S3 smoke | cluster S3 smoke |
+     | M40: an upload aborted during its part's copy: `NoSuchUpload` after the 200 | S3 smoke | cluster S3 smoke |
+     | M40: two copies to one key at once: both whole, and the key holds one of them | S3 smoke | cluster S3 smoke |
+     | M40: a run with an SDK's default timeouts | the CLI's copies in the keep-alive sections | (the same) |
+     | M38: a peer stopped in the middle of its framed head (40 bytes): no 200, ended within the idle limits | | cluster stream smoke |
+
+   - **Found by them:** a part whose upload was aborted while it was written answered `InvalidPart`, not
+     `NoSuchUpload`. `putPartWith` checked the part's checksum against the upload's algorithm before it checked the
+     upload, and a gone upload has no algorithm. It now checks the upload first, with a store test. This predates
+     M46: any UploadPart with a checksum met it.
+   - **Kept, with their reasons:**
+     - **A leader change between prepare and commit, and the `<Error>` after a 200 for one (M40, M41):** the smoke
+       cannot time a node's kill between two steps. The commit's 503 for a missing prepared copy is unit-tested, and
+       the front's `<Error>` for a 503 after the 200 is slice 1b's code path.
+     - **A change of the shard's group between push and commit (M40):** it needs a membership change timed inside a
+       copy. The commit's check of the group is unchanged since M40.
+     - **A sweep forced between a commit and its persist (M40):** the store's part is unit-tested (M40); the rest is
+       timing.
+     - **A push slower than five minutes (M40):** it needs a slowed clock the tools do not have.

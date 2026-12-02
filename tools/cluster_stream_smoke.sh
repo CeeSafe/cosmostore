@@ -148,6 +148,15 @@ rm -f stall
 check "a silent peer: no 200" "$(echo "$got" | awk '{ print ($1 == 200) ? "200" : "none" }')" none
 took=$(echo "$got" | awk '{ print int($4) }')
 check "a silent peer: ended within twice the idle limit, the front's wait and 2 s ($took s)" "$([ "$took" -le $((2 * IDLE_MS / 1000 + 10)) ] && echo within)" within
+# A peer that stops in the middle of its framed head (ADR-0157 §4, M38's test not written): 40 bytes, part of its
+# HTTP head. The front's read of the head ends at the idle limit, as a silent peer's does.
+leads2 "the half head"
+echo 40 > stall
+got=$(raw timed-get "$(endpoint 1)" "$bucket" big.bin 120 cut.bin)
+rm -f stall
+check "a peer stopped mid-head: no 200" "$(echo "$got" | awk '{ print ($1 == 200) ? "200" : "none" }')" none
+took=$(echo "$got" | awk '{ print int($4) }')
+check "a peer stopped mid-head: ended within twice the idle limit, the front's wait and 2 s ($took s)" "$([ "$took" -le $((2 * IDLE_MS / 1000 + 10)) ] && echo within)" within
 # The same for a request answered whole, not streamed (a HEAD, through `routeRequest`): its try ends at the front's
 # client's 30 s, and it gives up after it, not after 100 of them (the M38 exit review).
 leads2 "the silent HEAD"

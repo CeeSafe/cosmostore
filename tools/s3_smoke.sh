@@ -1155,6 +1155,18 @@ check "a part's early 200: no version id" "$(up2=$(onk s3api create-multipart-up
 check "an <Error> after the 200 names its request" "$(python3 -I "$here/s3_raw.py" copy-head "http://127.0.0.1:$keepport" keep cli keep/other 'if-none-match:*' 'x-amz-server-side-encryption:AES256' | awk '{ print $1, $3, $7 }')" "200 Error:PreconditionFailed rid"
 echo small | onk s3 cp - s3://keep/small > /dev/null 2>&1
 check "an error within the time: no encryption field" "$(python3 -I "$here/s3_raw.py" copy-head "http://127.0.0.1:$keepport" keep cli keep/small 'if-none-match:*' 'x-amz-server-side-encryption:AES256' | awk '{ print $1, $2, $3, $6 }')" "412 whole Error:PreconditionFailed -"
+# What happens beside a long copy, once its early 200 came (ADR-0157 §4, M40's tests not written): a write of its
+# destination fails its condition at the commit; an upload aborted under its part; two copies to one key, both whole.
+check "a destination written during the copy: its condition fails at the commit, after the 200" "$(python3 -I "$here/s3_raw.py" copy-during "http://127.0.0.1:$keepport" keep late keep/src put:late 'if-none-match:*')" "200 200 chunked Error:PreconditionFailed"
+check "and the write stands" "$(onk s3 cp s3://keep/late - 2>&1)" "written during the copy"
+abup=$(onk s3api create-multipart-upload --bucket keep --key ab --query UploadId --output text 2>&1)
+check "an upload aborted during its part's copy: NoSuchUpload, after the 200" "$(python3 -I "$here/s3_raw.py" copy-during "http://127.0.0.1:$keepport" keep "ab?partNumber=1&uploadId=$abup" keep/src "delete:ab?uploadId=$abup")" "204 200 chunked Error:NoSuchUpload"
+python3 -I "$here/s3_raw.py" copy-raw "http://127.0.0.1:$keepport" keep twin keep/src > twin1.out &
+twin=$!
+python3 -I "$here/s3_raw.py" copy-raw "http://127.0.0.1:$keepport" keep twin keep/other > twin2.out
+wait "$twin"
+check "two copies to one key at once: both answered whole" "$(awk '{ print $1, $4 }' twin1.out twin2.out | sort -u)" "200 CopyObjectResult"
+check "and the key holds one of them whole" "$(onk s3 cp s3://keep/twin twin.got > /dev/null 2>&1; (cmp -s twin.got keep40.bin || cmp -s twin.got keepother.bin) && echo whole)" whole
 check "a client gone during a long copy: its answer's head came" "$(python3 -I "$here/s3_raw.py" copy-abort "http://127.0.0.1:$keepport" keep gone keep/src)" 200
 check "and the server takes the next write" "$(echo next | AWS_MAX_ATTEMPTS=1 onk s3 cp - s3://keep/next > /dev/null 2>&1 && onk s3 cp s3://keep/next - 2>&1)" next
 kill "$kept"

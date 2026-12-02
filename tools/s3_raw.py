@@ -9,6 +9,7 @@ usage:
                                                            "cut off" when the server closes first
   s3_raw.py copy-raw     ENDPOINT BUCKET KEY SOURCE [NAME:VALUE...]
   s3_raw.py copy-head    ENDPOINT BUCKET KEY SOURCE [NAME:VALUE...]
+  s3_raw.py copy-during  ENDPOINT BUCKET KEY SOURCE put:KEY|delete:KEY[?uploadId=ID] [NAME:VALUE...]
                                                             a CopyObject, its answer read whole (chunked or not):
                                                             prints its status, `chunked` or `whole`, the spaces between
                                                             its XML declaration and its element, and that element's
@@ -221,7 +222,7 @@ def copy_head(endpoint, bucket, key, source, fields):
             head.get("x-amz-copy-source-version-id", "-"), head.get("x-amz-server-side-encryption", "-"), rid)
 
 
-def copy_raw_full(endpoint, bucket, key, source, fields):
+def copy_send(endpoint, bucket, key, source, fields):
     s, host = connect(endpoint)
     # A key may end in "?<query>": an UploadPartCopy's partNumber and uploadId.
     key, _, query = key.partition("?")
@@ -232,13 +233,59 @@ def copy_raw_full(endpoint, bucket, key, source, fields):
     target = path + ("?" + query if query else "")
     s.sendall((f"PUT {target} HTTP/1.1\r\n" + "".join(f"{n}: {v}\r\n" for n, v in headers.items())
                + "content-length: 0\r\nconnection: close\r\n\r\n").encode())
-    data = b""
+    return s
+
+
+def recv_all(s, data=b""):
     while True:
         chunk = s.recv(65536)
         if not chunk:
             break
         data += chunk
     s.close()
+    return data
+
+
+def raw_request(endpoint, method, bucket, key):
+    """A signed request with no body (its key may end in "?<query>"): its status."""
+    s, host = connect(endpoint)
+    key, _, query = key.partition("?")
+    path = f"/{bucket}/{urllib.parse.quote(key)}"
+    headers, *_ = authorize(method, host, path, {}, hashlib.sha256(b"").hexdigest(), query=query)
+    target = path + ("?" + query if query else "")
+    s.sendall((f"{method} {target} HTTP/1.1\r\n" + "".join(f"{n}: {v}\r\n" for n, v in headers.items())
+               + "content-length: 0\r\nconnection: close\r\n\r\n").encode())
+    status, _, _ = read_response(s)
+    s.close()
+    return status
+
+
+def copy_during(endpoint, bucket, key, source, action, fields):
+    """A long copy and, once its early 200 came (so it is still running), another request (ADR-0157 §4): "put:KEY"
+    writes KEY in the bucket, "delete:KEY" (with "?uploadId=..." to abort an upload) deletes. Its status and the
+    copy's, and the copy's element."""
+    s = copy_send(endpoint, bucket, key, source, fields)
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    verb, _, target = action.partition(":")
+    if verb == "put":
+        other = put_with(endpoint, bucket, target, "written during the copy", [])[0]
+    else:
+        other = raw_request(endpoint, "DELETE", bucket, target)
+    status, framing, _, element, _, _ = parse_copy(recv_all(s, data))
+    return other, status, framing, element
+
+
+def copy_raw_full(endpoint, bucket, key, source, fields):
+    s = copy_send(endpoint, bucket, key, source, fields)
+    return parse_copy(recv_all(s))
+
+
+def parse_copy(data):
     head, _, rest = data.partition(b"\r\n\r\n")
     lines = head.decode("latin-1").split("\r\n")
     status = int(lines[0].split()[1])
@@ -393,6 +440,8 @@ def main():
         print(copy_abort(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
     elif cmd == "copy-raw":
         print(*copy_raw(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]))
+    elif cmd == "copy-during":
+        print(*copy_during(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7:]))
     elif cmd == "copy-head":
         print(*copy_head(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]))
     elif cmd == "timed-get":

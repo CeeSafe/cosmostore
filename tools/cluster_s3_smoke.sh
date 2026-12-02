@@ -784,6 +784,23 @@ kshead=$(copyhead "http://127.0.0.1:$((BASE + 13))" keptv b keptv/a 'x-amz-serve
 check "from a versioned source, sealed: its version and the encryption in the early 200" "$(echo "$kshead" | awk '{ print $1, $2, ($4 != "-") ? "id" : "none", $5, $6 }')" "200 chunked id $(echo "$kvhead" | awk '{ print $4 }') AES256"
 check "within the time, through node 1: the CLI reads the version id" "$(on 1 s3api copy-object --bucket keptv --key c --copy-source alpha/kept100 --query VersionId --output text 2>&1 | grep -c '^[A-Za-z0-9._-]\{16,\}$')" 1
 check "an <Error> after the 200 names its request" "$(copyhead "http://127.0.0.1:$((BASE + 13))" keptv a alpha/kept100 'if-none-match:*' | awk '{ print $1, $3, $7 }')" "200 Error:PreconditionFailed rid"
+# Beside a long copy through a front, once its early 200 came (ADR-0157 §4): an UploadPartCopy kept alive and
+# completed; a write of its destination failing its condition at the commit; an upload aborted under its part; two
+# copies to one key at once.
+kpup=$(on 1 s3api create-multipart-upload --bucket beta --key kparts --query UploadId --output text 2>&1)
+check "an UploadPartCopy kept alive through a front" "$(copyhead "http://127.0.0.1:$((BASE + 13))" beta "kparts?partNumber=1&uploadId=$kpup" alpha/kept100 | awk '{ print $1, $2, $3 }')" "200 chunked CopyPartResult"
+kpetag=$(on 1 s3api list-parts --bucket beta --key kparts --upload-id "$kpup" --query 'Parts[0].ETag' --output text 2>&1)
+on 1 s3api complete-multipart-upload --bucket beta --key kparts --upload-id "$kpup" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$kpetag}]}" > /dev/null 2>&1
+check "and completed, its bytes" "$(on 1 s3 cp s3://beta/kparts kparts.got > /dev/null 2>&1; cmp -s kparts.got kept100.bin && echo same)" same
+check "a destination written during the copy: its condition fails at the commit, after the 200" "$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-during "http://127.0.0.1:$((BASE + 13))" beta late alpha/kept100 put:late 'if-none-match:*')" "200 200 chunked Error:PreconditionFailed"
+kaup=$(on 1 s3api create-multipart-upload --bucket beta --key kab --query UploadId --output text 2>&1)
+check "an upload aborted during its part's copy: NoSuchUpload, after the 200" "$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-during "http://127.0.0.1:$((BASE + 13))" beta "kab?partNumber=1&uploadId=$kaup" alpha/kept100 "delete:kab?uploadId=$kaup")" "204 200 chunked Error:NoSuchUpload"
+copyraw "http://127.0.0.1:$((BASE + 13))" beta twin alpha/kept100 > twin1.out &
+ktwin=$!
+copyraw "http://127.0.0.1:$((BASE + 13))" beta twin alpha/kept100 > twin2.out
+wait "$ktwin"
+check "two copies to one key at once: both answered whole" "$(awk '{ print $1, $4 }' twin1.out twin2.out | sort -u)" "200 CopyObjectResult"
+check "and the key holds the source whole" "$(on 1 s3 cp s3://beta/twin twin.got > /dev/null 2>&1; cmp -s twin.got kept100.bin && echo same)" same
 # Its client gone mid-copy: the copy runs to its end at its leader, never cut off mid-commit (the M41 exit review's H1),
 # so the shard takes its next writes at once.
 check "a client gone during a long copy: its answer's head came" "$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-abort "http://127.0.0.1:$((BASE + 13))" beta gone alpha/kept100)" 200
