@@ -7561,3 +7561,22 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - C: a Glue Data Catalog.
 - **The recommendation is A:** B3 is the one open item a client sees, and A clears the backlog since M38.
 - **For the owner:** which item is M46.
+
+### 2 Dec 2026: M46 started (the owner's choice, A): ADR-0157 proposed, a long copy's answer whole and the recorded items of M38 to M41
+
+- **The owner:** "A." (ADR-0156).
+- **What the code shows:**
+  - a long copy's early 200 lacks `x-amz-version-id`, and on a cluster every header the shard decides (M41 B3);
+  - an error within the time carries the encryption fields (B2), and an `<Error>` after the 200 has no request id
+    (B5);
+  - a keep-alive's write can be cancelled mid-flush and its bytes sent twice to a slow reader (B1 holds up);
+  - prepared copies' extents are not counted by the commit's space check (M40 B2), nor dropped when leadership is
+    lost (B5);
+  - an old leader's whole answer has no overall limit (M38 B1, reached only by nodes before M37).
+- **The slices:**
+  1. a kept-alive 200 with its headers (the version id drawn at the copy's start);
+  2. a keep-alive write never cut;
+  3. reservations, prepared copies dropped, and the old answer bounded;
+  4. the tests not written;
+  5. the exit review.
+- **For the owner:** the defaults, or changes to them.

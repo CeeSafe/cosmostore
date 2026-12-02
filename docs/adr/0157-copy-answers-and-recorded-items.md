@@ -1,0 +1,141 @@
+# ADR-0157: a long copy's answer whole, and the recorded items of M38 to M41 (M46)
+
+**Status:** proposed, 2 Dec 2026. M46 is ADR-0156's item A (the owner: "A.").
+
+## Context
+
+What the code shows today:
+
+- **A long copy kept alive** (ADR-0148).
+  - **On `serve`:** `keepCopyAlive` (`src/s3/copy_keepalive.cee`) races the copy (`src/s3/copy.cee`, CopyObject and
+    UploadPartCopy). After `afterMs` it sends a 200 with the headers set so far, then the XML declaration, then a
+    space every `afterMs`.
+  - **On a cluster:** the front's `relayCopyKeptAlive` (`src/cluster/front.cee`) races the whole routed copy (prepare,
+    push, commit) against `keepFrontCopyAlive`, whose 200 has only its status and content type.
+- **M41 B3, the 200's missing headers:**
+  - **On `serve`:** the 200 lacks `x-amz-version-id`, which is set only while the head is unsent.
+  - **On a cluster:** it lacks everything the shard decides:
+    - `x-amz-version-id` and `x-amz-copy-source-version-id`;
+    - the encryption fields;
+    - a request id.
+
+    The commit's answer has them, but the head has gone by then.
+  - **Where the version id comes from:** it is decided at commit, under the store's lock, by `versionIdFor`: the
+    null id unless the bucket's versioning is Enabled then, else 16 random bytes not used by another version of the
+    key. It is not the LSN.
+- **M41 B2:** on `serve`, the encryption fields and `x-amz-copy-source-version-id` are set before the race. An error
+  answered within the time (a commit's PreconditionFailed, or a full store) still carries them, since a header once
+  set is not removed.
+- **M41 B5:** the `<Error>` written after a 200 has no `<RequestId>`.
+  - On `serve`, `copyObject` and `uploadPartCopy` are not given the request's id; `S3Handler.handle` makes it.
+  - On a cluster, the front makes up an `<Error>` for a 503 or 421 with no id at all.
+- **M41 B1, a suspicion that holds up:**
+  - The keep-alive's space is flushed by an `await` on the socket's write. `Async.race` can cancel it there when the
+    copy ends.
+  - The exchange clears its output buffer only after a write succeeds. Bytes that were partly sent can therefore be
+    sent again by the result's flush, which breaks the chunked framing.
+  - This needs a client that does not read, so that the socket is full. The front's loop has the same shape.
+- **M40 B2, side-by-side copies and the store's space:**
+  - A cluster's copy is admitted at its prepare, outside the shard's gate.
+  - Its commit, under the gate, runs `admit` and the quota check again. But `usedBytes` counts extents only once
+    their record is applied, so other prepared copies' written extents are not counted.
+  - So copies prepared side by side each pass both checks and may together fill the volume.
+  - Nothing reserves space anywhere. A `serve` PUT has the same window, between its admission and its commit.
+- **M40 B5:** prepared copies live in `S3App.prepared`. Expired ones (15 minutes) are dropped only when another copy
+  prepares or commits, and nothing drops them when the node stops leading.
+- **M38 B1:** `readToEndWithin` limits each read of an old leader's whole answer (30 s idle), but not the whole.
+  - Only a node from before M37 answers so; current nodes answer 200 only when framed.
+  - CI's mixed run (`cluster_stream_smoke.sh`, ADR-0142 §2) still starts an old node, so the path is live in CI.
+- **No check reads `x-amz-version-id`, or the encryption fields, from a kept-alive copy.** `tools/s3_raw.py`'s
+  `copy_raw` returns only status, framing, spaces and element. No unit test covers the keep-alive functions.
+
+## Decision (proposed, with defaults)
+
+1. **Slice 1: a long copy's 200 carries what a 200 within the time carries (M41 B3, B2, B5).**
+   - **The answer's headers are decided before the copy runs,** and set only when the 200 goes out or the answer
+     succeeds:
+     - the version id;
+     - the source's version id;
+     - the encryption fields.
+
+     An error within the time therefore carries none of them (B2).
+   - **The version id is drawn at the copy's start,** under the store's lock (`versionIdFor`, as now), and the
+     commit uses that id.
+     - A copy takes the bucket's versioning as it was when the copy began, as a PUT already under way does.
+     - If, by the commit, another version of the key holds the id (16 random bytes, so in practice never), the
+       commit fails with a 500 rather than answering an id it did not write.
+   - **On a cluster,** the prepare's answer carries those headers and the shard's request id. The commit writes the
+     prepared id.
+     - The front's 200 waits for the prepare's answer (planning only, no data) and then carries them.
+     - Should the prepare outlast `afterMs`, the 200 waits with it. Its own idle timeouts still bound it.
+   - **Request ids:** the `<Error>` after a 200 carries `<RequestId>` and `<Resource>`, as `errorXml` writes them
+     (B5).
+     - On `serve`, the copy is given its request's id.
+     - On a cluster, the front uses the prepare's id, or makes one in the server's form for an error before it.
+   - **Tests:**
+     - `copy_raw` returns the head's headers;
+     - the S3 and cluster S3 smokes check `x-amz-version-id` (versioned and not), the source's version id and SSE-S3
+       on a kept-alive copy;
+     - boto3 reads the version id;
+     - an error within the time has no encryption field.
+2. **Slice 2: a keep-alive's write is never cut in the middle (M41 B1).**
+   - The copy is raced only against the wait between spaces, not against a space's write.
+   - A write that has started is allowed to finish (or time out, which ends the answer) before the result is written.
+   - The same holds for the front.
+   - **Test:** a raw client that stops reading until its socket is full, then reads all of it; the chunked framing is
+     whole, on `serve` and through a front.
+3. **Slice 3: space and prepared copies (M40 B2, B5) and the old leader's answer (M38 B1).**
+   - **Reservations:** a prepared copy reserves its size in the store (`preparedBytes`, counted in `usedBytes`). It
+     releases the reservation when it commits, is abandoned, or expires.
+     - A second copy that would overfill the volume is refused at its prepare: InsufficientStorage, as a PUT is.
+     - A `serve` PUT's window between admission and commit is kept. It is as short as the PUT's body, and the
+       commit's check under the lock bounds it as on AWS, where space is not a client's concern.
+   - **Prepared copies dropped on time:**
+     - the node's tick drops a shard's expired prepared copies;
+     - when the node stops leading a shard, it drops that shard's prepared copies and their reservations;
+     - their commits then answer 503, and the client tries again.
+   - **The old leader's whole answer:** bounded overall, at its body's size read at no less than 64 KiB/s, with at
+     least 30 s. It is kept rather than removed, since CI's mixed run still uses it.
+   - **Tests:**
+     - two copies whose sum exceeds the store's capacity: one succeeds, one is refused;
+     - a lost leadership drops the prepared copies;
+     - the stall proxy dribbles an old leader's answer, and the read ends within its bound.
+4. **Slice 4: the tests not written, of M38 to M41.** Each is written, or kept with its reason:
+   - **M41:**
+     - an UploadPartCopy kept alive through a front;
+     - an SSE copy kept alive (slice 1);
+     - `x-amz-version-id` within the time (slice 1);
+     - an `<Error>` after the 200 for a leader change.
+   - **M40:**
+     - a leader change between prepare and commit;
+     - two copies to one key at once;
+     - a destination condition that fails only at the commit;
+     - an upload aborted or completed between an UploadPartCopy's steps;
+     - a change of the shard's group between push and commit;
+     - a sweep between a commit and its persist;
+     - a push slower than five minutes (kept if it needs a slowed clock that the tools do not have);
+     - a run with an SDK's default timeouts (the S3 smoke's boto3, without its raised timeouts).
+   - **M38:** a stall in the middle of a framed head (the stall proxy).
+5. **Slice 5: an independent exit review, then its findings fixed.**
+6. **Each slice is built, tested, committed and pushed on its own, with CI watched to green.**
+
+## For the owner to decide
+
+- **The version id drawn at the copy's start** (the default), or the 200 held until the commit, which gives up the
+  keep-alive for versioned buckets. The first is AWS's behaviour as clients see it.
+- **Reservations for prepared copies only** (the default), or for `serve`'s PUTs as well.
+- **The old leader's answer:** bounded (the default), or the path removed along with CI's mixed run, since no
+  cluster before M37 is in production.
+- **Anything else:** the defaults above stand unless changed.
+
+## Consequences
+
+- **A long copy's client learns the new version's id,** on `serve` and on a cluster, and its encryption, as within
+  the time.
+- **The chunked framing of a kept-alive answer holds against a slow reader.**
+- **Side-by-side copies respect the store's space,** and a node that stops leading frees its prepared copies.
+- **Every item recorded since M38 is fixed, tested, or kept with its reason.**
+
+## As built
+
+(Filled in as the slices land.)

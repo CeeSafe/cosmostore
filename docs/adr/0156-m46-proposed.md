@@ -1,6 +1,7 @@
 # ADR-0156: M46 proposed
 
-**Status:** proposed, 2 Dec 2026, after M45 was closed (the owner: "Go ahead win M46").
+**Status:** decided, 2 Dec 2026: M46 is A (the owner: "A."), designed in ADR-0157. Proposed the same day, after M45
+was closed (the owner: "Go ahead win M46").
 
 ## Context
 
