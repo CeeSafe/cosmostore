@@ -1764,9 +1764,11 @@ async fn relayCopyKeptAlive(
     }
     let copyRef = borrow copyRaw;
     let plannedRef = borrow planned;
+    let gate = KeepAliveGate.create();
+    let gateRef = borrow gate;
     let raced = await Async.race(
-        async () => await routeRequest(shared, shard, copyRef),
-        async () => await keepFrontCopyAlive(exchange, shared.copyKeepaliveMs, plannedRef),
+        async () => await afterCopy(gateRef, await routeRequest(shared, shard, copyRef)),
+        async () => await keepFrontCopyAlive(exchange, shared.copyKeepaliveMs, plannedRef, gateRef),
     );
     // The routing failed (the keep-alive does not end on its own): an InternalError, in the body after the 200 if
     // that was sent (the M41 exit review's M3).
@@ -1830,30 +1832,35 @@ async fn keepFrontCopyAlive(
     exchange: borrow mut Exchange,
     afterMs: u64,
     head: borrow RawMessage,
+    gate: borrow KeepAliveGate,
 ) -> Result<RawMessage, NodeFault> {
     var gone = false;
     if (!(await frontPause(afterMs))) { return Err(NodeFault.Net); }
-    // The plan's head (ADR-0157 §1): the client's fields, not the cluster's own nor the framing.
-    for (i in 0..head.names.length) {
-        let n = head.names[i].view();
-        let skipped = (n.length >= 8 && Ascii.equalsIgnoringCase(n[0..8], "x-cosmo-")) ||
-            Ascii.equalsIgnoringCase(n, "content-length") || Ascii.equalsIgnoringCase(n, "transfer-encoding") ||
-            Ascii.equalsIgnoringCase(n, "connection") || Ascii.equalsIgnoringCase(n, "keep-alive") ||
-            Ascii.equalsIgnoringCase(n, "date") || Ascii.equalsIgnoringCase(n, "server") ||
-            Ascii.equalsIgnoringCase(n, "content-type");
-        if (skipped) { continue; }
-        if (exchange.header(StringView.fromUtf8(n) ?? "", head.values[i].view()).isErr()) { gone = true; }
-    }
-    exchange.setStatus(Status.ok());
-    if (exchange.header("content-type", "application/xml".bytes()).isErr()) { gone = true; }
-    if (!gone && ((await exchange.write(XML_DECLARATION.bytes())).isErr() || (await exchange.flush()).isErr())) {
-        gone = true;
+    // Each write inside the gate (ADR-0157 §2): the routing, ended, waits for it rather than cancel it mid-flush.
+    if (gate.startWrite()) {
+        // The plan's head (ADR-0157 §1): the client's fields, not the cluster's own nor the framing.
+        for (i in 0..head.names.length) {
+            let n = head.names[i].view();
+            let skipped = (n.length >= 8 && Ascii.equalsIgnoringCase(n[0..8], "x-cosmo-")) ||
+                Ascii.equalsIgnoringCase(n, "content-length") || Ascii.equalsIgnoringCase(n, "transfer-encoding") ||
+                Ascii.equalsIgnoringCase(n, "connection") || Ascii.equalsIgnoringCase(n, "keep-alive") ||
+                Ascii.equalsIgnoringCase(n, "date") || Ascii.equalsIgnoringCase(n, "server") ||
+                Ascii.equalsIgnoringCase(n, "content-type");
+            if (skipped) { continue; }
+            if (exchange.header(StringView.fromUtf8(n) ?? "", head.values[i].view()).isErr()) { gone = true; }
+        }
+        exchange.setStatus(Status.ok());
+        if (exchange.header("content-type", "application/xml".bytes()).isErr()) { gone = true; }
+        if (!gone && ((await exchange.write(XML_DECLARATION.bytes())).isErr() || (await exchange.flush()).isErr())) {
+            gone = true;
+        }
+        gate.endWrite();
     }
     while (true) {
         if (!(await frontPause(afterMs))) { return Err(NodeFault.Net); }
-        if (!gone && ((await exchange.write(" ".bytes())).isErr() || (await exchange.flush()).isErr())) {
-            gone = true;
-        }
+        if (gone || !gate.startWrite()) { continue; }
+        if ((await exchange.write(" ".bytes())).isErr() || (await exchange.flush()).isErr()) { gone = true; }
+        gate.endWrite();
     }
     return Err(NodeFault.Net);
 }

@@ -179,3 +179,17 @@ What the code shows today:
        - through node 1 within the time, the CLI reading the version id;
        - an `<Error>` after the 200 naming its request;
      - unit tests of the hex ids and the request id's rewrite.
+3. **Slice 2, a keep-alive's write never cut (M41 B1):**
+   - `KeepAliveGate` (`src/s3/copy_keepalive.cee`) has two flags, `done` and `writing`:
+     - each write (the 200 with its declaration, or a space) starts only through `startWrite`, which is false once
+       the copy has ended, and ends with `endWrite`;
+     - the copy's side, ended, calls `close`: it sets `done`, then waits while `writing` is set.
+
+     Each side sets its own flag before it reads the other's, so a write under way finishes, or times out, before the
+     race cancels the keep-alive, and no write starts after the copy's end.
+   - It is the same on `serve` (`keepCopyAlive`, around `commitWholeObject` and `commitWholePart`) and at the front
+     (`keepFrontCopyAlive`, around the copy's routing).
+   - **Test:** a unit test of the gate. While a write is under way, the copy's end waits (a 30 ms timer wins the race
+     against it); after `endWrite` it goes through, and no write starts after.
+     - A client that stops reading until its socket fills was not made a smoke. At one space every 50 ms, filling a
+       socket's buffers takes minutes; the gate makes the order hold whatever the socket does.

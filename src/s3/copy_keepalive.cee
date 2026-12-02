@@ -79,19 +79,75 @@ fn applyCopyHead(exchange: borrow mut Exchange, head: borrow CopyHead) -> Result
 
 /// Starts a copy's answer once it has run `afterMs`, its head's fields with it, then sends a space each `afterMs`
 /// until it is cancelled (the copy ended). It ends on its own only when the client is gone, which cancels the copy.
-async fn keepCopyAlive<T>(exchange: borrow mut Exchange, afterMs: u64, head: borrow CopyHead) -> Result<T, S3Fail> {
+async fn keepCopyAlive<T>(
+    exchange: borrow mut Exchange,
+    afterMs: u64,
+    head: borrow CopyHead,
+    gate: borrow KeepAliveGate,
+) -> Result<T, S3Fail> {
     if ((await Timer.sleep(afterMs)).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
-    applyCopyHead(exchange, head)?;
-    exchange.setStatus(Status.ok());
-    exchange.header("content-type", "application/xml".bytes())?;
-    await exchange.write(XML_DECLARATION.bytes())?;
-    await exchange.flush()?;
+    // Each write inside the gate (ADR-0157 §2): the copy, ended, waits for it rather than cancel it mid-flush.
+    if (gate.startWrite()) {
+        applyCopyHead(exchange, head)?;
+        exchange.setStatus(Status.ok());
+        exchange.header("content-type", "application/xml".bytes())?;
+        let sent = await writeAndFlush(exchange, XML_DECLARATION.bytes());
+        gate.endWrite();
+        sent?;
+    }
     while (true) {
         if ((await Timer.sleep(afterMs)).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
-        await exchange.write(" ".bytes())?;
-        await exchange.flush()?;
+        if (!gate.startWrite()) { continue; } // the copy ended: this waits to be cancelled, writing nothing
+        let sent = await writeAndFlush(exchange, " ".bytes());
+        gate.endWrite();
+        sent?;
     }
     return Err(S3Fail.Code(S3Code.InternalError));
+}
+
+async fn writeAndFlush(exchange: borrow mut Exchange, bytes: Slice<u8>) -> Result<void, S3Fail> {
+    await exchange.write(bytes)?;
+    await exchange.flush()?;
+    return Ok();
+}
+
+/// A kept-alive answer's writes against its copy's end (ADR-0157 §2, the M41 exit review's B1): a write cancelled in its
+/// flush would leave bytes the answer's next flush sends again. So the copy, once ended, lets a write that started
+/// finish (or time out), and no write starts after it ended. `done` and `writing` are each set before the other is
+/// read, so one of the two sides always sees the other's.
+struct KeepAliveGate {
+    done: AtomicBool;
+    writing: AtomicBool;
+
+    fn create() -> KeepAliveGate => KeepAliveGate { done: AtomicBool.create(false), writing: AtomicBool.create(false) };
+
+    /// Before a write: false, and nothing to write, once the copy has ended.
+    fn startWrite(borrow this) -> bool {
+        this.writing.store(true);
+        if (this.done.load()) {
+            this.writing.store(false);
+            return false;
+        }
+        return true;
+    }
+
+    fn endWrite(borrow this) {
+        this.writing.store(false);
+    }
+
+    /// The copy's side, as it ends: no write starts from now, and one under way ends first.
+    async fn close(borrow this) {
+        this.done.store(true);
+        while (this.writing.load()) {
+            if ((await Timer.sleep(1)).isErr()) { return; }
+        }
+    }
+}
+
+/// A copy's result, once its keep-alive's writes are done (`KeepAliveGate.close`).
+async fn afterCopy<T, E>(gate: borrow KeepAliveGate, result: Result<T, E>) -> Result<T, E> {
+    await gate.close();
+    return result;
 }
 
 /// A copy's failure after its 200 started (ADR-0148 §1): an `<Error>` in its body, with the code, message, resource
