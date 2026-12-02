@@ -7524,3 +7524,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     short-answer check.
 - **G45 is fixed** in `CEESAFE_GAPS.md`. G46's row, fixed in 0.95.40, is added beside it.
 - **Next:** M45's exit review (slice 4).
+
+### 2 Dec 2026: M45 slice 4: the exit review and its fixes (docs/m45-exit-review.md)
+
+- **The review:** independent and read-only, of `4bcd620..77bc9fe`. It found 2 important findings, 2 minor and 3 nits.
+- **I1:** a snapshot's install could fail removing its old directory while an extent's install, written without the
+  lock, put a file there. The replica then stopped until a restart. That removal is now best effort, tolerates a file
+  already gone, and lists again; the next open removes what is left.
+- **I2:** a cluster store never removed a crash's leftover install file. Every open removes it now, with a test that
+  fails without the fix.
+- **M1:** a claim's gated wait and group 0's commit wait end before a drain does.
+- **M2:** the sweep looks recent installs up in a set, and forgetting them no longer assumes the clock only moves on.
+- **The nits** are kept with their reasons.
+- **The checks:** 597 tests, and every smoke passes.
+- **For the owner:** accept ADR-0155 and close M45.

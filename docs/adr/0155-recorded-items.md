@@ -105,20 +105,25 @@ The items, with what the code shows today:
      - The old build fails that check (curl's exit 28, a timeout); the new one passes it.
 2. **Slice 2, the cluster's items:**
    - **M43 B4:** `stopEndsAt` on the node is set when a stop's drain begins (its start and `STOP_DRAIN_MS`). Every
-     failover wait (`frontWaitOver`: the leader's 8 s, the commit's 10 s, a claim's) ends 2 s before it and answers
-     its 503, as a wait that times out does. A test holds the timing (`waitOverAt`).
+     failover wait (`frontWaitOver`: the leader's 8 s, the commit's 10 s, a claim's gated wait and its group 0 commit,
+     the last two added after the exit review) ends 2 s before it and answers its 503, as a wait that times out does. A test holds the timing (`waitOverAt`).
    - **M42 B3:** an extent pushed or fetched is planned under the store's lock (`planExtentInstall`), written and
      synced without it under `ext-<id>.ce.install-<random>` (`writeExtentInstall`), then renamed in under the lock
      (`finishExtentInstall`).
      - The rename checks the store's extents directory has not changed. A snapshot's install takes the same lock and
-       switches the directory, so the store's lock serializes the two; no separate install lock was needed.
-     - The open removes a crash's leftover temporary files, and only the open: a periodic sweep could otherwise
-       remove one mid-write.
-     - A test covers the rename, a refused extent, a snapshot between write and rename, and a leftover.
+       switches the directory, so the store's lock serializes the rename and the switch.
+     - The write is not serialized with the switch: it can put its file into the old directory while the install
+       removes it (the exit review's I1). So that removal is best effort once the switch is done, tolerates a file
+       already gone and lists the extents again once; the next open's `removeOtherStores` removes what is left. No
+       separate install lock was needed.
+     - The open removes a crash's leftover temporary files, on every store, a cluster's included (the exit review's
+       I2), and only the open: a periodic sweep could otherwise remove one mid-write.
+     - A test covers the rename, a refused extent, a snapshot between write and rename, and a leftover; another, a
+       cluster store's leftover and a store directory removed with an install's file in it.
    - **M42 B4, verified:** a follower spared a pushed extent only by its file's 10 minutes, so a copy committing
      later lost it there; followers fetched it back. Now a follower spares an extent installed from a peer for 35
-     minutes (a copy's 30 and 5 more). The installs are kept in time order and forgotten past that. A test fails
-     without it.
+     minutes (a copy's 30 and 5 more). The installs are forgotten past that; the sweep looks them up in a set it makes
+     once. A test fails without it.
    - **`BytesBody.of`:** CeeSafe.Web's body has no owned constructor, so the copy of a body of 256 KiB or more runs on
      the blocking pool (`peerBody`): an extent push, a Raft batch, a rebalance's move.
 3. **Slice 3, the small items and the tests:**
