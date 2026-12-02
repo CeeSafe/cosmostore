@@ -7551,3 +7551,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the exit review's 2 important and 2 minor findings fixed.
 - **Production:** hanan runs `2d18eaf`; it refuses connections at once during a stop only once it is redeployed.
 - **Next:** the owner's choice of M46.
+
+### 2 Dec 2026: M46 proposed: ADR-0156, the recommendation the recorded items of M38 to M41
+
+- **The owner:** "Go ahead win M46".
+- **The options:**
+  - A: the recorded items of M38 to M41, M41 B3 first (a long copy's 200 has no `x-amz-version-id`);
+  - B: Iceberg v3's remaining parts;
+  - C: a Glue Data Catalog.
+- **The recommendation is A:** B3 is the one open item a client sees, and A clears the backlog since M38.
+- **For the owner:** which item is M46.
