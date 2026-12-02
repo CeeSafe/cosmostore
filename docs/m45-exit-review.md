@@ -1,5 +1,7 @@
 # M45 exit review: the recorded items of M42 to M44 (2 Dec 2026)
 
+**M45 closed, 2 Dec 2026** (the owner: "Yes, I accept ADR-0155 and close M45"), with ADR-0155 accepted.
+
 **M45's exit (ADR-0155):**
 - a stopping server refuses new connections at once (G45): CeeSafe 0.95.46's `AsyncTcpListener.stopAccepting`
   (CeeSafe ADR 0297) and CeeSafe.Web `b14efab`'s `Incoming.stop()` (Web ADR 0028);

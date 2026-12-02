@@ -7538,3 +7538,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The nits** are kept with their reasons.
 - **The checks:** 597 tests, and every smoke passes.
 - **For the owner:** accept ADR-0155 and close M45.
+
+### 2 Dec 2026: M45 closed (ADR-0155 accepted)
+
+- **The owner:** "Yes, I accept ADR-0155 and close M45".
+- **Delivered:**
+  - a stopping server refuses new connections at once (G45: CeeSafe 0.95.46, CeeSafe.Web `b14efab`);
+  - a draining node ends its failover and claim waits before its drain does;
+  - extents install without the store's lock, and a follower spares a copy's for its longest wait;
+  - large peer bodies copied off the event loop;
+  - the small items and the missing tests;
+  - the exit review's 2 important and 2 minor findings fixed.
+- **Production:** hanan runs `2d18eaf`; it refuses connections at once during a stop only once it is redeployed.
+- **Next:** the owner's choice of M46.
