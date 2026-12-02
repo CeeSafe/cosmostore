@@ -7448,3 +7448,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the load check's elections fixed: ten CI runs in a row.
 - **Not reproduced:** the one cut-off seen on macOS. The line stays in production as its watch.
 - **Left:** `BytesBody.of` copies a pushed body on the event loop (about 5% of its busy samples).
+
+### 2 Dec 2026: M45 proposed: ADR-0154, the recommendation the recorded items of M42 to M44
+
+- **The options:**
+  - A: the recorded items, G45 first, as every redeploy of hanan drains;
+  - B: Iceberg v3's remaining parts;
+  - C: a Glue Data Catalog.
+- **For the owner:** which item is M45.
