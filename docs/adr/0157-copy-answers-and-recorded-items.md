@@ -232,8 +232,9 @@ What the code shows today:
      M46: any UploadPart with a checksum met it.
    - **Kept, with their reasons:**
      - **A leader change between prepare and commit, and the `<Error>` after a 200 for one (M40, M41):** the smoke
-       cannot time a node's kill between two steps. The commit's 503 for a missing prepared copy is unit-tested, and
-       the front's `<Error>` for a 503 after the 200 is slice 1b's code path.
+       cannot time a node's kill between two steps. A new leader finds no prepared copy, and its commit answers 503
+       (`commitPreparedObject`). The front then writes its `<Error>` after the 200, as for any 503 (slice 1b). Neither
+       is tested on its own.
      - **A change of the shard's group between push and commit (M40):** it needs a membership change timed inside a
        copy. The commit's check of the group is unchanged since M40.
      - **A sweep forced between a commit and its persist (M40):** the store's part is unit-tested (M40); the rest is
