@@ -1,7 +1,9 @@
 # ADR-0153: a ranged GET is never cut off (M44)
 
-**Status:** proposed, 1 Dec 2026; its defaults taken by the owner ("Go ahead"). M44 is ADR-0152's item A (the owner:
-"Go ahead with A").
+**Status:** accepted, 2 Dec 2026 (the owner: "Yes, I accept ADR-0153 and close M44"). Proposed 1 Dec 2026; the owner
+took its defaults ("Go ahead"). M44 is ADR-0152's item A (the owner: "Go ahead with A"). The cut-off's cause was
+not reproduced: watched on `serve`, a cluster, a Linux shadow on hanan and hanan itself (12 hours clean), it closes
+as instrumented. A line that names it later starts a milestone of its own.
 
 ## Context
 

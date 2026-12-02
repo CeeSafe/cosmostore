@@ -1,8 +1,11 @@
 # M44 exit review: a ranged GET that is never cut off (1 Dec 2026)
 
-**Open.** ADR-0153 is proposed, with the owner's defaults taken. Before the owner is asked to accept it and close M44:
-- **slice 2:** the cut-off's cause, once a line names it, here or in production;
-- ~~**slice 5:** ten CI runs of the load check in a row~~: done, 1 Dec 2026 (45889d9 to c2b08ed and three reruns).
+**M44 closed, 2 Dec 2026** (the owner: "Yes, I accept ADR-0153 and close M44"), with ADR-0153 accepted.
+- **Slice 5:** ten CI runs of the load check in a row (45889d9 to c2b08ed and three reruns).
+- **Slice 2:** a short answer's connection is closed, proved in CI (`tools/short_answer_check.sh`).
+- **The cut-off's cause: not reproduced.** No cut-off was seen on `serve`, a cluster, a Linux shadow on hanan, or
+  hanan itself (12 hours clean, 1 to 2 Dec). It closes as instrumented: the line stays in production, and one that
+  names a cause starts a milestone of its own.
 
 **M44's exit (ADR-0153):**
 - a GET answer that ends short writes why;

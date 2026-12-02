@@ -7438,3 +7438,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - Seven commits since the fix (45889d9 to c2b08ed) and three reruns of c2b08ed, each with the short answer check;
   three reruns GitHub never started (no macOS runner) were not counted.
 - **Left for M44:** the cut-off's cause, watched on hanan until about 8 Dec 2026.
+
+### 2 Dec 2026: M44 closed (ADR-0153 accepted)
+
+- **The owner:** "Yes, I accept ADR-0153 and close M44", after 12 clean hours on hanan.
+- **Delivered:**
+  - a GET that ends short writes why, its connection closed;
+  - range and short-answer checks in CI;
+  - the load check's elections fixed: ten CI runs in a row.
+- **Not reproduced:** the one cut-off seen on macOS. The line stays in production as its watch.
+- **Left:** `BytesBody.of` copies a pushed body on the event loop (about 5% of its busy samples).
