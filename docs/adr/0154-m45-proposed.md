@@ -1,6 +1,7 @@
 # ADR-0154: M45 proposed
 
-**Status:** decided, 2 Dec 2026: M45 is A (the owner: "A."), designed in ADR-0155. M44 closed the same day (ADR-0153 accepted).
+**Status:** decided, 2 Dec 2026: M45 is A (the owner: "A."), designed in ADR-0155. M44 closed the same day
+(ADR-0153 accepted).
 
 ## Context
 

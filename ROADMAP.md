@@ -7467,3 +7467,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   copies on the event loop.
 - **Slice 3:** M43 B5 and B6, and the tests not written.
 - **Slice 4:** the exit review.
+
+### 2 Dec 2026: ADR-0155's defaults taken; hanan runs 2d18eaf
+
+- **The owner:** "Go ahead with the defaults", slice 1's route included: this session changes lib/std and
+  CeeSafe.Web for G45 and releases CeeSafe 0.95.42.
+- **Production:** hanan runs `2d18eaf` since 06:13Z, 2 Dec (the other session, with the owner's OK). Its store opened
+  in 2.58 s, and `581398f` before it wrote no `ended short` line in 18 hours.

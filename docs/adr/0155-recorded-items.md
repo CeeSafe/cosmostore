@@ -1,6 +1,7 @@
 # ADR-0155: the recorded items of M42 to M44 (M45)
 
-**Status:** proposed, 2 Dec 2026. M45 is ADR-0154's item A (the owner: "A.").
+**Status:** proposed, 2 Dec 2026; its defaults taken by the owner ("Go ahead with the defaults"), slice 1's route
+included. M45 is ADR-0154's item A (the owner: "A.").
 
 ## Context
 
