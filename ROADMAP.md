@@ -7500,3 +7500,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - Once, under a load average of 46, the stop smoke's 512 MiB PUT outlasted the 20 s drain and was refused, as
     designed.
 - **Left:** slice 1 (G45), being built in CeeSafe.
+
+### 2 Dec 2026: M45 slice 1: G45 built in CeeSafe and CeeSafe.Web; the owner accepts their ADRs
+
+- **CeeSafe ADR 0297:** `AsyncTcpListener.stopAccepting()` closes a listening socket through a shared borrow. A waiting
+  accept wakes with `Closed`, and new connections are refused at once: in 1 ms on macOS, 3 ms on Linux epoll.
+- **Web ADR 0028:** a drain calls it as soon as it starts.
+- **An independent review:** nothing blocking. Its should-fix items are being fixed: the docs' caveats, and a
+  multi-worker test.
+- **The owner:** "I accept CeeSafe ADR 0297 and Web ADR 0028. Go ahead": release CeeSafe 0.95.46, push CeeSafe.Web,
+  then move CosmoStore's pins.
