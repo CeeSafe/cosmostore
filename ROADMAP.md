@@ -7456,3 +7456,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - B: Iceberg v3's remaining parts;
   - C: a Glue Data Catalog.
 - **For the owner:** which item is M45.
+
+### 2 Dec 2026: M45 started (the owner's choice, A): ADR-0155 proposed, the recorded items of M42 to M44
+
+- **Slice 1, G45:** a drain refuses new connections at once. This needs `AsyncTcpListener.stopAccepting()` in
+  lib/std (CeeSafe 0.95.42) and a CeeSafe.Web change. The default is that this session makes both; the owner
+  decides.
+- **Slice 2:** the cluster's items. A draining front bounds a failover's wait; a follower installs an extent without
+  its store's lock; a copy's pushed extents on followers are checked against the sweep; `BytesBody.of` no longer
+  copies on the event loop.
+- **Slice 3:** M43 B5 and B6, and the tests not written.
+- **Slice 4:** the exit review.
