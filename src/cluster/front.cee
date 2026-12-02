@@ -188,6 +188,7 @@ fn clusterS3App(
     sts: borrow NodeS3Setup,
     asked: Arc<AsyncMutex<Vector<AskedRun>>>,
     secret: Slice<u8>,
+    prepared: Arc<AsyncMutex<Vector<PreparedCopy>>>,
 ) -> Result<S3App, AllocError> {
     let roles = match (borrow sts.roleSets) {
         Some(r) => r.clone(),
@@ -242,7 +243,7 @@ fn clusterS3App(
         replicationTargets: replicationListOf(sts)?,
         rates: RateLimiter.create(0, 0)?,
         cluster: true,
-        prepared: AsyncMutex<Vector<PreparedCopy>>.create(Vector<PreparedCopy>.create())?,
+        prepared: prepared,
         // A shard's S3 server answers its front, which keeps the client's answer alive (ADR-0148 §3).
         copyKeepaliveMs: COPY_KEEPALIVE_MS,
         // Its node's front, for a copy's read of a source on another shard (ADR-0144 §3).
@@ -1824,6 +1825,10 @@ fn withRequestId(body: Slice<u8>, id: Slice<u8>) -> Vector<u8>? {
     return Some(out);
 }
 
+/// How long an old leader's whole answer may take once `received` bytes came (ADR-0157 §3): 30 s, and a second for
+/// each 64 KiB, so at least 64 KiB/s past its first 30 s.
+fn wholeReadAllowedMs(received: u64) -> u64 => 30000 + received / 65536 * 1000;
+
 /// The front's `keepCopyAlive`: a 200, the declaration, and a space every `afterMs`, until it is cancelled. It never
 /// ends on its own, even when its client is gone (the M41 exit review's H1): it stops writing, and the copy's
 /// routing runs to its end, since a copy cancelled at its leader mid-commit would leave its shard's staged entries
@@ -2056,8 +2061,15 @@ async fn readToEndWithin(r: borrow mut ClientResponse, max: usize, idleMs: u64) 
     var out = Vector<u8>.create();
     var buf = Vector<u8>.create();
     buf.resize(262144, 0)?;
+    let started = monotonicMillis();
     while (true) {
-        let read: Result<usize, u8> = await Async.timeout(idleMs, 1u8, async () => {
+        // Bounded overall too (ADR-0157 §3, the M38 exit review's B1): a peer that sends a few bytes before each idle
+        // limit no longer holds the read, which may take 30 s and a second for each 64 KiB that came.
+        let allowed = wholeReadAllowedMs(out.length as u64);
+        let spent = truncate<u64>(monotonicMillis() - started);
+        if (spent >= allowed) { return Ok(null); }
+        let wait = if (allowed - spent < idleMs) allowed - spent else idleMs;
+        let read: Result<usize, u8> = await Async.timeout(wait, 1u8, async () => {
             return match (await r.read(buf.viewMut())) {
                 Ok(g) => Ok(g),
                 Err(_) => Err(0u8),

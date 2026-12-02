@@ -111,6 +111,8 @@ struct PreparedCopy {
     sourceVersionId: [u8; 16];
     extents: Vector<u64>;
     madeMillis: i64;
+    /// The bytes it reserved in the store (`ObjectStore.reserveCopy`), let go when it is taken or dropped.
+    reserved: u64;
 }
 
 /// The extents a finished object is in; none for an inline one.
@@ -130,13 +132,19 @@ fn extentIdsOf(finished: borrow FinishedObject) -> Result<Vector<u64>, AllocErro
 fn monotonicMillis() -> i64 => truncate<i64>(Clock.monotonicNanos() / 1000000);
 
 /// Takes out the prepared copies older than `PREPARED_COPY_MS` at `now`; their extents, to let the sweep have.
-fn takeExpired(list: borrow mut Vector<PreparedCopy>, now: i64) -> Result<Vector<u64>, AllocError> {
+fn takeExpired(
+    list: borrow mut Vector<PreparedCopy>,
+    now: i64,
+    all: bool,
+    reserved: borrow mut u64,
+) -> Result<Vector<u64>, AllocError> {
     var gone = Vector<u64>.create();
     var i = 0usize;
     while (i < list.length) {
-        if (now - list[i].madeMillis >= PREPARED_COPY_MS) {
+        if (all || now - list[i].madeMillis >= PREPARED_COPY_MS) {
             let p = list.swapRemove(i);
             gone.extend(p.extents.view())?;
+            *reserved += p.reserved;
         } else {
             i += 1;
         }
@@ -153,11 +161,65 @@ async fn spareCopyExtents(app: borrow S3App, ids: Slice<u64>) -> Result<void, S3
 }
 
 /// Extents the sweep may have again: committed, or abandoned.
-async fn unspareCopyExtents(app: borrow S3App, ids: Slice<u64>) -> Result<void, S3Fail> {
-    if (ids.length == 0) { return Ok(); }
+async fn unspareCopyExtents(app: borrow S3App, ids: Slice<u64>, reserved: u64) -> Result<void, S3Fail> {
+    if (ids.length == 0 && reserved == 0) { return Ok(); }
     var guard = await lockStore(app)?;
     guard.data().unspareExtents(ids);
+    guard.data().unreserve(reserved);
     return Ok();
+}
+
+/// A prepared copy's space reserved before it copies (ADR-0157 §3, the M40 exit review's B2): admitted with every
+/// other prepared copy counted, under the store's lock, so copies side by side cannot together overfill it.
+async fn reserveCopy(app: borrow S3App, bytes: u64) -> Result<void, S3Fail> {
+    var guard = await lockStore(app)?;
+    return match (guard.data().reserveCopy(bytes)) {
+        Ok() => Ok(),
+        Err(e) => Err(storeFail(e, 0)),
+    };
+}
+
+/// A reservation let go when its prepare fails before it is kept.
+async fn unreserveCopy(app: borrow S3App, bytes: u64) {
+    match (await app.store.get().lock()) {
+        Ok(g) => {
+            var guard = g;
+            guard.data().unreserve(bytes);
+        }
+        Err(_) => {}
+    }
+}
+
+/// The node's upkeep of a shard's prepared copies (ADR-0157 §3, the M40 exit review's B5): the expired ones, or all of
+/// them when the node no longer leads the shard; their extents unspared and their reservations let go.
+async fn dropPrepared(
+    prepared: borrow AsyncMutex<Vector<PreparedCopy>>,
+    store: borrow AsyncMutex<ObjectStore>,
+    all: bool,
+) {
+    var reserved: u64 = 0;
+    var gone = Vector<u64>.create();
+    {
+        var guard = match (await prepared.lock()) {
+            Ok(g) => g,
+            Err(_) => { return; }
+        };
+        let list = guard.data();
+        if (list.length == 0) { return; }
+        gone = match (takeExpired(list, monotonicMillis(), all, mut reserved)) {
+            Ok(g) => g,
+            Err(_) => { return; }
+        };
+    }
+    if (gone.length == 0 && reserved == 0) { return; }
+    match (await store.lock()) {
+        Ok(g) => {
+            var guard = g;
+            guard.data().unspareExtents(gone.view());
+            guard.data().unreserve(reserved);
+        }
+        Err(_) => {}
+    }
 }
 
 /// Keeps `p` under a new token, and answers the first step with it and its extents. Copies kept past their time go
@@ -178,16 +240,17 @@ async fn keepPrepared(app: borrow S3App, p: PreparedCopy, exchange: borrow mut E
         appendHexBytes(mut ids, one[..])?;
     }
     var expired = Vector<u64>.create();
+    var reserved: u64 = 0;
     {
-        var guard = match (await app.prepared.lock()) {
+        var guard = match (await app.prepared.get().lock()) {
             Ok(g) => g,
             Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
         };
         let list = guard.data();
-        expired = takeExpired(list, kept.madeMillis)?;
+        expired = takeExpired(list, kept.madeMillis, false, mut reserved)?;
         list.push(kept)?;
     }
-    await unspareCopyExtents(app, expired.view())?;
+    await unspareCopyExtents(app, expired.view(), reserved)?;
     exchange.header(COPY_TOKEN_FIELD, token.view())?;
     exchange.header(COPY_EXTENTS_FIELD, ids.view())?;
     await exchange.send(Status.ok(), "".bytes())?;
@@ -204,23 +267,27 @@ async fn takePrepared(
 ) -> Result<PreparedCopy?, S3Fail> {
     var found: PreparedCopy? = null;
     var expired = Vector<u64>.create();
+    var reserved: u64 = 0;
     {
-        var guard = match (await app.prepared.lock()) {
+        var guard = match (await app.prepared.get().lock()) {
             Ok(g) => g,
             Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
         };
         let list = guard.data();
-        expired = takeExpired(list, monotonicMillis())?;
+        expired = takeExpired(list, monotonicMillis(), false, mut reserved)?;
         for (i in 0..list.length) {
             let p = borrow list[i];
             if (p.token.view() == token && p.bucket.view() == req.bucket.bytes() && p.key.view() == req.key.bytes() &&
                 p.part == part) {
-                found = Some(list.swapRemove(i));
+                let taken = list.swapRemove(i);
+                // Its reservation let go before its commit, whose own admission counts it as written.
+                reserved += taken.reserved;
+                found = Some(taken);
                 break;
             }
         }
     }
-    await unspareCopyExtents(app, expired.view())?;
+    await unspareCopyExtents(app, expired.view(), reserved)?;
     return Ok(found);
 }
 

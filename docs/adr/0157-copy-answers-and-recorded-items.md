@@ -193,3 +193,22 @@ What the code shows today:
      against it); after `endWrite` it goes through, and no write starts after.
      - A client that stops reading until its socket fills was not made a smoke. At one space every 50 ms, filling a
        socket's buffers takes minutes; the gate makes the order hold whatever the socket does.
+4. **Slice 3, space and prepared copies, and the old leader's answer:**
+   - **M40 B2, reservations:**
+     - the store has `reservedBytes`, counted in `usedBytes`, so `admit` and the volume's estimate both see them;
+     - before a prepare copies, `reserveCopy` admits its size and reserves it at once, under the store's lock;
+     - the reservation is kept with the prepared copy and let go when it is taken for its commit (before the commit's
+       own admission, which counts it as written), when its copy fails, when it expires, or when it is dropped;
+     - a `serve` PUT is not reserved, as decided.
+   - **M40 B5, prepared copies dropped:** `S3App.prepared` is shared with the node's `ShardSlot`. Every upkeep tick
+     (5 s), `dropPrepared` lets the expired ones go, or all of them when the node no longer leads the shard, with
+     their extents unspared and their reservations released.
+   - **M38 B1:** `readToEndWithin` also stops at `wholeReadAllowedMs`: 30 s, and a second for each 64 KiB that came.
+     Each read waits for the shorter of its idle limit and the time left.
+   - **Tests** (all unit tests):
+     - two copies side by side, past the capacity together: the second is refused until the first lets go;
+     - expiry returns its reservations, and a lost leadership takes every prepared copy;
+     - the whole read's bound.
+
+     The stall proxy's dribble of an old leader's answer was not made a smoke, since it would need an old node
+     answering whole. The bound is a pure function of the bytes received.
