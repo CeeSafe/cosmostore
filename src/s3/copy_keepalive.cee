@@ -129,3 +129,68 @@ async fn writeLateResult(exchange: borrow mut Exchange, body: Slice<u8>) -> Resu
     await exchange.finish()?;
     return Ok();
 }
+
+/// A copy's plan on a cluster (ADR-0157 §1): its answer's head decided, nothing copied. The source's facts, authorized
+/// as the copy's; the destination's encryption, as the copy's seal will answer it; and for an object, the new version's
+/// id, drawn now. The front sends the copy with the id and the source's version, and its early 200 with this head.
+async fn answerCopyPlan(
+    app: borrow S3App,
+    req: borrow S3Request,
+    who: borrow Requester,
+    exchange: borrow mut Exchange,
+    src: borrow CopySource,
+    part: bool,
+    uploadId: [u8; 16],
+    fields: SseRequest,
+    resealing: bool,
+) -> Result<void, S3Fail> {
+    var versioned = false;
+    var sourceVersionId = [0u8; 16];
+    if (copyIsRemote(app, req)) {
+        let info = await remoteSourceFacts(app, req)?;
+        versioned = info.versioned;
+        sourceVersionId = info.versionId;
+    } else {
+        await authorizeSource(app, req, who, src)?;
+        let source = await openSource(app, req, src, part)?;
+        versioned = source.source.versioned;
+        sourceVersionId = source.source.versionId;
+    }
+    var envelope = Vector<u8>.create();
+    var customer: [u8; 32]? = null;
+    if (part) {
+        customer = sseCustomerKeyOf(req, false)?;
+        {
+            var guard = await lockStore(app)?;
+            envelope = guard.data().uploadEnvelope(uploadId)?;
+        }
+        checkPartFields(req, envelope.view())?;
+    } else {
+        let tableSse = await tableWriteSse(app, req.bucket.bytes(), req.key.bytes(), borrow fields)?;
+        let asked = match (tableSse) {
+            Some(t) => t,
+            null => if (resealing) fields else await bucketDefaultSse(app, req.bucket.view())?,
+        };
+        customer = customerKeyOf(borrow asked);
+        match (newSeal(app.sseKeys.get().view(), app.kmsKeys.get().view(), borrow asked)?) {
+            Some(seal) => { envelope.extend(seal.field.view())?; }
+            null => {}
+        }
+    }
+    var head = copyHeadOf(versioned, sourceVersionId, envelope.length > 0, envelope.view(), customer)?;
+    exchange.header(COPY_PLANNED_FIELD, "1".bytes())?;
+    if (!part) {
+        head.versionId = await drawVersionId(app, req.bucket.view(), req.key.view())?;
+        var text = Vector<u8>.create();
+        appendHexBytes(mut text, head.versionId[..])?;
+        exchange.header(COPY_VERSION_FIELD, text.view())?;
+    }
+    if (versioned) {
+        var text = Vector<u8>.create();
+        appendHexBytes(mut text, sourceVersionId[..])?;
+        exchange.header(COPY_SOURCE_VERSION_FIELD, text.view())?;
+    }
+    applyCopyHead(exchange, borrow head)?;
+    await exchange.send(Status.ok(), "".bytes())?;
+    return Ok();
+}

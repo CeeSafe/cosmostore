@@ -772,6 +772,18 @@ on 1 s3 cp kept100.bin s3://alpha/kept100 > /dev/null 2>&1
 copyraw() { local r=""; for t in 1 2 3; do r=$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-raw "$@"); case "$r" in *ServiceUnavailable*|503*) pause 2 ;; *) break ;; esac; done; echo "$r"; }
 check "a long copy between two shards answered 200, kept alive, then its result" "$(copyraw "http://127.0.0.1:$((BASE + 13))" beta kept alpha/kept100 | awk '{ print $1, $2, ($3 > 0) ? "spaces" : "none", $4 }')" "200 chunked spaces CopyObjectResult"
 check "a failure at its commit: an <Error> in its body" "$(copyraw "http://127.0.0.1:$((BASE + 13))" beta kept alpha/kept100 'if-none-match:*' | awk '{ print $1, $4 }')" "200 Error:PreconditionFailed"
+# Its head (ADR-0157 §1): the plan's, decided by the destination's shard before the copy, with the early 200: the new
+# version's id (the one its commit writes), the source's version, the encryption; an <Error> after it names a request.
+copyhead() { local r=""; for t in 1 2 3; do r=$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-head "$@"); case "$r" in *ServiceUnavailable*|503*) pause 2 ;; *) break ;; esac; done; echo "$r"; }
+on 1 s3api create-bucket --bucket keptv > /dev/null 2>&1
+on 1 s3api put-bucket-versioning --bucket keptv --versioning-configuration Status=Enabled > /dev/null 2>&1
+kvhead=$(copyhead "http://127.0.0.1:$((BASE + 13))" keptv a alpha/kept100)
+check "a long copy into a versioned bucket: its early 200 has the new version's id" "$(echo "$kvhead" | awk '{ print $1, $2, $3, ($4 != "-") ? "id" : "none", $5, $6 }')" "200 chunked CopyObjectResult id - -"
+check "the id it wrote" "$(on 1 s3api head-object --bucket keptv --key a --query VersionId --output text 2>&1)" "$(echo "$kvhead" | awk '{ print $4 }')"
+kshead=$(copyhead "http://127.0.0.1:$((BASE + 13))" keptv b keptv/a 'x-amz-server-side-encryption:AES256')
+check "from a versioned source, sealed: its version and the encryption in the early 200" "$(echo "$kshead" | awk '{ print $1, $2, ($4 != "-") ? "id" : "none", $5, $6 }')" "200 chunked id $(echo "$kvhead" | awk '{ print $4 }') AES256"
+check "within the time, through node 1: the CLI reads the version id" "$(on 1 s3api copy-object --bucket keptv --key c --copy-source alpha/kept100 --query VersionId --output text 2>&1 | grep -c '^[A-Za-z0-9._-]\{16,\}$')" 1
+check "an <Error> after the 200 names its request" "$(copyhead "http://127.0.0.1:$((BASE + 13))" keptv a alpha/kept100 'if-none-match:*' | awk '{ print $1, $3, $7 }')" "200 Error:PreconditionFailed rid"
 # Its client gone mid-copy: the copy runs to its end at its leader, never cut off mid-commit (the M41 exit review's H1),
 # so the shard takes its next writes at once.
 check "a client gone during a long copy: its answer's head came" "$(python3 -I "$OLDPWD/tools/s3_raw.py" copy-abort "http://127.0.0.1:$((BASE + 13))" beta gone alpha/kept100)" 200

@@ -15,6 +15,8 @@ const COPY_REMOTE_FIELD: StringView = "x-cosmo-copy-remote";
 /// facts), before the plaintext. In the body, since a source of many parts has more facts than a head may carry (the
 /// M39 exit review's H1).
 const COPY_INFO_FIELD: StringView = "x-cosmo-copy-info";
+/// A copy read that wants the source's facts only, no bytes: a copy's plan (ADR-0157 §1).
+const COPY_FACTS_FIELD: StringView = "x-cosmo-copy-facts";
 /// The facts' length at most.
 const COPY_INFO_MAX: usize = 4194304;
 /// How long a copy read waits for its next bytes (ADR-0142 §2's limit, as the front's own).
@@ -75,6 +77,17 @@ async fn serveCopyRead(
     let info = encodeCopyInfo(borrow plan.source, plan.size)?;
     exchange.header(COPY_INFO_FIELD, "1".bytes())?;
     exchange.setStatus(Status.ok());
+    // A plan's read (ADR-0157 §1): the facts, authorized as the copy's, and no bytes.
+    if (headerOf(req, COPY_FACTS_FIELD).isSome()) {
+        exchange.setContentLength(4 + info.length as u64);
+        var facts = Vector<u8>.create();
+        facts.resize(4, 0)?;
+        facts.viewMut().writeLE(0, truncate<u32>(info.length));
+        facts.extend(info.view())?;
+        await exchange.write(facts.view())?;
+        await exchange.finish()?;
+        return Ok();
+    }
     exchange.setContentLength(4 + info.length as u64 + plan.size);
     var framed = Vector<u8>.create();
     framed.resize(4, 0)?;
@@ -223,7 +236,7 @@ async fn openRemoteCopy(
     target: CopyTarget,
     uploadId: [u8; 16],
 ) -> Result<CopyPlan, S3Fail> {
-    let read = await openCopyRead(app, req)?;
+    let read = await openCopyRead(app, req, false)?;
     let info = read.info;
     let size = read.size;
     var guard = await lockStore(app)?;
@@ -254,7 +267,7 @@ fn notPassedOn(name: Slice<u8>) -> bool =>
 /// The copy read of `req`'s source (ADR-0144 §2): the client's request, as it came and with no body, to the node's
 /// front with `COPY_READ_FIELD`, the client's address and the node's stamp. Its head read: the source's facts, or the
 /// source's shard's error as the copy's.
-async fn openCopyRead(app: borrow S3App, req: borrow S3Request) -> Result<CopyRead, S3Fail> {
+async fn openCopyRead(app: borrow S3App, req: borrow S3Request, factsOnly: bool) -> Result<CopyRead, S3Fail> {
     let front = match (app.front.asBorrow()) {
         Some(f) => f,
         null => { return Err(S3Fail.Code(S3Code.NotImplemented)); }
@@ -294,6 +307,9 @@ async fn openCopyRead(app: borrow S3App, req: borrow S3Request) -> Result<CopyRe
         }
     }
     if (request.header(COPY_READ_FIELD, "1".bytes()).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+    if (factsOnly && request.header(COPY_FACTS_FIELD, "1".bytes()).isErr()) {
+        return Err(S3Fail.Code(S3Code.InternalError));
+    }
     match (headerOf(req, PEER_FIELD)) {
         Some(p) => {
             if (request.header(PEER_FIELD, p).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
@@ -412,4 +428,11 @@ fn copyReadCode(status: u16, body: Slice<u8>) -> S3Code {
         null => {}
     }
     return if (status == 503) S3Code.ServiceUnavailable else S3Code.InternalError;
+}
+
+/// The facts of a copy's source on another shard, for its plan (ADR-0157 §1): a copy read that sends no bytes.
+async fn remoteSourceFacts(app: borrow S3App, req: borrow S3Request) -> Result<ObjectInfo, S3Fail> {
+    var read = await openCopyRead(app, req, true)?;
+    await read.stream.client.shutdown();
+    return Ok(read.info);
 }

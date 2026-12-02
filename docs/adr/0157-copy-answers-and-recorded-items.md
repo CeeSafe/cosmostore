@@ -156,3 +156,26 @@ What the code shows today:
      - an error within the time without an encryption field.
    - **Found in building:** a cluster copy's prepare is not "planning only", as §1 assumed: it reads the source and
      writes the destination's extents, the long part of the copy. Slice 1b therefore adds a step before it.
+2. **Slice 1b, on a cluster:**
+   - **A plan before the copy.** The front's `relayCopyKeptAlive` sends the copy first with `x-cosmo-copy-plan`. The
+     leader passes that to its shard's S3 server outside the gate.
+   - **What the plan does** (`answerCopyPlan`): it authorizes the source as the copy does and reads its facts. For a
+     source on another shard, that is a copy read with `x-cosmo-copy-facts`, which sends no bytes. The plan then
+     answers:
+     - the head: the encryption, as `newSeal` makes it, or the upload's for a part;
+     - for an object, a version id drawn on the leader's store;
+     - `x-cosmo-copy-planned`, the version id in hex, and the source's version in hex.
+   - **The copy carries both.** The prepare fails with ServiceUnavailable if the source is another version by then
+     (`checkPinnedSource`), and its finished object takes the version id to the commit.
+   - **The front's early 200** carries the plan's head and its request id. An `<Error>` after it names that id: the
+     front's own carries it, and a shard's has its `<RequestId>` rewritten to it.
+   - **A refusal at the plan is the copy's answer,** within the time. An older leader runs the whole copy instead and
+     answers without the plan's mark; the front relays that answer as the final one.
+   - **B2 on a cluster:** the prepared commit sets the source's version and the encryption only after it succeeds.
+   - **Tests:**
+     - the cluster S3 smoke, through node 3 at 50 ms:
+       - the early 200's version id, and that it is the one written;
+       - from a versioned source, sealed: its version and SSE-S3;
+       - through node 1 within the time, the CLI reading the version id;
+       - an `<Error>` after the 200 naming its request;
+     - unit tests of the hex ids and the request id's rewrite.

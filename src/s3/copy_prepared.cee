@@ -14,6 +14,15 @@ const COPY_COMMIT_FIELD: StringView = "x-cosmo-copy-commit";
 const COPY_TOKEN_FIELD: StringView = "x-cosmo-copy-token";
 /// A prepared copy's extents, in its first step's answer: their ids in hex, separated by commas.
 const COPY_EXTENTS_FIELD: StringView = "x-cosmo-copy-extents";
+/// A copy's step before both (ADR-0157 §1): its answer's head decided, nothing copied; set by the front.
+const COPY_PLAN_FIELD: StringView = "x-cosmo-copy-plan";
+/// In a plan's answer: it was planned (an older leader runs the whole copy instead, and answers without it).
+const COPY_PLANNED_FIELD: StringView = "x-cosmo-copy-planned";
+/// The new version's id a plan drew, in hex: in its answer, then in the copy's request, whose commit writes it.
+const COPY_VERSION_FIELD: StringView = "x-cosmo-copy-version";
+/// The source's version a plan found, in hex: in its answer, then in the copy's request, which fails when its source
+/// is another version by then, rather than answer a version it did not copy.
+const COPY_SOURCE_VERSION_FIELD: StringView = "x-cosmo-copy-source-version";
 /// How long a prepared copy is kept (ADR-0146 §2).
 const PREPARED_COPY_MS: i64 = 900000;
 
@@ -21,6 +30,7 @@ const PREPARED_COPY_MS: i64 = 900000;
 /// second with its token.
 enum CopyPhase {
     Whole,
+    Plan,
     Prepare,
     Commit(Vector<u8>),
 }
@@ -31,7 +41,48 @@ fn copyPhaseOf(app: borrow S3App, req: borrow S3Request) -> Result<CopyPhase, Al
         Some(t) => { return Ok(CopyPhase.Commit(copyBytes(t)?)); }
         null => {}
     }
+    if (headerOf(req, COPY_PLAN_FIELD).isSome()) { return Ok(CopyPhase.Plan); }
     return Ok(if (headerOf(req, COPY_PREPARE_FIELD).isSome()) CopyPhase.Prepare else CopyPhase.Whole);
+}
+
+fn isPlan(phase: borrow CopyPhase) -> bool => match (phase) {
+    CopyPhase.Plan => true,
+    _ => false,
+};
+
+/// A 16-byte id in 32 hex digits; null for anything else.
+fn hexId16(text: Slice<u8>) -> [u8; 16]? {
+    if (text.length != 32) { return null; }
+    var id = [0u8; 16];
+    for (i in 0..16) {
+        let hi = hexValue(text[2 * i]) ?? { return null; };
+        let lo = hexValue(text[2 * i + 1]) ?? { return null; };
+        id[i] = hi * 16 + lo;
+    }
+    return id;
+}
+
+/// A field's id, as `hexId16` reads it: null when absent; InternalError when malformed, since only a node sets it.
+fn idField(req: borrow S3Request, name: StringView) -> Result<[u8; 16]?, S3Fail> {
+    let text = headerOf(req, name) ?? { return Ok(null); };
+    return match (hexId16(text)) {
+        Some(id) => Ok(Some(id)),
+        null => Err(S3Fail.Code(S3Code.InternalError)),
+    };
+}
+
+/// A copy's source, checked against the version its plan found (ADR-0157 §1): ServiceUnavailable when it is another by
+/// now (written between the two), so the client tries again rather than read a source version it was not given.
+fn checkPinnedSource(req: borrow S3Request, source: borrow ObjectInfo) -> Result<void, S3Fail> {
+    match (idField(req, COPY_SOURCE_VERSION_FIELD)?) {
+        Some(v) => {
+            if (!source.versioned || source.versionId[..] != v[..]) {
+                return Err(S3Fail.Code(S3Code.ServiceUnavailable));
+            }
+        }
+        null => {}
+    }
+    return Ok();
 }
 
 fn isPrepare(phase: borrow CopyPhase) -> bool => match (phase) {
@@ -184,7 +235,6 @@ async fn commitPreparedObject(
     etags: Slice<u8>,
 ) -> Result<void, S3Fail> {
     let p = await takePrepared(app, req, token, 0)? ?? { return Err(S3Fail.Code(S3Code.ServiceUnavailable)); };
-    if (p.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", p.sourceVersionId)?; }
     let committed = await commitPut(
         app,
         req.bucket.view(),
@@ -198,6 +248,8 @@ async fn commitPreparedObject(
     );
     // Its extents stay spared: the front releases them once its entry is durable (the M40 exit review's H2).
     let outcome = committed?;
+    // Its fields only now, so an error carries none (ADR-0157 §1, the M41 exit review's B2).
+    if (p.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", p.sourceVersionId)?; }
     writtenVersionHeader(exchange, borrow outcome)?;
     if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), null)?; }
     let directory = inDirectoryBucket(req.bucket.view());
@@ -215,8 +267,6 @@ async fn commitPreparedPart(
 ) -> Result<void, S3Fail> {
     let p = await takePrepared(app, req, token, number)? ?? { return Err(S3Fail.Code(S3Code.ServiceUnavailable)); };
     if (p.uploadId[..] != id[..]) { return Err(S3Fail.Code(S3Code.ServiceUnavailable)); }
-    if (p.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", p.sourceVersionId)?; }
-    if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), null)?; }
     let committed = await commitPart(
         app,
         req.bucket.view(),
@@ -227,5 +277,7 @@ async fn commitPreparedPart(
         borrow p.finished,
     );
     let md5 = committed?;
+    if (p.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", p.sourceVersionId)?; }
+    if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), null)?; }
     return await sendCopyResult(exchange, "CopyPartResult", borrow md5, false, p.extras.view());
 }

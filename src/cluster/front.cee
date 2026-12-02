@@ -621,6 +621,10 @@ async fn leadCopy(shared: borrow NodeShared, at: usize, raw: borrow RawMessage) 
     let slot = borrow shared.slots[at];
     let v = await viewOf(slot)?;
     if (!v.leads) { return Ok(statusOnly(421)); }
+    // Its plan (ADR-0157 §1): the head decided on the leader's store, nothing written, so outside the gate.
+    if (rawHasField(raw, COPY_PLAN_FIELD)) {
+        return await exchangeRawWithin(shared, slot.s3url.view(), raw, null, raw.body.view(), FRONT_COPY_MS);
+    }
     // Done before (ADR-0068 §4): answered as it was, not copied again. Read without the gate, a session not yet
     // applied is missed, and the copy is prepared again: its commit finds the session under the gate.
     match (requestIdOf(raw)) {
@@ -1545,7 +1549,7 @@ impl Handler<FrontApp> for FrontHandler {
             )) || Ascii.equalsIgnoringCase(name, LOG_DELIVERY_FIELD) || Ascii.equalsIgnoringCase(
                 name,
                 COPY_READ_FIELD,
-            ) || Ascii.equalsIgnoringCase(name, PEER_FIELD));
+            ) || Ascii.equalsIgnoringCase(name, COPY_FACTS_FIELD) || Ascii.equalsIgnoringCase(name, PEER_FIELD));
             if (!signedField && name.length >= 8 && Ascii.equalsIgnoringCase(name[0..8], "x-cosmo-")) { continue; }
             if (raw.addHeader(name, fields.value(i)).isErr()) { return Err(HandlerError.Internal); }
         }
@@ -1730,9 +1734,39 @@ async fn relayCopyKeptAlive(
     raw: borrow RawMessage,
     exchange: borrow mut Exchange,
 ) -> Result<void, HandlerError> {
+    // Its plan first (ADR-0157 §1): the head its early 200 carries, decided by the destination's shard. A refusal is
+    // the copy's answer. An older leader runs the whole copy instead, and its answer, without the plan's mark, is too.
+    var planRaw = match (cloneRawWith(raw, COPY_PLAN_FIELD, "1".bytes())) {
+        Ok(r) => r,
+        Err(_) => { return Err(HandlerError.Internal); }
+    };
+    let planned = match (await routeRequest(shared, shard, borrow planRaw)) {
+        Ok(a) => a,
+        Err(_) => frontError("InternalError", 500),
+    };
+    if (planned.status != 200 || !rawHasField(borrow planned, COPY_PLANNED_FIELD)) {
+        return await relay(exchange, shownOf(planned), false);
+    }
+    // The copy, with what its plan decided: the version id its commit writes, the source's version it must find.
+    var copyRaw = match (cloneRawWith(
+        raw,
+        COPY_VERSION_FIELD,
+        rawField(borrow planned, COPY_VERSION_FIELD) ?? "".bytes(),
+    )) {
+        Ok(r) => r,
+        Err(_) => { return Err(HandlerError.Internal); }
+    };
+    match (rawField(borrow planned, COPY_SOURCE_VERSION_FIELD)) {
+        Some(v) => {
+            if (copyRaw.addHeader(COPY_SOURCE_VERSION_FIELD.bytes(), v).isErr()) { return Err(HandlerError.Internal); }
+        }
+        null => {}
+    }
+    let copyRef = borrow copyRaw;
+    let plannedRef = borrow planned;
     let raced = await Async.race(
-        async () => await routeRequest(shared, shard, raw),
-        async () => await keepFrontCopyAlive(exchange, shared.copyKeepaliveMs),
+        async () => await routeRequest(shared, shard, copyRef),
+        async () => await keepFrontCopyAlive(exchange, shared.copyKeepaliveMs, plannedRef),
     );
     // The routing failed (the keep-alive does not end on its own): an InternalError, in the body after the 200 if
     // that was sent (the M41 exit review's M3).
@@ -1747,29 +1781,69 @@ async fn relayCopyKeptAlive(
     var body = Vector<u8>.create();
     if (answer.status != 200 && answer.body.length == 0) {
         let code = if (answer.status == 503 || answer.status == 421) "ServiceUnavailable" else "InternalError";
+        // With the request id its head named, the plan's (the M41 exit review's B5).
         if (body.extend("<Error><Code>".bytes()).isErr() || body.extend(code.bytes()).isErr() ||
             body.extend("</Code><Message>".bytes()).isErr() || body.extend(code.bytes()).isErr() ||
-            body.extend("</Message></Error>".bytes()).isErr()) {
+            body.extend("</Message><RequestId>".bytes()).isErr() ||
+            body.extend(rawField(borrow planned, "x-amz-request-id") ?? "".bytes()).isErr() ||
+            body.extend("</RequestId></Error>".bytes()).isErr()) {
             return Err(HandlerError.Internal);
         }
     } else {
         let declaration = XML_DECLARATION.bytes();
         let rest = if (startsWithBytes(answer.body.view(), declaration)) answer.body.view()[declaration.length..]
             else answer.body.view();
-        if (body.extend(rest).isErr()) { return Err(HandlerError.Internal); }
+        // A shard's <Error> names the copy's request; the head named its plan's (ADR-0157 §1).
+        let named = if (answer.status != 200) withRequestId(
+            rest,
+            rawField(borrow planned, "x-amz-request-id") ?? "".bytes(),
+        )
+            else null;
+        let shown = match (borrow named) {
+            Some(n) => n.view(),
+            null => rest,
+        };
+        if (body.extend(shown).isErr()) { return Err(HandlerError.Internal); }
     }
     await exchange.write(body.view())?;
     await exchange.finish()?;
     return Ok();
 }
 
+/// `body` with its `<RequestId>`'s text replaced by `id`; null when it has none.
+fn withRequestId(body: Slice<u8>, id: Slice<u8>) -> Vector<u8>? {
+    let open = "<RequestId>".bytes();
+    let close = "</RequestId>".bytes();
+    let at = findBytes(body, open, 0) ?? { return null; };
+    let from = at + open.length;
+    let to = findBytes(body, close, from) ?? { return null; };
+    var out = Vector<u8>.create();
+    if (out.extend(body[0..from]).isErr() || out.extend(id).isErr() || out.extend(body[to..]).isErr()) { return null; }
+    return Some(out);
+}
+
 /// The front's `keepCopyAlive`: a 200, the declaration, and a space every `afterMs`, until it is cancelled. It never
 /// ends on its own, even when its client is gone (the M41 exit review's H1): it stops writing, and the copy's
 /// routing runs to its end, since a copy cancelled at its leader mid-commit would leave its shard's staged entries
 /// to no one, and its extents spared.
-async fn keepFrontCopyAlive(exchange: borrow mut Exchange, afterMs: u64) -> Result<RawMessage, NodeFault> {
+async fn keepFrontCopyAlive(
+    exchange: borrow mut Exchange,
+    afterMs: u64,
+    head: borrow RawMessage,
+) -> Result<RawMessage, NodeFault> {
     var gone = false;
     if (!(await frontPause(afterMs))) { return Err(NodeFault.Net); }
+    // The plan's head (ADR-0157 §1): the client's fields, not the cluster's own nor the framing.
+    for (i in 0..head.names.length) {
+        let n = head.names[i].view();
+        let skipped = (n.length >= 8 && Ascii.equalsIgnoringCase(n[0..8], "x-cosmo-")) ||
+            Ascii.equalsIgnoringCase(n, "content-length") || Ascii.equalsIgnoringCase(n, "transfer-encoding") ||
+            Ascii.equalsIgnoringCase(n, "connection") || Ascii.equalsIgnoringCase(n, "keep-alive") ||
+            Ascii.equalsIgnoringCase(n, "date") || Ascii.equalsIgnoringCase(n, "server") ||
+            Ascii.equalsIgnoringCase(n, "content-type");
+        if (skipped) { continue; }
+        if (exchange.header(StringView.fromUtf8(n) ?? "", head.values[i].view()).isErr()) { gone = true; }
+    }
     exchange.setStatus(Status.ok());
     if (exchange.header("content-type", "application/xml".bytes()).isErr()) { gone = true; }
     if (!gone && ((await exchange.write(XML_DECLARATION.bytes())).isErr() || (await exchange.flush()).isErr())) {
