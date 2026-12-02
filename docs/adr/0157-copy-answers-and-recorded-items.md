@@ -1,6 +1,7 @@
 # ADR-0157: a long copy's answer whole, and the recorded items of M38 to M41 (M46)
 
-**Status:** proposed, 2 Dec 2026. M46 is ADR-0156's item A (the owner: "A.").
+**Status:** proposed, 2 Dec 2026; its defaults taken by the owner ("Go ahead with these defaults"). M46 is ADR-0156's
+item A (the owner: "A.").
 
 ## Context
 
@@ -138,4 +139,20 @@ What the code shows today:
 
 ## As built
 
-(Filled in as the slices land.)
+1. **Slice 1a, on `serve`:**
+   - **The head:** `CopyHead` (`src/s3/copy_keepalive.cee`) holds the new version's id, the source's version and the
+     encryption fields. `keepCopyAlive` sets them with its 200; a copy that succeeds within the time sets them before
+     its result. They are no longer set before the copy runs, so an error within the time carries none (B2).
+   - **The version id:** `drawVersionId` draws it under the store's lock before the race. The copy's
+     `FinishedObject.presetVersion` carries it to the commit, where `versionIdOf` writes it, or answers
+     `VersionTaken` (a 500) should another version hold it by then.
+   - **Request ids:** `S3Request.requestId`; `copyFailed`'s `<Error>` has `<Resource>` and `<RequestId>` (B5).
+   - **Tests:** `s3_raw.py copy-head`. The S3 smoke checks, on a kept-alive copy:
+     - the early 200's version id, and that it is the one written;
+     - the source's version id and SSE-S3;
+     - the CLI reading the version id;
+     - a part's 200 without one;
+     - an `<Error>` after the 200 naming its request;
+     - an error within the time without an encryption field.
+   - **Found in building:** a cluster copy's prepare is not "planning only", as §1 assumed: it reads the source and
+     writes the destination's extents, the long part of the copy. Slice 1b therefore adds a step before it.

@@ -1121,7 +1121,7 @@ wait "$limited" 2> /dev/null
 # A long copy's answer kept alive (ADR-0148): a server whose copies answer 200 after 50 ms, then the XML declaration,
 # a space every 50 ms, and their result, or an `<Error>` when they fail after all.
 keepport=$((port + 3))
-"$bin" serve "$work/kept" "$keepport" "$work/credentials" --copy-keepalive-ms 50 2> "$work/kept.log" &
+"$bin" serve "$work/kept" "$keepport" "$work/credentials" --copy-keepalive-ms 50 --sse-key-file "$work/sse.keys" 2> "$work/kept.log" &
 kept=$!
 sleep 1
 onk() { aws --no-cli-pager --endpoint-url "http://127.0.0.1:$keepport" "$@"; }
@@ -1141,6 +1141,20 @@ upload=$(onk s3api create-multipart-upload --bucket keep --key parts --query Upl
 petag=$(onk s3api upload-part-copy --bucket keep --key parts --upload-id "$upload" --part-number 1 --copy-source keep/src --query CopyPartResult.ETag --output text 2>&1)
 onk s3api complete-multipart-upload --bucket keep --key parts --upload-id "$upload" --multipart-upload "{\"Parts\":[{\"PartNumber\":1,\"ETag\":$petag}]}" > /dev/null 2>&1
 check "a long UploadPartCopy, kept alive, completed" "$(onk s3 cp s3://keep/parts keep40.got > /dev/null 2>&1; cmp -s keep40.got keep40.bin && echo same)" same
+# Its head (ADR-0157 §1): what a 200 within the time carries, sent with the early 200: the new version's id, the
+# source's, the encryption; an <Error> after it names the request; an error within the time has no encryption field.
+onk s3api create-bucket --bucket keepv > /dev/null 2>&1
+onk s3api put-bucket-versioning --bucket keepv --versioning-configuration Status=Enabled > /dev/null 2>&1
+vhead=$(python3 -I "$here/s3_raw.py" copy-head "http://127.0.0.1:$keepport" keepv a keep/src)
+check "a long copy into a versioned bucket: its early 200 has the new version's id" "$(echo "$vhead" | awk '{ print $1, $2, $3, ($4 != "-") ? "id" : "none", $5, $6 }')" "200 chunked CopyObjectResult id - -"
+check "the id it wrote" "$(onk s3api head-object --bucket keepv --key a --query VersionId --output text 2>&1)" "$(echo "$vhead" | awk '{ print $4 }')"
+shead=$(python3 -I "$here/s3_raw.py" copy-head "http://127.0.0.1:$keepport" keepv b keepv/a 'x-amz-server-side-encryption:AES256')
+check "from a versioned source, sealed: the source's version and the encryption in the early 200" "$(echo "$shead" | awk '{ print $1, $2, ($4 != "-") ? "id" : "none", $5, $6 }')" "200 chunked id $(echo "$vhead" | awk '{ print $4 }') AES256"
+check "the CLI reads a long copy's version id" "$(onk s3api copy-object --bucket keepv --key c --copy-source keep/src --query VersionId --output text 2>&1 | grep -c '^[A-Za-z0-9._-]\{16,\}$')" 1
+check "a part's early 200: no version id" "$(up2=$(onk s3api create-multipart-upload --bucket keepv --key p --query UploadId --output text 2>&1); python3 -I "$here/s3_raw.py" copy-head "http://127.0.0.1:$keepport" keepv "p?partNumber=1&uploadId=$up2" keep/src | awk '{ print $1, $3, $4 }')" "200 CopyPartResult -"
+check "an <Error> after the 200 names its request" "$(python3 -I "$here/s3_raw.py" copy-head "http://127.0.0.1:$keepport" keep cli keep/other 'if-none-match:*' 'x-amz-server-side-encryption:AES256' | awk '{ print $1, $3, $7 }')" "200 Error:PreconditionFailed rid"
+echo small | onk s3 cp - s3://keep/small > /dev/null 2>&1
+check "an error within the time: no encryption field" "$(python3 -I "$here/s3_raw.py" copy-head "http://127.0.0.1:$keepport" keep cli keep/small 'if-none-match:*' 'x-amz-server-side-encryption:AES256' | awk '{ print $1, $2, $3, $6 }')" "412 whole Error:PreconditionFailed -"
 check "a client gone during a long copy: its answer's head came" "$(python3 -I "$here/s3_raw.py" copy-abort "http://127.0.0.1:$keepport" keep gone keep/src)" 200
 check "and the server takes the next write" "$(echo next | AWS_MAX_ATTEMPTS=1 onk s3 cp - s3://keep/next > /dev/null 2>&1 && onk s3 cp s3://keep/next - 2>&1)" next
 kill "$kept"

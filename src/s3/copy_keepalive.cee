@@ -10,10 +10,78 @@ const COPY_KEEPALIVE_MS: u64 = 10000;
 
 const XML_DECLARATION: StringView = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 
-/// Starts a copy's answer once it has run `afterMs`, then sends a space each `afterMs` until it is cancelled (the copy
-/// ended). It ends on its own only when the client is gone, which cancels the copy.
-async fn keepCopyAlive<T>(exchange: borrow mut Exchange, afterMs: u64) -> Result<T, S3Fail> {
+/// The headers of a copy's answer, decided before it runs (ADR-0157 §1, the M41 exit review's B3): set when its 200
+/// goes out early, or when it succeeds within the time; an error answered within the time carries none of them (B2).
+struct CopyHead {
+    /// The new version's id; the null id when there is none to answer (versioning not enabled, or a part).
+    versionId: [u8; 16];
+    sourceVersioned: bool;
+    sourceVersionId: [u8; 16];
+    sealing: bool;
+    envelope: Vector<u8>;
+    /// An SSE-C key, for its MD5 in the answer; wiped with the head.
+    customer: [u8; 32];
+    hasCustomer: bool;
+
+    drop {
+        Secret.wipe(mut this.customer[..]);
+    }
+}
+
+/// A copy's head before its version id is known (the null id).
+fn copyHeadOf(
+    sourceVersioned: bool,
+    sourceVersionId: [u8; 16],
+    sealing: bool,
+    envelope: Slice<u8>,
+    customer: [u8; 32]?,
+) -> Result<CopyHead, AllocError> {
+    var head = CopyHead {
+        versionId: [0u8; 16],
+        sourceVersioned: sourceVersioned,
+        sourceVersionId: sourceVersionId,
+        sealing: sealing,
+        envelope: Vector<u8>.create(),
+        customer: [0u8; 32],
+        hasCustomer: false,
+    };
+    head.envelope.extend(envelope)?;
+    match (customer) {
+        Some(k) => {
+            head.customer = k;
+            head.hasCustomer = true;
+        }
+        null => {}
+    }
+    return Ok(head);
+}
+
+/// The id a copy into `key` writes, drawn before it runs so that an early 200 carries it (ADR-0157 §1): the bucket's
+/// versioning as it is now decides, as for a PUT already under way. Memory only, under the store's lock.
+async fn drawVersionId(app: borrow S3App, bucket: StringView, key: StringView) -> Result<[u8; 16], S3Fail> {
+    var guard = await lockStore(app)?;
+    return match (guard.data().versionIdFor(bucket.bytes(), key.bytes())) {
+        Ok(id) => Ok(id),
+        Err(e) => Err(storeFail(e, key.length)),
+    };
+}
+
+/// Sets `head`'s fields on the answer.
+fn applyCopyHead(exchange: borrow mut Exchange, head: borrow CopyHead) -> Result<void, S3Fail> {
+    if (!isNullVersionId(head.versionId)) { versionHeader(exchange, "x-amz-version-id", head.versionId)?; }
+    if (head.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", head.sourceVersionId)?; }
+    if (head.sealing) {
+        let customer: [u8; 32]? = if (head.hasCustomer) Some(head.customer) else null;
+        sseAnswerOf(exchange, head.envelope.view(), customer)?;
+    }
+    return Ok();
+}
+
+/// Starts a copy's answer once it has run `afterMs`, its head's fields with it, then sends a space each `afterMs`
+/// until it is cancelled (the copy ended). It ends on its own only when the client is gone, which cancels the copy.
+async fn keepCopyAlive<T>(exchange: borrow mut Exchange, afterMs: u64, head: borrow CopyHead) -> Result<T, S3Fail> {
     if ((await Timer.sleep(afterMs)).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+    applyCopyHead(exchange, head)?;
     exchange.setStatus(Status.ok());
     exchange.header("content-type", "application/xml".bytes())?;
     await exchange.write(XML_DECLARATION.bytes())?;
@@ -26,9 +94,10 @@ async fn keepCopyAlive<T>(exchange: borrow mut Exchange, afterMs: u64) -> Result
     return Err(S3Fail.Code(S3Code.InternalError));
 }
 
-/// A copy's failure after its 200 started (ADR-0148 §1): an `<Error>` in its body, with the code and message its
-/// standard error would have had. Before, the failure is answered as any.
-async fn copyFailed(exchange: borrow mut Exchange, fail: S3Fail) -> Result<void, S3Fail> {
+/// A copy's failure after its 200 started (ADR-0148 §1): an `<Error>` in its body, with the code, message, resource
+/// and request id its standard error would have had (the M41 exit review's B5). Before, the failure is answered as
+/// any.
+async fn copyFailed(exchange: borrow mut Exchange, fail: S3Fail, req: borrow S3Request) -> Result<void, S3Fail> {
     if (!exchange.headSent()) { return Err(fail); }
     let code = match (fail) {
         S3Fail.Code(c) => c,
@@ -41,7 +110,11 @@ async fn copyFailed(exchange: borrow mut Exchange, fail: S3Fail) -> Result<void,
     body.extend(s3CodeName(code).bytes())?;
     body.extend("</Code><Message>".bytes())?;
     body.extend(s3Message(code).bytes())?;
-    body.extend("</Message></Error>".bytes())?;
+    body.extend("</Message><Resource>".bytes())?;
+    appendXmlEscaped(mut body, req.rawPath.view())?;
+    body.extend("</Resource><RequestId>".bytes())?;
+    body.extend(req.requestId.view())?;
+    body.extend("</RequestId></Error>".bytes())?;
     await exchange.write(body.view())?;
     await exchange.finish()?;
     // Written: the handler logs it as the failure it is (the M41 exit review's M2), and sends nothing more.

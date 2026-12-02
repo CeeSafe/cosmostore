@@ -8,6 +8,7 @@ usage:
   s3_raw.py slow-put     ENDPOINT BUCKET KEY BYTES SECONDS  a PUT whose body takes SECONDS to send: its status, or
                                                            "cut off" when the server closes first
   s3_raw.py copy-raw     ENDPOINT BUCKET KEY SOURCE [NAME:VALUE...]
+  s3_raw.py copy-head    ENDPOINT BUCKET KEY SOURCE [NAME:VALUE...]
                                                             a CopyObject, its answer read whole (chunked or not):
                                                             prints its status, `chunked` or `whole`, the spaces between
                                                             its XML declaration and its element, and that element's
@@ -204,12 +205,32 @@ def timed_get(endpoint, bucket, key, idle, out):
 
 
 def copy_raw(endpoint, bucket, key, source, fields):
+    status, framing, spaces, element, _, _ = copy_raw_full(endpoint, bucket, key, source, fields)
+    return status, framing, spaces, element
+
+
+def copy_head(endpoint, bucket, key, source, fields):
+    """A copy's status, framing and element, then the head's fields a client reads (ADR-0157 §1): its version id,
+    its source's, its encryption, each "-" when absent; and for an <Error>, whether it names a request id."""
+    status, framing, _, element, head, text = copy_raw_full(endpoint, bucket, key, source, fields)
+    rid = "-"
+    if "<Error>" in text:
+        found = text.split("<RequestId>", 1)[1].split("</RequestId>", 1)[0] if "<RequestId>" in text else ""
+        rid = "rid" if found and found == head.get("x-amz-request-id", "") else "norid"
+    return (status, framing, element, head.get("x-amz-version-id", "-"),
+            head.get("x-amz-copy-source-version-id", "-"), head.get("x-amz-server-side-encryption", "-"), rid)
+
+
+def copy_raw_full(endpoint, bucket, key, source, fields):
     s, host = connect(endpoint)
+    # A key may end in "?<query>": an UploadPartCopy's partNumber and uploadId.
+    key, _, query = key.partition("?")
     path = f"/{bucket}/{urllib.parse.quote(key)}"
     extra = {n.lower(): v for n, v in (f.split(":", 1) for f in fields)}
     extra["x-amz-copy-source"] = source
-    headers, *_ = authorize("PUT", host, path, extra, hashlib.sha256(b"").hexdigest())
-    s.sendall((f"PUT {path} HTTP/1.1\r\n" + "".join(f"{n}: {v}\r\n" for n, v in headers.items())
+    headers, *_ = authorize("PUT", host, path, extra, hashlib.sha256(b"").hexdigest(), query=query)
+    target = path + ("?" + query if query else "")
+    s.sendall((f"PUT {target} HTTP/1.1\r\n" + "".join(f"{n}: {v}\r\n" for n, v in headers.items())
                + "content-length: 0\r\nconnection: close\r\n\r\n").encode())
     data = b""
     while True:
@@ -241,7 +262,7 @@ def copy_raw(endpoint, bucket, key, source, fields):
     element = after.lstrip(" ").split(">", 1)[0].lstrip("<").split(" ", 1)[0]
     if element == "Error":
         element = "Error:" + after.split("<Code>", 1)[1].split("</Code>", 1)[0]
-    return status, "chunked" if chunked else "whole", spaces, element
+    return status, "chunked" if chunked else "whole", spaces, element, fields_, text
 
 
 def copy_abort(endpoint, bucket, key, source):
@@ -372,6 +393,8 @@ def main():
         print(copy_abort(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]))
     elif cmd == "copy-raw":
         print(*copy_raw(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]))
+    elif cmd == "copy-head":
+        print(*copy_head(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]))
     elif cmd == "timed-get":
         status, got, length, took = timed_get(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]), sys.argv[6])
         print(status, got, length, "%.1f" % took)
