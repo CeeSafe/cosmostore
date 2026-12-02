@@ -158,8 +158,26 @@ check "still serving after refusals" "$(curl -s -o /dev/null -w '%{http_code}' -
 
 aws s3 rm --recursive s3://tls-smoke/ > /dev/null 2>&1
 aws s3api delete-bucket --bucket tls-smoke > /dev/null 2>&1 && pass "delete-bucket over TLS" || fail "delete-bucket over TLS"
-kill "$server"
+
+# The TLS server's stop (the M43 exit review's B8): SIGTERM while a PUT runs over TLS; the PUT completes, a checkpoint
+# is written, exit 0.
+aws s3 mb s3://tls-stop > /dev/null 2>&1
+head -c 134217728 /dev/urandom > stop.body
+(aws s3api put-object --bucket tls-stop --key large --body stop.body > /dev/null 2> stop.err; echo $? > stop.code) &
+putter=$!
+i=0
+while [ $i -lt 300 ] && ! lsof -nP -a -p "$server" -iTCP:"$port" -sTCP:ESTABLISHED > /dev/null 2>&1; do
+    sleep 0.05
+    i=$((i + 1))
+done
+sleep 0.3
+kill -TERM "$server"
 wait "$server" 2> /dev/null
+stopCode=$?
+wait "$putter"
+check "TLS stop: exit 0" "$stopCode" 0
+check "TLS stop: the PUT in flight completed" "$(cat stop.code)" 0
+check "TLS stop: its lines" "$(grep -c 'cosmostore: stopping (SIGTERM)\|cosmostore: stopped, a checkpoint written' server.log)" 2
 "$bin" fsck store > fsck.out 2>&1 && pass "fsck" || { fail "fsck"; cat fsck.out; }
 [ "$failed" = 0 ] && echo "tls smoke: all passed" || echo "tls smoke: FAILED"
 exit "$failed"

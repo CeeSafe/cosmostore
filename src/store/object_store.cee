@@ -1741,6 +1741,9 @@ struct ObjectStore {
     /// and not yet persisted names its extents to no sweep (the M40 exit review's H2). Memory only: a restart forgets
     /// them, and the copy with them.
     private sparedExtents: HashMap<u64, u64>;
+    /// When each extent installed from a peer arrived (`Clock.unixMillis`): spared by the sweep for a copy's longest
+    /// wait, as a follower cannot know when the copy that pushed it commits (the M42 exit review's B4).
+    private installed: Vector<InstalledExtent>;
     private state: StoreState;
     private config: StoreConfig;
     private scratch: Vector<u8>;
@@ -1948,6 +1951,7 @@ struct ObjectStore {
             renameTokens: Vector<RenameToken>.create(),
             lookupHints: HashMap<Vector<u8>, Vector<u8>>.create(),
             sparedExtents: HashMap<u64, u64>.create(),
+            installed: Vector<InstalledExtent>.create(),
             inflightApplies: Vector<PendingApply>.create(),
             publishedNext: publishedNext,
             extentDir: extentDir,
@@ -2046,6 +2050,7 @@ struct ObjectStore {
     /// Removes extent files that no live version references. Only safe while no writer is
     /// in progress, so it runs at open.
     fn sweepOrphanExtents(borrow mut this, report: borrow mut OpenReport) -> Result<usize, StoreError> {
+        removeInstallLeftovers(this.extentDir.view());
         let orphans = this.orphanExtentsReporting(mut report)?;
         for (id in orphans.view()) {
             removeExtent(this.extentDir.view(), id);
@@ -2851,23 +2856,38 @@ struct ObjectStore {
     /// Installs extent `id` as another replica sent it (ADR-0061 §2): its header checked, written in place of one of
     /// the same id, synced, and the directory synced.
     fn installExtent(borrow mut this, id: u64, bytes: Slice<u8>) -> Result<void, StoreError> {
-        if ((bytes.length as u64) < EXTENT_HEADER_LEN) { return Err(StoreError.DataCorrupt); }
-        let header = bytes[0..64];
-        if (header.readLE<u64>(0) != EXTENT_MAGIC || header.readLE<u64>(8) != id ||
-            header.readLE<u32>(60) != Crc32c.of(header[0..60])) {
-            return Err(StoreError.DataCorrupt);
-        }
+        let plan = this.planExtentInstall(id)?;
+        writeExtentInstall(borrow plan, bytes)?;
+        return this.finishExtentInstall(borrow plan);
+    }
+
+    /// Where an extent pushed or fetched is written before it is renamed in (the M42 exit review's B3): the store's
+    /// extents directory now, the file's name, and a temporary name of its own. Cheap, under the store's lock; the
+    /// write (`writeExtentInstall`) needs no lock, and `finishExtentInstall` renames it in under the lock.
+    fn planExtentInstall(borrow this, id: u64) -> Result<ExtentInstall, StoreError> {
+        var dir = String.create();
+        dir.append(this.extentDir.view())?;
         let path = extentPath(this.extentDir.view(), id)?;
-        match (Fs.unlink(path.view())) {
-            Ok() => {}
-            Err(e) => {
-                if (!e.isNotFound()) { return Err(StoreError.Io(e)); }
-            }
+        var temp = String.create();
+        temp.append(path.view())?;
+        temp.append(EXTENT_INSTALL_SUFFIX)?;
+        var nonce = [0u8; 4];
+        if (Random.fill(mut nonce[..]).isErr()) { return Err(StoreError.Io(IoFailure { op: IoOp.Open, errno: 0 })); }
+        appendHex16Text(mut temp, nonce[..].readLE<u32>(0) as u64)?;
+        return Ok(ExtentInstall { id: id, dir: dir, path: path, temp: temp });
+    }
+
+    /// Renames an extent written under its temporary name into place, and syncs the directory. A snapshot's install
+    /// since the plan (a new generation, its own extents directory) leaves it unused: the temporary file is removed
+    /// and the install fails, for its sender to try again.
+    fn finishExtentInstall(borrow mut this, plan: borrow ExtentInstall) -> Result<void, StoreError> {
+        if (this.extentDir.view() != plan.dir.view()) {
+            let _ = Fs.unlink(plan.temp.view());
+            return Err(StoreError.Io(IoFailure { op: IoOp.Rename, errno: 0 }));
         }
-        let file = sio(DurableFile.createNew(path.view()))?;
-        sio(file.writeAt(bytes, 0))?;
-        sio(file.syncData())?;
+        sio(Fs.rename(plan.temp.view(), plan.path.view()))?;
         sio(Fs.syncDirectory(this.extentDir.view()))?;
+        this.installed.push(InstalledExtent { id: plan.id, at: Clock.unixMillis() })?;
         return Ok();
     }
 
@@ -2927,6 +2947,7 @@ struct ObjectStore {
     /// A Raft log's orphan sweep (ADR-0061 §4): an extent no version or upload names, no entry after the applied
     /// index names, and whose file is older than ten minutes.
     fn sweepRaftOrphans(borrow mut this, now: i64) -> Result<usize, StoreError> {
+        this.forgetInstalledBefore(now - INSTALLED_SPARED_MS)?;
         let orphans = this.orphanExtents()?;
         if (orphans.length == 0) { return Ok(0); }
         let tail = this.extentsOfTail()?;
@@ -2942,6 +2963,12 @@ struct ObjectStore {
                 }
                 null => {}
             }
+            // Installed from a peer within a copy's longest wait: its entry may come yet (the M42 exit review's B4).
+            var recent = false;
+            for (e in this.installed.view()) {
+                if (e.id == id && e.at > now - INSTALLED_SPARED_MS) { recent = true; }
+            }
+            if (recent) { continue; }
             var pending = false;
             for (t in tail.view()) {
                 if (t == id) { pending = true; }
@@ -2957,6 +2984,17 @@ struct ObjectStore {
             removed += 1;
         }
         return Ok(removed);
+    }
+
+    /// Forgets the installs before `cut`: they are in time order, so the old ones are a prefix.
+    fn forgetInstalledBefore(borrow mut this, cut: i64) -> Result<void, AllocError> {
+        var old: usize = 0;
+        while (old < this.installed.length && this.installed[old].at <= cut) { old += 1; }
+        if (old == 0) { return Ok(); }
+        var kept = Vector<InstalledExtent>.create();
+        for (i in old..this.installed.length) { kept.push(this.installed[i])?; }
+        this.installed = kept;
+        return Ok();
     }
 
     /// Every extent the unapplied entries name, an UploadComplete's included.
@@ -7317,4 +7355,61 @@ fn encodePut(
         }
     };
     return Ok(EncodedPut { kind: kind, meta: meta, manifest: manifest });
+}
+
+/// How long the sweep spares an extent installed from a peer: a front's longest wait for a copy (30 min, ADR-0146 §3)
+/// and 5 minutes more. Past it, a copy has committed or failed.
+const INSTALLED_SPARED_MS: i64 = 2100000;
+
+/// An extent installed from a peer, and when (`Clock.unixMillis`).
+struct InstalledExtent {
+    id: u64;
+    at: i64;
+}
+
+/// The suffix of an extent's temporary name while it installs, before a random part: `ext-<id>.ce.install-<hex>`.
+const EXTENT_INSTALL_SUFFIX: StringView = ".ce.install-";
+
+/// An extent install's names (`ObjectStore.planExtentInstall`).
+struct ExtentInstall {
+    id: u64;
+    dir: String;
+    path: String;
+    temp: String;
+}
+
+/// Writes and syncs an extent under its temporary name, after checking its header; no store lock is needed, as no
+/// reader or sweep looks at the name.
+fn writeExtentInstall(plan: borrow ExtentInstall, bytes: Slice<u8>) -> Result<void, StoreError> {
+    if ((bytes.length as u64) < EXTENT_HEADER_LEN) { return Err(StoreError.DataCorrupt); }
+    let header = bytes[0..64];
+    if (header.readLE<u64>(0) != EXTENT_MAGIC || header.readLE<u64>(8) != plan.id ||
+        header.readLE<u32>(60) != Crc32c.of(header[0..60])) {
+        return Err(StoreError.DataCorrupt);
+    }
+    let file = sio(DurableFile.createNew(plan.temp.view()))?;
+    var failed = file.writeAt(bytes, 0).err();
+    if (failed.isNull()) { failed = file.syncData().err(); }
+    match (failed) {
+        Some(e) => {
+            let _ = Fs.unlink(plan.temp.view());
+            return Err(StoreError.Io(e));
+        }
+        null => { return Ok(); }
+    }
+}
+
+/// Removes extent installs a crash left under their temporary names: at open, when none is in progress.
+fn removeInstallLeftovers(dir: StringView) {
+    let names = match (Directory.list(dir)) {
+        Ok(n) => n,
+        Err(_) => { return; }
+    };
+    for (i in 0..names.length) {
+        let name = names[i].view();
+        if (!name.startsWith("ext-") || !name.contains(EXTENT_INSTALL_SUFFIX)) { continue; }
+        var path = String.create();
+        if (path.append(dir).isErr() || path.append("/").isErr() || path.append(name).isErr()) { return; }
+        let _ = Fs.unlink(path.view());
+    }
 }

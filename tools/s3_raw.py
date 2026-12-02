@@ -5,6 +5,8 @@ usage:
   s3_raw.py chunked-put  ENDPOINT BUCKET KEY FILE [CHUNK]   signed aws-chunked PUT (STREAMING-AWS4-HMAC-SHA256-PAYLOAD)
   s3_raw.py bad-chunk    ENDPOINT BUCKET KEY FILE           the same with one data byte changed: expects 403
   s3_raw.py abort-get    ENDPOINT BUCKET KEY BYTES          reads BYTES of a GET, then drops the connection
+  s3_raw.py slow-put     ENDPOINT BUCKET KEY BYTES SECONDS  a PUT whose body takes SECONDS to send: its status, or
+                                                           "cut off" when the server closes first
   s3_raw.py copy-raw     ENDPOINT BUCKET KEY SOURCE [NAME:VALUE...]
                                                             a CopyObject, its answer read whole (chunked or not):
                                                             prints its status, `chunked` or `whole`, the spaces between
@@ -37,6 +39,7 @@ import hmac
 import os
 import socket
 import sys
+import time
 import urllib.parse
 
 REGION = "us-east-1"
@@ -325,6 +328,30 @@ def express(endpoint, access, secret, token, method, target, *fields):
     return status, rest.decode(errors="replace")
 
 
+def slow_put(endpoint, bucket, key, size, seconds):
+    """A PUT of `size` bytes sent evenly over `seconds`: a request a drain must cut off when it outlasts the grace.
+    Returns its status, or "cut off" when the server closed the connection first."""
+    s, host = connect(endpoint)
+    s.settimeout(seconds + 30)
+    target = "/" + bucket + "/" + urllib.parse.quote(key, safe="/~")
+    headers, *_ = authorize("PUT", host, target, {"content-length": str(size)}, "UNSIGNED-PAYLOAD")
+    try:
+        s.sendall((f"PUT {target} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n").encode())
+        step = max(1, size // max(1, int(seconds * 10)))
+        sent = 0
+        while sent < size:
+            n = min(step, size - sent)
+            s.sendall(b"x" * n)
+            sent += n
+            time.sleep(0.1)
+        status, _, _ = read_response(s)
+        return str(status)
+    except (OSError, ValueError, IndexError):
+        return "cut off"
+    finally:
+        s.close()
+
+
 def main():
     cmd = sys.argv[1]
     if cmd in ("chunked-put", "bad-chunk"):
@@ -348,6 +375,8 @@ def main():
     elif cmd == "timed-get":
         status, got, length, took = timed_get(sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5]), sys.argv[6])
         print(status, got, length, "%.1f" % took)
+    elif cmd == "slow-put":
+        print(slow_put(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), float(sys.argv[6])))
     elif cmd == "abort-get":
         print(abort_get(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])))
     else:

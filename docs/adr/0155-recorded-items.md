@@ -87,3 +87,37 @@ The items, with what the code shows today:
   (once hanan runs a build with slice 1).
 - A follower's store answers while an extent installs, and a draining front no longer cuts off a failover's wait.
 - The backlog of M42 to M44 is closed or kept with its reasons.
+
+## As built
+
+1. **Slice 2, the cluster's items:**
+   - **M43 B4:** `stopEndsAt` on the node is set when a stop's drain begins (its start and `STOP_DRAIN_MS`). Every
+     failover wait (`frontWaitOver`: the leader's 8 s, the commit's 10 s, a claim's) ends 2 s before it and answers
+     its 503, as a wait that times out does. A test holds the timing (`waitOverAt`).
+   - **M42 B3:** an extent pushed or fetched is planned under the store's lock (`planExtentInstall`), written and
+     synced without it under `ext-<id>.ce.install-<random>` (`writeExtentInstall`), then renamed in under the lock
+     (`finishExtentInstall`).
+     - The rename checks the store's extents directory has not changed. A snapshot's install takes the same lock and
+       switches the directory, so the store's lock serializes the two; no separate install lock was needed.
+     - The open removes a crash's leftover temporary files, and only the open: a periodic sweep could otherwise
+       remove one mid-write.
+     - A test covers the rename, a refused extent, a snapshot between write and rename, and a leftover.
+   - **M42 B4, verified:** a follower spared a pushed extent only by its file's 10 minutes, so a copy committing
+     later lost it there; followers fetched it back. Now a follower spares an extent installed from a peer for 35
+     minutes (a copy's 30 and 5 more). The installs are kept in time order and forgotten past that. A test fails
+     without it.
+   - **`BytesBody.of`:** CeeSafe.Web's body has no owned constructor, so the copy of a body of 256 KiB or more runs on
+     the blocking pool (`peerBody`): an extent push, a Raft batch, a rebalance's move.
+2. **Slice 3, the small items and the tests:**
+   - **M43 B5:** a snapshot install opens its store quietly.
+   - **M43 B6:** the stopping and cut-off lines take their seconds from `STOP_DRAIN_MS` (a test).
+   - **M43 B8's tests:**
+     - `OpenReport`'s throttle, a unit test at given times (`progressAt`);
+     - a forced drain in `stop_smoke.sh`: a PUT sent over 40 s is cut off at 20 s, and the server says so,
+       checkpoints and exits 0;
+     - the TLS server's stop in `tls_smoke.sh`, with a 128 MiB PUT in flight;
+     - a node with no S3 servers stopping, in `cluster_smoke.sh`.
+   - **M42's tests:**
+     - Raft at 30 ticks: a follower campaigns at a random tick in [30, 60);
+     - a leader that hears its quorum keeps leading, and one cut off steps down within two election timeouts;
+     - an extent install against a snapshot's (above).

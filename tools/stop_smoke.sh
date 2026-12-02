@@ -4,7 +4,8 @@
 #     exits 0 within the drain's 20 s;
 #   - the next start replays no record (the open's lines, slice 1), and every object is there, the large one whole;
 #   - SIGHUP is ignored; SIGINT stops it too;
-#   - a second SIGTERM during a drain ends the process at once.
+#   - a second SIGTERM during a drain ends the process at once;
+#   - a request that outlasts the drain's 20 s is cut off, and the server still checkpoints and exits 0.
 #
 # usage: tools/stop_smoke.sh [binary] [port]
 set -u
@@ -145,6 +146,27 @@ if aws s3api head-object --bucket stop --key large2 > /dev/null 2>&1; then
     [ "$got2" = "$want" ] || large2="part of it ($got2)"
 fi
 check "the PUT cut off by it" "$large2" "absent or whole"
+kill -TERM "$server"
+waitExit
+
+# A forced drain (the M43 exit review's B8): a PUT whose body takes 40 s, SIGTERM during it. The drain gives it its
+# 20 s, then cuts it off; the server says so, checkpoints and exits 0, and the PUT is not stored.
+start
+tools=$(cd "$(dirname "$0")" && pwd)
+(python3 -I "$tools/s3_raw.py" slow-put "$AWS_ENDPOINT_URL" stop slow 400000 40 > "$work/slow.out" 2>&1) &
+putter=$!
+inFlight
+since=$(date +%s)
+kill -TERM "$server"
+waitExit
+wait "$putter"
+check "a forced drain: exit 0" "$code" 0
+check "a forced drain: ended after its 20 s, not before or long after ($took s)" "$([ "$took" -ge 19 ] && [ "$took" -le 25 ] && echo after-20)" after-20
+check "a forced drain: a line says the request was cut off" "$(grep -c 'requests still in flight after 20 s were cut off' "$work/server.log")" 1
+check "a forced drain: still a checkpoint" "$(grep -c 'cosmostore: stopped, a checkpoint written\|stopped, nothing written since the last checkpoint' "$work/server.log")" 1
+check "a forced drain: the client's PUT was cut off" "$(cat "$work/slow.out")" "cut off"
+start
+check "a forced drain: the cut-off PUT is not stored" "$(aws s3api head-object --bucket stop --key slow > /dev/null 2>&1 && echo stored || echo absent)" absent
 kill -TERM "$server"
 waitExit
 

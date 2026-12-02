@@ -1076,3 +1076,114 @@ fn raftMembershipChangesWithoutFaults() -> Result<void, TestFailure> {
     Check.equalU64(0, sim.unsafeChanges)?;
     return Ok();
 }
+
+// Raft at the timing nodes run with (`node.cee`: 30 ticks for an election, a heartbeat every tick), rather than the
+// simulation's 10 (the M42 exit review's B6).
+
+fn liveConfig(id: u32, seed: u64) -> RaftConfig {
+    var voters = Vector<u32>.create();
+    voters.push(1)!;
+    voters.push(2)!;
+    voters.push(3)!;
+    return RaftConfig {
+        id: id,
+        voters: voters,
+        learners: Vector<u32>.create(),
+        electionTicks: 30,
+        heartbeatTicks: 1,
+        maxAppendEntries: 64,
+        seed: seed,
+    };
+}
+
+/// One round: every replica ticks, then what each sent is delivered, except to or from `cut` (0: none).
+fn liveRound(cores: borrow mut Vector<RaftCore>, cut: u32) -> Result<void, TestFailure> {
+    for (i in 0..cores.length) { cores[i].tick()!; }
+    var sent = Vector<RaftMessage>.create();
+    for (i in 0..cores.length) {
+        var out = replace(mut cores[i].outbox, Vector<RaftMessage>.create());
+        while (true) {
+            let m = match (out.pop()) {
+                Some(m) => m,
+                null => { break; }
+            };
+            sent.push(m)!;
+        }
+    }
+    while (true) {
+        let m = match (sent.pop()) {
+            Some(m) => m,
+            null => { break; }
+        };
+        if (cut != 0 && (m.to == cut || m.from == cut)) { continue; }
+        for (i in 0..cores.length) {
+            if (cores[i].id == m.to) {
+                cores[i].step(m)!;
+                break;
+            }
+        }
+    }
+    return Ok();
+}
+
+fn liveLeader(cores: borrow Vector<RaftCore>) -> u32 {
+    for (i in 0..cores.length) {
+        if (cores[i].isLeader()) { return cores[i].id; }
+    }
+    return 0;
+}
+
+@test
+fn raftAtThirtyTicksAFollowerCampaignsAtARandomTimeInItsWindow() -> Result<void, TestFailure> {
+    var seen = Vector<u64>.create();
+    var seed: u64 = 1;
+    while (seed <= 20) {
+        var core = RaftCore.create(liveConfig(1, seed))!;
+        seed += 1;
+        var ticks: u64 = 0;
+        while (core.role == RAFT_FOLLOWER && ticks < 100) {
+            core.tick()!;
+            ticks += 1;
+        }
+        Check.isTrue(ticks >= 30 && ticks < 60, "a campaign between 30 and 59 ticks")?;
+        var known = false;
+        for (i in 0..seen.length) {
+            if (seen[i] == ticks) { known = true; }
+        }
+        if (!known) { seen.push(ticks)!; }
+    }
+    Check.isTrue(seen.length >= 5, "the seeds give different times (randomized)")?;
+    return Ok();
+}
+
+@test
+fn raftAtThirtyTicksALeaderKeepsItsQuorumAndStepsDownWithoutIt() -> Result<void, TestFailure> {
+    var cores = Vector<RaftCore>.create();
+    var id: u32 = 1;
+    while (id <= 3) {
+        cores.push(RaftCore.create(liveConfig(id, 7 + id as u64))!)!;
+        id += 1;
+    }
+    var rounds = 0;
+    while (liveLeader(cores) == 0 && rounds < 300) {
+        liveRound(mut cores, 0)?;
+        rounds += 1;
+    }
+    let leader = liveLeader(cores);
+    Check.isTrue(leader != 0, "a leader within 300 ticks")?;
+    // Heard from its followers every tick: it keeps leading.
+    for (r in 0..300) { liveRound(mut cores, 0)?; }
+    Check.isTrue(liveLeader(cores) == leader, "a leader that hears its quorum stays")?;
+    // Cut off from both: check-quorum steps it down at its next 30-tick check, so within 60 ticks, not at once.
+    var after = 0;
+    var at: usize = 0;
+    for (i in 0..cores.length) {
+        if (cores[i].id == leader) { at = i; }
+    }
+    while (cores[at].isLeader() && after < 100) {
+        liveRound(mut cores, leader)?;
+        after += 1;
+    }
+    Check.isTrue(after > 1 && after <= 60, "the cut-off leader steps down within two election timeouts")?;
+    return Ok();
+}

@@ -113,5 +113,20 @@ else
     ok "a request under another cluster file or secret is refused"
 fi
 
+# A node with no S3 servers (no credentials) stops on SIGTERM (the M43 exit review's B8): its Raft runs to the end,
+# and it exits 0 with its line, promptly, as it has no request to drain.
+stopper=${survivors[0]}
+stopAt=$(date +%s)
+kill -TERM "${PIDS[$stopper]}"
+wait "${PIDS[$stopper]}" 2> /dev/null
+stopCode=$?
+stopTook=$(($(date +%s) - stopAt))
+PIDS[$stopper]=
+if [ "$stopCode" = 0 ] && [ "$stopTook" -le 5 ] && grep -q '^cosmostore: stopped$' "$WORK/log$stopper"; then
+    ok "a node with no S3 servers: SIGTERM stops it, exit 0 in $stopTook s, with its line"
+else
+    bad "a node with no S3 servers: exit $stopCode in $stopTook s; its last lines: $(tail -3 "$WORK/log$stopper" | tr '\n' '|')"
+fi
+
 echo "cluster smoke: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

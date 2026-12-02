@@ -304,6 +304,28 @@ fn replicationListOf(sts: borrow NodeS3Setup) -> Result<Arc<Reloaded<Replication
     );
 }
 
+/// A request's body for a peer (`BytesBody.of` copies it): on a blocking thread when it is long, so a pushed extent's
+/// 64 MiB copy does not hold up the event loop (the M44 exit review's leftover, ADR-0155 slice 2).
+async fn peerBody(body: Slice<u8>) -> Result<BytesBody, ClientError> {
+    if (body.length < PEER_HASH_INLINE) { return BytesBody.of(body); }
+    return await Async.blocking(() => BytesBody.of(body));
+}
+
+/// How long before a stop's drain ends a failover's wait gives up (the M43 exit review's B4): its 503 then reaches the
+/// client, which tries again, rather than the drain's end cutting the request off.
+const FRONT_STOP_MARGIN_MS: u64 = 2000;
+
+/// Whether a wait of `waited` ms, of at most `limit`, is over: at its limit, or when a stop's drain is near its end.
+fn frontWaitOver(shared: borrow NodeShared, waited: u64, limit: u64) -> bool =>
+    waitOverAt(waited, limit, shared.stopEndsAt.load(), saturatingTruncate<u64>(Clock.unixMillis()));
+
+/// `frontWaitOver` at `now`, a stop's drain ending at `stopEndsAt` (0: no stop).
+fn waitOverAt(waited: u64, limit: u64, stopEndsAt: u64, now: u64) -> bool {
+    if (waited >= limit) { return true; }
+    if (stopEndsAt == 0) { return false; }
+    return now + FRONT_STOP_MARGIN_MS >= stopEndsAt;
+}
+
 async fn frontPause(ms: u64) -> bool {
     return (await Timer.sleep(ms)).isOk();
 }
@@ -446,7 +468,7 @@ async fn openRaw(
             }
         }
     }
-    var content = match (BytesBody.of(body)) {
+    var content = match (await peerBody(body)) {
         Ok(b) => b,
         Err(_) => { return Err(NodeFault.OutOfMemory); }
     };
@@ -741,7 +763,9 @@ async fn leadGated(
         let v = await viewOf(slot)?;
         if (!v.leads) { return Ok(statusOnly(421)); }
         if (v.applied == v.last && v.coreLast == v.last) { break; }
-        if (waited >= FRONT_COMMIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(statusOnly(503)); }
+        if (frontWaitOver(shared, waited, FRONT_COMMIT_MS) || !(await frontPause(FRONT_POLL_MS))) {
+            return Ok(statusOnly(503));
+        }
         waited += FRONT_POLL_MS;
     }
     // Done before (ADR-0068 §4): everything this replica holds is applied, so its table has every session there is.
@@ -794,7 +818,9 @@ async fn leadGated(
             return Ok(statusOnly(503));
         }
         if (!v.leads || v.term != proposed.term) { return Ok(statusOnly(503)); }
-        if (waited >= FRONT_COMMIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(statusOnly(503)); }
+        if (frontWaitOver(shared, waited, FRONT_COMMIT_MS) || !(await frontPause(FRONT_POLL_MS))) {
+            return Ok(statusOnly(503));
+        }
         waited += FRONT_POLL_MS;
     }
     return Ok(statusOnly(503));
@@ -1047,13 +1073,7 @@ async fn fetchExtent(shared: borrow NodeShared, slot: borrow ShardSlot, want: bo
         let b = reply.body.view();
         if ((b.length as u64) != EXTENT_HEADER_LEN + want.length) { continue; }
         if (Crc32c.of(b[EXTENT_HEADER_LEN as usize..b.length]) != want.crc) { continue; }
-        var storeGuard = match (await slot.store.get().lock()) {
-            Ok(g) => g,
-            Err(_) => { return; }
-        };
-        let st = storeGuard.data();
-        let id = want.id;
-        if ((await Async.blocking(() => st.installExtent(id, b))).isOk()) {
+        if (await installExtentUnlocked(slot, want.id, b)) {
             let _ = shared.extentsFetched.fetchAdd(1);
             return;
         }
@@ -1118,7 +1138,7 @@ async fn readReady(shared: borrow NodeShared, at: usize) -> Result<u16, NodeFaul
             }
         }
         if (taken) { break; }
-        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
+        if (frontWaitOver(shared, waited, FRONT_WAIT_MS) || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
         waited += FRONT_POLL_MS;
     }
     // The round's answer, and the index it names.
@@ -1145,14 +1165,14 @@ async fn readReady(shared: borrow NodeShared, at: usize) -> Result<u16, NodeFaul
             if (found) { break; }
             if (!r.core.isLeader()) { return Ok(421); }
         }
-        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
+        if (frontWaitOver(shared, waited, FRONT_WAIT_MS) || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
         waited += FRONT_POLL_MS;
     }
     waited = 0;
     while (true) {
         let v = await viewOf(slot)?;
         if (v.applied >= index) { break; }
-        if (waited >= FRONT_WAIT_MS || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
+        if (frontWaitOver(shared, waited, FRONT_WAIT_MS) || !(await frontPause(FRONT_POLL_MS))) { return Ok(503); }
         waited += FRONT_POLL_MS;
     }
     return Ok(0);
@@ -1257,7 +1277,7 @@ async fn routeRequest(shared: borrow NodeShared, shard: u32, raw: borrow RawMess
             }
         }
         let waited = (Clock.monotonicNanos() - began) / 1000000;
-        if (waited >= FRONT_WAIT_MS || !(await frontPause(20))) { return Ok(statusOnly(503)); }
+        if (frontWaitOver(shared, waited, FRONT_WAIT_MS) || !(await frontPause(20))) { return Ok(statusOnly(503)); }
     }
     return Ok(statusOnly(503));
 }
@@ -2107,7 +2127,7 @@ async fn routeStreamed(
             }
         }
         let waited = (Clock.monotonicNanos() - began) / 1000000;
-        if (waited >= FRONT_WAIT_MS || !(await frontPause(20))) {
+        if (frontWaitOver(shared, waited, FRONT_WAIT_MS) || !(await frontPause(20))) {
             return await relay(exchange, frontError("ServiceUnavailable", 503), false);
         }
     }

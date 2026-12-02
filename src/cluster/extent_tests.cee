@@ -215,3 +215,97 @@ fn sparedExtentsSurviveTheSweep() -> Result<void, TestFailure> {
     removeTree(dir.view());
     return Ok();
 }
+
+/// The id of the first extent file in `dir`'s store.
+fn firstExtentId(dir: StringView) -> u64? {
+    var path = String.create();
+    path.append(dir)!;
+    path.append("/extents")!;
+    let names = Directory.list(path.view())!;
+    for (name in names) {
+        match (extentIdFromName(name.view())) {
+            Some(id) => { return Some(id); }
+            null => {}
+        }
+    }
+    return null;
+}
+
+@test
+fn anExtentInstallsUnderATemporaryNameThenRenamesIn() -> Result<void, TestFailure> {
+    // The M42 exit review's B3: written without the store's lock, under a name no reader or sweep looks at; renamed
+    // in under the lock, unless a snapshot's install changed the store's directory meanwhile (its missing test).
+    let dir = scratchDirectory("extent-install");
+    let other = scratchDirectory("extent-install-next");
+    var big = Vector<u8>.create();
+    for (i in 0..300000) { big.push(truncate<u8>(i * 13))!; }
+    var store = ObjectStore.open(dir.view(), storeConfig())!;
+    store.createBucket("bkt")!;
+    let _ = store.putObject("bkt", "big", "application/octet-stream", big.view(), PutCondition.None)!;
+    let id = firstExtentId(dir.view()) ?? { return Err(TestFailure.create("the object is in an extent")); };
+    let bytes = store.extentFileBytes(id)!;
+    removeExtent(store.extentDirectory(), id);
+    let files = extentFileCount(dir.view());
+    // Planned and written: only the temporary name exists, which no read finds.
+    let plan = store.planExtentInstall(id)!;
+    writeExtentInstall(borrow plan, bytes.view())!;
+    Check.equalU64(files + 1, extentFileCount(dir.view()))?;
+    Check.isTrue(store.getObject("bkt", "big").isErr(), "not readable before its rename")?;
+    store.finishExtentInstall(borrow plan)!;
+    Check.equalU64(files + 1, extentFileCount(dir.view()))?;
+    Check.equalBytes(big.view(), store.getObject("bkt", "big")!.view())?;
+    // A damaged or mislabelled extent is refused before anything is written.
+    let wrong = store.planExtentInstall(id ^ 1)!;
+    Check.isTrue(writeExtentInstall(borrow wrong, bytes.view()).isErr(), "another id")?;
+    Check.equalU64(files + 1, extentFileCount(dir.view()))?;
+    // A snapshot's install between the write and the rename: the store is another directory's, so the install fails
+    // and its temporary file is gone.
+    removeExtent(store.extentDirectory(), id);
+    let late = store.planExtentInstall(id)!;
+    writeExtentInstall(borrow late, bytes.view())!;
+    store = ObjectStore.open(other.view(), storeConfig())!;
+    Check.isTrue(store.finishExtentInstall(borrow late).isErr(), "a plan of the old directory fails")?;
+    Check.equalU64(files, extentFileCount(dir.view()))?;
+    Check.equalU64(0, extentFileCount(other.view()))?;
+    // A crash's leftover temporary file: removed by the next open.
+    let leftover = store.planExtentInstall(id)!;
+    writeExtentInstall(borrow leftover, bytes.view())!;
+    Check.equalU64(1, extentFileCount(other.view()))?;
+    store = ObjectStore.open(other.view(), storeConfig())!;
+    Check.equalU64(0, extentFileCount(other.view()))?;
+    removeTree(dir.view());
+    removeTree(other.view());
+    return Ok();
+}
+
+@test
+fn aFollowerSparesAnExtentAPeerPushedForACopysLongestWait() -> Result<void, TestFailure> {
+    // The M42 exit review's B4, verified first: a copy pushes its extents, then commits once it is done, which can be
+    // more than the sweep's 10 minutes later. A follower spares what a peer installed for a copy's longest wait.
+    let source = scratchDirectory("pushed-source");
+    let dir = scratchDirectory("pushed-follower");
+    var big = Vector<u8>.create();
+    for (i in 0..300000) { big.push(truncate<u8>(i * 17))!; }
+    var bytes = Vector<u8>.create();
+    var id: u64 = 0;
+    {
+        var s = ObjectStore.open(source.view(), storeConfig())!;
+        s.createBucket("bkt")!;
+        let _ = s.putObject("bkt", "big", "application/octet-stream", big.view(), PutCondition.None)!;
+        id = firstExtentId(source.view()) ?? { return Err(TestFailure.create("an extent to push")); };
+        bytes = s.extentFileBytes(id)!;
+    }
+    var follower = ObjectStore.open(dir.view(), raftStoreConfig())!;
+    follower.installExtent(id, bytes.view())!;
+    Check.equalU64(1, extentFileCount(dir.view()))?;
+    let now = Clock.unixMillis();
+    // Eleven minutes on, no entry names it yet: kept (the sweep's own window alone would remove it).
+    let _ = follower.sweepRaftOrphans(now + 660000)!;
+    Check.equalU64(1, extentFileCount(dir.view()))?;
+    // Past a copy's longest wait: the copy failed, so it goes.
+    let _ = follower.sweepRaftOrphans(now + 2160000)!;
+    Check.equalU64(0, extentFileCount(dir.view()))?;
+    removeTree(source.view());
+    removeTree(dir.view());
+    return Ok();
+}

@@ -56,6 +56,9 @@ struct NodeShared {
     refused: AtomicU64;
     unsent: AtomicU64;
     ticks: AtomicU64;
+    /// When a stop's drain of the front ends (`Clock.unixMillis`), 0 before a stop: a failover's wait gives up before
+    /// it (`frontWaitOver`, the M43 exit review's B4).
+    stopEndsAt: AtomicU64;
     sent: AtomicU64;
     received: AtomicU64;
     /// The ids of ReadIndex reads (ADR-0060 §6).
@@ -343,6 +346,7 @@ fn openNode(
         refused: AtomicU64.create(0),
         unsent: AtomicU64.create(0),
         ticks: AtomicU64.create(0),
+        stopEndsAt: AtomicU64.create(0),
         sent: AtomicU64.create(0),
         received: AtomicU64.create(0),
         readIds: AtomicU64.create(0),
@@ -561,6 +565,32 @@ async fn noteFailure(slot: borrow ShardSlot, e: StoreError) {
     }
 }
 
+/// Installs an extent pushed or fetched (ADR-0061) with its store's lock held only to name it and to rename it in: the
+/// write and sync of up to 64 MiB run without it, so the shard's requests do not wait behind them (the M42 exit
+/// review's B3). False when it could not be installed; its sender tries again.
+async fn installExtentUnlocked(slot: borrow ShardSlot, id: u64, bytes: Slice<u8>) -> bool {
+    let plan = match (await planExtentLocked(slot, id)) {
+        Some(p) => p,
+        null => { return false; }
+    };
+    if ((await Async.blocking(() => writeExtentInstall(borrow plan, bytes))).isErr()) { return false; }
+    var storeGuard = match (await slot.store.get().lock()) {
+        Ok(g) => g,
+        Err(_) => { return false; }
+    };
+    let st = storeGuard.data();
+    return (await Async.blocking(() => st.finishExtentInstall(borrow plan))).isOk();
+}
+
+/// An extent install's names, made under the store's lock (it is released on return).
+async fn planExtentLocked(slot: borrow ShardSlot, id: u64) -> ExtentInstall? {
+    var storeGuard = match (await slot.store.get().lock()) {
+        Ok(g) => g,
+        Err(_) => { return null; }
+    };
+    return storeGuard.data().planExtentInstall(id).ok();
+}
+
 /// Steps a received message into its shard's replica, and drains it.
 async fn deliver(shared: borrow NodeShared, sm: ShardMessage) -> Result<void, NodeFault> {
     for (i in 0..shared.slots.length) {
@@ -751,7 +781,7 @@ async fn postBatch(client: borrow Client, shared: borrow NodeShared, url: String
     )) {
         return false;
     }
-    var content = match (BytesBody.of(body)) {
+    var content = match (await peerBody(body)) {
         Ok(b) => b,
         Err(_) => { return false; }
     };
@@ -1100,18 +1130,16 @@ impl Handler<NodeApp> for PeerHandler {
             // peer would hold it until the send gave up.
             var installed = false;
             var found: Vector<u8>? = null;
-            {
+            if (isExtent) {
+                let file = body.view()[12..body.length];
+                installed = await installExtentUnlocked(borrow shared.slots[at], id, file);
+            } else {
                 var storeGuard = match (await shared.slots[at].store.get().lock()) {
                     Ok(g) => g,
                     Err(_) => { return Err(HandlerError.Internal); }
                 };
                 let st = storeGuard.data();
-                if (isExtent) {
-                    let file = body.view()[12..body.length];
-                    installed = (await Async.blocking(() => st.installExtent(id, file))).isOk();
-                } else {
-                    found = (await Async.blocking(() => st.extentFileBytes(id))).ok();
-                }
+                found = (await Async.blocking(() => st.extentFileBytes(id))).ok();
             }
             if (isExtent) {
                 if (installed) { return await exchange.send(Status.noContent(), "".bytes()); }
@@ -1671,7 +1699,7 @@ async fn runNode(
             Some(r) => { s.spawn(async move () => await credentialsForever(r, node)); }
             null => {}
         }
-        s.spawn(async () => await stopNodeOnSignal(signals, borrow clientDrain, borrow drained, clients));
+        s.spawn(async () => await stopNodeOnSignal(node, signals, borrow clientDrain, borrow drained, clients));
         s.spawn(async () => await tickForever(node));
         s.spawn(async () => await fetchForever(node));
         s.spawn(async () => await rebalanceForever(node));
@@ -1708,6 +1736,7 @@ fn serverEnded(ok: bool, drain: borrow Drain, drained: borrow Channel<u8>) -> Re
 /// (`NodeFault.Stopped`, so the scope's other tasks are cancelled). A second signal ends the process at once; SIGHUP
 /// is noted and ignored (ADR-0151 slice 2).
 async fn stopNodeOnSignal(
+    shared: borrow NodeShared,
     signals: borrow ProcessSignals,
     clientDrain: borrow Drain,
     drained: borrow Channel<u8>,
@@ -1718,12 +1747,13 @@ async fn stopNodeOnSignal(
             Ok(s) => s,
             Err(_) => { return Err(NodeFault.Net); }
         };
-        let _ = await AsyncConsole.writeError(stoppingLine(signal, false));
+        let _ = await AsyncConsole.writeError(stoppingLine(signal, false).view());
         match (signal) {
             ProcessSignal.Hangup => {}
             _ => { break; }
         }
     }
+    shared.stopEndsAt.store(saturatingTruncate<u64>(Clock.unixMillis()) + STOP_DRAIN_MS);
     clientDrain.start();
     let raced = await Async.race(
         async () => await serversDrained(drained, clients),
@@ -1752,7 +1782,7 @@ async fn stopAtOnce(signals: borrow ProcessSignals) -> Result<bool, NodeFault> {
             Ok(s) => s,
             Err(_) => { return Ok(false); }
         };
-        let _ = await AsyncConsole.writeError(stoppingLine(signal, true));
+        let _ = await AsyncConsole.writeError(stoppingLine(signal, true).view());
         match (signal) {
             ProcessSignal.Hangup => {}
             _ => { Process.exit(1); }

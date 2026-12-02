@@ -7474,3 +7474,29 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   CeeSafe.Web for G45 and releases CeeSafe 0.95.42.
 - **Production:** hanan runs `2d18eaf` since 06:13Z, 2 Dec (the other session, with the owner's OK). Its store opened
   in 2.58 s, and `581398f` before it wrote no `ended short` line in 18 hours.
+
+### 2 Dec 2026: M45 slices 2 and 3: the cluster's recorded items, the small ones and the missing tests (ADR-0155)
+
+- **A draining front** gives up a failover's wait 2 s before the drain ends, answering 503 (M43 B4).
+- **A follower's extent install** writes under a temporary name without the store's lock, then renames it in under
+  the lock; the open removes a crash's leftovers (M42 B3).
+- **M42 B4 was real:** a follower swept a long copy's pushed extent after 10 minutes. It now spares one installed
+  from a peer for 35 minutes, and a test fails without the fix.
+- **Large peer bodies** are copied on the blocking pool.
+- **Small items:**
+  - a snapshot install opens quietly (M43 B5);
+  - the drain's seconds come from `STOP_DRAIN_MS` (B6).
+- **The missing tests:**
+  - the open's throttle;
+  - a forced drain (`stop_smoke.sh`);
+  - the TLS stop;
+  - a node without S3 servers stopping;
+  - Raft at 30 ticks;
+  - an extent install against a snapshot's.
+- **Checked:**
+  - 596 tests;
+  - the stop (28), TLS, cluster (6), cluster stream (15) and short-answer smokes;
+  - the load check.
+  - Once, under a load average of 46, the stop smoke's 512 MiB PUT outlasted the 20 s drain and was refused, as
+    designed.
+- **Left:** slice 1 (G45), being built in CeeSafe.
