@@ -57,7 +57,8 @@ fn copyHeadOf(
 }
 
 /// The id a copy into `key` writes, drawn before it runs so that an early 200 carries it (ADR-0157 §1): the bucket's
-/// versioning as it is now decides, as for a PUT already under way. Memory only, under the store's lock.
+/// versioning as it is now decides; the commit writes it only while versioning is still Enabled (`versionIdOf`). Memory
+/// only, under the store's lock.
 async fn drawVersionId(app: borrow S3App, bucket: StringView, key: StringView) -> Result<[u8; 16], S3Fail> {
     var guard = await lockStore(app)?;
     return match (guard.data().versionIdFor(bucket.bytes(), key.bytes())) {
@@ -88,10 +89,7 @@ async fn keepCopyAlive<T>(
     if ((await Timer.sleep(afterMs)).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
     // Each write inside the gate (ADR-0157 §2): the copy, ended, waits for it rather than cancel it mid-flush.
     if (gate.startWrite()) {
-        applyCopyHead(exchange, head)?;
-        exchange.setStatus(Status.ok());
-        exchange.header("content-type", "application/xml".bytes())?;
-        let sent = await writeAndFlush(exchange, XML_DECLARATION.bytes());
+        let sent = await startAnswer(exchange, head);
         gate.endWrite();
         sent?;
     }
@@ -103,6 +101,14 @@ async fn keepCopyAlive<T>(
         sent?;
     }
     return Err(S3Fail.Code(S3Code.InternalError));
+}
+
+/// The early 200: its head's fields, then the XML declaration, flushed.
+async fn startAnswer(exchange: borrow mut Exchange, head: borrow CopyHead) -> Result<void, S3Fail> {
+    applyCopyHead(exchange, head)?;
+    exchange.setStatus(Status.ok());
+    exchange.header("content-type", "application/xml".bytes())?;
+    return await writeAndFlush(exchange, XML_DECLARATION.bytes());
 }
 
 async fn writeAndFlush(exchange: borrow mut Exchange, bytes: Slice<u8>) -> Result<void, S3Fail> {
@@ -218,6 +224,11 @@ async fn answerCopyPlan(
         customer = sseCustomerKeyOf(req, false)?;
         {
             var guard = await lockStore(app)?;
+            // The request's own upload, before anything of it is told (the M46 exit review's N3).
+            match (guard.data().findUpload(req.bucket.view(), req.key.view(), uploadId)) {
+                Ok() => {}
+                Err(e) => { return Err(storeFail(e, req.key.length)); }
+            }
             envelope = guard.data().uploadEnvelope(uploadId)?;
         }
         checkPartFields(req, envelope.view())?;

@@ -63,6 +63,8 @@ What the code shows today:
    - **The version id is drawn at the copy's start,** under the store's lock (`versionIdFor`, as now), and the
      commit uses that id.
      - A copy takes the bucket's versioning as it was when the copy began, as a PUT already under way does.
+       (Corrected by the exit review's I1: a PUT decides its id at its commit. As built, the commit writes the drawn
+       id only while versioning is still Enabled, and draws again otherwise.)
      - If, by the commit, another version of the key holds the id (16 random bytes, so in practice never), the
        commit fails with a 500 rather than answering an id it did not write.
    - **On a cluster,** the prepare's answer carries those headers and the shard's request id. The commit writes the
@@ -240,3 +242,13 @@ What the code shows today:
      - **A sweep forced between a commit and its persist (M40):** the store's part is unit-tested (M40); the rest is
        timing.
      - **A push slower than five minutes (M40):** it needs a slowed clock the tools do not have.
+6. **Slice 5, the exit review** (`docs/m46-exit-review.md`): 1 important finding, 3 minor and 3 nits.
+   - **I1, fixed:** a null id drawn before versioning was enabled replaced the key's null version at the commit. A
+     drawn id is now written only while versioning is still Enabled.
+   - **M1, fixed:** a prepare's reservation leaked on failures before it was listed.
+   - **N1 and N3, fixed.**
+   - **Kept, with their reasons:**
+     - **M2:** an older leader in a rolling upgrade writes its own id.
+     - **M3:** a versioned source written between the plan and the prepare answers 503, for the client to try
+       again, rather than a head naming a version that was not copied.
+     - **N2:** the drop pass's `leads` read at a change of leader.

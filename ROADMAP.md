@@ -7580,3 +7580,21 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   4. the tests not written;
   5. the exit review.
 - **For the owner:** the defaults, or changes to them.
+
+### 3 Dec 2026: M46 built: a long copy's answer whole, and the recorded items of M38 to M41 (ADR-0157)
+
+- **Slices 1a and 1b** (`b6ecda9`, `643ef7f`): a long copy's early 200 carries its version id, its source's version
+  and its encryption.
+  - On `serve`, the id is drawn before the copy.
+  - On a cluster, a plan step decides the head before the copy.
+  - No encryption field on an error within the time, and a request id in a late `<Error>`.
+- **Slice 2** (`ea35c75`): `KeepAliveGate`, so a keep-alive's write is never cancelled mid-flush.
+- **Slice 3** (`f2fc8fd`):
+  - prepared copies reserve their space, and are dropped when expired or when leadership is lost;
+  - an old leader's whole answer is bounded overall.
+- **Slice 4** (`9a22cdd`): the tests not written, with `s3_raw.py copy-during`. They found a part of an aborted upload
+  answering `InvalidPart` instead of `NoSuchUpload`, now fixed.
+- **Slice 5:** the exit review (`docs/m46-exit-review.md`). I1 is fixed: a copy's null id no longer replaces the null
+  version once versioning is turned on. M1, N1 and N3 are fixed too; M2, M3 and N2 are kept with their reasons.
+- **The checks:** 604 tests, and every smoke passes.
+- **For the owner:** accept ADR-0157 and close M46.

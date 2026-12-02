@@ -115,6 +115,31 @@ struct PreparedCopy {
     reserved: u64;
 }
 
+/// What a prepared copy keeps besides what it copied: made before it is kept, so a failure here lets its reservation
+/// and extents go (the M46 exit review's M1).
+struct PreparedParts {
+    bucket: Vector<u8>;
+    key: Vector<u8>;
+    extents: Vector<u64>;
+    extras: Vector<u8>;
+}
+
+fn preparedParts(
+    req: borrow S3Request,
+    finished: borrow FinishedObject,
+    algorithm: ChecksumAlgorithm,
+    checksum: Slice<u8>,
+) -> Result<PreparedParts, S3Fail> {
+    var extras = Vector<u8>.create();
+    singlePartExtras(algorithm, checksum, mut extras)?;
+    return Ok(PreparedParts {
+        bucket: copyBytes(req.bucket.bytes())?,
+        key: copyBytes(req.key.bytes())?,
+        extents: extentIdsOf(finished)?,
+        extras: extras,
+    });
+}
+
 /// The extents a finished object is in; none for an inline one.
 fn extentIdsOf(finished: borrow FinishedObject) -> Result<Vector<u64>, AllocError> {
     var out = Vector<u64>.create();
@@ -226,29 +251,38 @@ async fn dropPrepared(
 /// first, their extents let go.
 async fn keepPrepared(app: borrow S3App, p: PreparedCopy, exchange: borrow mut Exchange) -> Result<void, S3Fail> {
     var kept = p;
-    var raw = [0u8; 16];
-    if (Random.fill(mut raw[..]).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
     var token = Vector<u8>.create();
-    appendHexBytes(mut token, raw[..])?;
-    kept.token = copyBytes(token.view())?;
-    kept.madeMillis = monotonicMillis();
     var ids = Vector<u8>.create();
-    for (i in 0..kept.extents.length) {
-        if (i > 0) { ids.push(',')?; }
-        var one = [0u8; 8];
-        one[..].writeBE(0, kept.extents[i]);
-        appendHexBytes(mut ids, one[..])?;
+    var held = Vector<u64>.create();
+    // Until it is listed, a failure lets its reservation and extents go (the M46 exit review's M1).
+    let made = tokenAndIds(mut kept, mut token, mut ids);
+    let copied = held.extend(kept.extents.view());
+    if (made.isErr() || copied.isErr()) {
+        let _ = await unspareCopyExtents(app, kept.extents.view(), kept.reserved);
+        return Err(S3Fail.Code(S3Code.InternalError));
     }
+    let heldBytes = kept.reserved;
     var expired = Vector<u64>.create();
     var reserved: u64 = 0;
+    var listed = false;
     {
-        var guard = match (await app.prepared.get().lock()) {
-            Ok(g) => g,
-            Err(_) => { return Err(S3Fail.Code(S3Code.InternalError)); }
-        };
-        let list = guard.data();
-        expired = takeExpired(list, kept.madeMillis, false, mut reserved)?;
-        list.push(kept)?;
+        match (await app.prepared.get().lock()) {
+            Ok(g) => {
+                var guard = g;
+                let list = guard.data();
+                match (takeExpired(list, kept.madeMillis, false, mut reserved)) {
+                    Ok(e) => { expired = e; }
+                    Err(_) => {}
+                }
+                listed = list.push(kept).isOk();
+            }
+            Err(_) => {}
+        }
+    }
+    if (!listed) {
+        let _ = await unspareCopyExtents(app, held.view(), heldBytes);
+        let _ = await unspareCopyExtents(app, expired.view(), reserved);
+        return Err(S3Fail.Code(S3Code.InternalError));
     }
     await unspareCopyExtents(app, expired.view(), reserved)?;
     exchange.header(COPY_TOKEN_FIELD, token.view())?;
@@ -347,4 +381,24 @@ async fn commitPreparedPart(
     if (p.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", p.sourceVersionId)?; }
     if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), null)?; }
     return await sendCopyResult(exchange, "CopyPartResult", borrow md5, false, p.extras.view());
+}
+
+/// A prepared copy's token, made now, and its extents' ids for its answer.
+fn tokenAndIds(
+    kept: borrow mut PreparedCopy,
+    token: borrow mut Vector<u8>,
+    ids: borrow mut Vector<u8>,
+) -> Result<void, S3Fail> {
+    var raw = [0u8; 16];
+    if (Random.fill(mut raw[..]).isErr()) { return Err(S3Fail.Code(S3Code.InternalError)); }
+    appendHexBytes(token, raw[..])?;
+    kept.token = copyBytes(token.view())?;
+    kept.madeMillis = monotonicMillis();
+    for (i in 0..kept.extents.length) {
+        if (i > 0) { ids.push(',')?; }
+        var one = [0u8; 8];
+        one[..].writeBE(0, kept.extents[i]);
+        appendHexBytes(ids, one[..])?;
+    }
+    return Ok();
 }
