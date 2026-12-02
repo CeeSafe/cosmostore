@@ -90,7 +90,20 @@ The items, with what the code shows today:
 
 ## As built
 
-1. **Slice 2, the cluster's items:**
+1. **Slice 1, G45: a drain refuses new connections at once.**
+   - **CeeSafe 0.95.46** (ADR 0297, accepted by the owner): `AsyncTcpListener.stopAccepting()` closes the listening
+     socket through a shared borrow. A waiting `accept` wakes with `Closed`, and later ones fail at once.
+     - It was released through CeeSafe's `release.yml`, on the tag `v0.95.46`, 2 Dec 2026. The version is 0.95.46
+       rather than this ADR's 0.95.42, since other releases came first.
+     - Windows, the interpreter, CosmoOS and freestanding builds answer `Unsupported`, and the drain goes on as before.
+   - **CeeSafe.Web `b14efab`** (Web ADR 0028, accepted by the owner): `Incoming.stop()`, which `ConnectionServer.run`
+     calls as the drain starts. `Listener` stops accepting; `MockIncoming` closes its queue.
+   - **CosmoStore:**
+     - `ceesafe.toml` requires 0.95.46;
+     - CI installs v0.95.46 and builds against Web `b14efab`;
+     - `tools/stop_smoke.sh` checks that a connection made during the drain is refused within 1 s (curl's exit 7).
+     - The old build fails that check (curl's exit 28, a timeout); the new one passes it.
+2. **Slice 2, the cluster's items:**
    - **M43 B4:** `stopEndsAt` on the node is set when a stop's drain begins (its start and `STOP_DRAIN_MS`). Every
      failover wait (`frontWaitOver`: the leader's 8 s, the commit's 10 s, a claim's) ends 2 s before it and answers
      its 503, as a wait that times out does. A test holds the timing (`waitOverAt`).
@@ -108,7 +121,7 @@ The items, with what the code shows today:
      without it.
    - **`BytesBody.of`:** CeeSafe.Web's body has no owned constructor, so the copy of a body of 256 KiB or more runs on
      the blocking pool (`peerBody`): an extent push, a Raft batch, a rebalance's move.
-2. **Slice 3, the small items and the tests:**
+3. **Slice 3, the small items and the tests:**
    - **M43 B5:** a snapshot install opens its store quietly.
    - **M43 B6:** the stopping and cut-off lines take their seconds from `STOP_DRAIN_MS` (a test).
    - **M43 B8's tests:**

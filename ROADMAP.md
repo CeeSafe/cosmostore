@@ -7510,3 +7510,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   multi-worker test.
 - **The owner:** "I accept CeeSafe ADR 0297 and Web ADR 0028. Go ahead": release CeeSafe 0.95.46, push CeeSafe.Web,
   then move CosmoStore's pins.
+
+### 2 Dec 2026: M45 slice 1 done: CeeSafe 0.95.46 released, CeeSafe.Web b14efab, CosmoStore on both (G45 fixed)
+
+- **CeeSafe 0.95.46**, released through its `release.yml` (the tag `v0.95.46`), as the owner asked. It holds ADR 0297's
+  `AsyncTcpListener.stopAccepting`.
+- **CeeSafe.Web's main** is `b14efab`: ADR 0028's `Incoming.stop()`, called as the drain starts, and its API page.
+- **CosmoStore:**
+  - the floor is now 0.95.46, and CI's `CEESAFE_VERSION` and `CEESAFE_WEB_REF` moved together;
+  - `stop_smoke.sh` checks that a connection made during the drain is refused within 1 s. The old build times out
+    there; the new one is refused at once.
+  - `check`, `fmt --check`, 596 tests and the smokes pass: S3, TLS, cluster, cluster stream, stop (28) and the
+    short-answer check.
+- **G45 is fixed** in `CEESAFE_GAPS.md`. G46's row, fixed in 0.95.40, is added beside it.
+- **Next:** M45's exit review (slice 4).

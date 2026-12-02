@@ -53,6 +53,8 @@ boilerplate; **P2** ergonomics.
 | G42 | P3 | language/runtime | A value with a wiping `drop` leaves its bytes behind when moved, and a growing vector frees its old buffer unwiped **Fixed in CeeSafe 0.87.0** (ADR 0197: `SecretHeap`, which wipes every block it frees or outgrows; `--scan-freed`) |
 | G43 | P2 | runtime/C backend | The C compiler deletes a wiping `drop` (or any zeroing loop) of a value on the stack at `-O2`: a local `Aes256Gcm`'s schedule, and CosmoStore's own key wipes, may not be wiped at all **Fixed for lib/std in CeeSafe 0.85.1** (ADR 0197 §2.1: `ceesafe_wipe`); `Secret.wipe` is in 0.87.0 (ADR 0197 §2.2), and CosmoStore's 34 zeroing loops use it |
 | G44 | P3 | lib/std/compress | `Deflate.decompress` refuses bytes after the stream's end, as ADR 0196 decides, with no whole-buffer form that says how much input it used: Python's Avro writer leaves 3 bytes of zlib's Adler-32 after each block, so CosmoStore steps an `Inflater` to read PyIceberg's files |
+| G45 | P3 | CeeSafe.Web | A server's drain keeps its listener open, so new connections hang in the backlog rather than being refused **Fixed in CeeSafe 0.95.46** (ADR 0297: `AsyncTcpListener.stopAccepting`) **and CeeSafe.Web `b14efab`** (Web ADR 0028: `Incoming.stop()`, called when the drain starts); CosmoStore requires both since 2 Dec 2026 (ADR-0155 slice 1) |
+| G46 | P1 | lib/std | `Directory.list` sorts its names with an insertion sort, quadratic: 158 s for 277k names, the open's orphan sweep **Fixed in CeeSafe 0.95.40** (an O(n log n) sort); CosmoStore requires it since 1 Dec 2026 (ADR-0151 slice 3) |
 
 ## Status (2026-11-06)
 
@@ -796,6 +798,11 @@ served", passes only through its timeout).
 **Suggested.** Close the listener when the drain starts: for example, `run` takes `Incoming` with a `close()` that
 the drain's waiter calls. CeeSafe ADR 0126's `shutdown()` is for a blocking `TcpListener`; the async listener
 CeeSafe.Web uses has nothing like it, so the fix may need lib/std as well.
+
+**Fixed** in CeeSafe 0.95.46 (ADR 0297, `AsyncTcpListener.stopAccepting`) and CeeSafe.Web `b14efab` (Web ADR 0028:
+`Incoming.stop()`, which `ConnectionServer.run` calls when the drain starts). `tools/stop_smoke.sh` now checks that a
+connection made during the drain is refused at once (curl's exit 7 within 1 s). CosmoStore requires both since 2 Dec
+2026 (ADR-0155 slice 1).
 
 ### G46: `Directory.list` sorts its names with an insertion sort, quadratic: 158 s for 277k names (P1, lib/std)
 

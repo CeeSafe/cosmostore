@@ -83,7 +83,10 @@ termAt=$(now)
 since=$(date +%s)
 kill -TERM "$server"
 sleep 0.3
-check "a new request during the drain is not served" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/" 2> /dev/null)" 000
+# The drain closes the listener (G45, ADR-0155 slice 1): a new connection is refused at once, not left to time out.
+# curl exits 7 when the connection is refused, 28 when it times out.
+curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$port/" 2> /dev/null
+check "a new connection during the drain is refused at once" "$?" 7
 waitExit
 wait "$putter"
 check "SIGTERM: exit 0" "$code" 0
