@@ -7729,3 +7729,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The recommendation is A:** hanan (92 GB, 1.1 M versions of ZATCA's invoices) and binfadel (15 GB) have no backup
   of any kind, and a copy of a running store's files is not one.
 - **For the owner:** which item is M48.
+
+### 3 Dec 2026: M48 started (the owner's choice, A): ADR-0161 proposed, backups of a running server
+
+- **The owner:** "A.".
+- **The defaults:**
+  - a backup is the latest checkpoint, the segments before it and the extents it names, as hard links on the
+    store's volume, taken by `serve` while it writes (a hold keeps extents and segments from removal meanwhile);
+  - `POST /_cosmostore/backup`, for the credentials file's first key, one at a time, 2 kept;
+  - `deploy/backup.sh` sends each day's backup to the other box with `rsync -aH --link-dest`, as a `cosmobackup` user
+    limited by `rrsync`, keeping 7 daily and 4 weekly copies;
+  - `cosmostore restore`, and a restore drill on each box;
+  - `node` refused for now.
+- **For the owner:** the defaults, or changes to them.
