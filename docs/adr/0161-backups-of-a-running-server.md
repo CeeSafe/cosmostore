@@ -1,7 +1,7 @@
 # ADR-0161: backups of a running server (M48)
 
-**Status:** proposed, 3 Dec 2026; its defaults taken by the owner ("Go ahead with these defaults."). M48 is ADR-0160's
-item A (the owner: "A.").
+**Status:** accepted, 3 Dec 2026 (the owner: "Yes, I accept ADR-0161 and close M48"). Proposed 3 Dec 2026; its
+defaults taken by the owner ("Go ahead with these defaults."). M48 is ADR-0160's item A (the owner: "A.").
 
 ## Context
 

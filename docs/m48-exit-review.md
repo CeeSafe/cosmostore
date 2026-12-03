@@ -1,5 +1,7 @@
 # M48 exit review: backups of a running server (3 Dec 2026)
 
+**M48 closed, 3 Dec 2026** (the owner: "Yes, I accept ADR-0161 and close M48"), with ADR-0161 accepted.
+
 **M48's exit (ADR-0161):**
 - **`serve --backup-dir` takes a backup without stopping:** hard links to its checkpoint, the segments before it and
   the extents it names, under a hold that keeps them from removal. A backup is complete once its `BACKUP` is whole.

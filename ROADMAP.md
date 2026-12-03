@@ -7826,3 +7826,19 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     from hanan this afternoon. These are disk reads, not the release.
 - **Backups of the compose files:** `docker-compose.yml.bak-20261203-cosmostore-0.2.0`.
 - **For the owner:** accept ADR-0161 and close M48.
+
+### 3 Dec 2026: M48 closed (ADR-0161 accepted)
+
+- **The owner:** "Yes, I accept ADR-0161 and close M48".
+- **Delivered:**
+  - backups of a running `serve`, as hard links under a hold, complete once `BACKUP` is whole;
+  - `POST /_cosmostore/backup` and `GET /_cosmostore/backups`, for the first key;
+  - `cosmostore restore`, which checks a backup and the store it makes;
+  - `deploy/backup.sh` and its timer: each box's backup sent each night to the other with `rsync --link-dest`, as
+    `cosmobackup` limited by rrsync, keeping 7 daily and 4 weekly copies there;
+  - the exit review's 2 important and 7 minor findings fixed.
+- **Production:**
+  - both boxes run `v0.2.1`, back up at 02:30 box time, and keep each other's copies;
+  - both restore drills passed (50 of 50 sampled invoice PDFs byte for byte).
+- **Next:** the owner's choice of M49.
+
