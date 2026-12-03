@@ -144,3 +144,18 @@ item A (the owner: "A.").
     - the perf gate's base clones CeeSafe.Web only when its own `ci.yml` still names a `CEESAFE_WEB_REF`;
     - the mixed-version job's old node (`c9d2f0b`) is unchanged, with its own pins.
   - README's build steps and AGENTS.md's toolchain notes say so.
+- **Slice 2:**
+  - **`deploy/build.sh`:**
+    - it refuses a ceesafec other than `pins.env`'s, a dirty tree and a `[patch]`;
+    - it emits the C twice from `git archive HEAD` and compares the two digests;
+    - it packs `out/release/cosmostore-<version>-<commit>.tar.gz` with `c/`, the Dockerfile and `BUILD`. `BUILD`
+      holds the version, the commit, ceesafec's version, CeeSafe.Web's commit (from the lock) and the C's SHA-256.
+  - **`deploy/linkmanifest.py`** copies web_tls's shim into `c/c/` and writes `compile.sh`. It refuses a package C
+    file that needs its checkout's directories, since the release has no place for one yet.
+  - **`deploy/Dockerfile`:** `builder`, `runtime`, `check` (bash, Python, curl, lsof, iproute2 and the AWS CLI v2),
+    then the runtime as the last stage, the one published.
+  - **Checked here:**
+    - two emits gave one digest (`7930673…`, 2 min 53 s for both);
+    - `compile.sh` built the release with clang and Homebrew's OpenSSL, and `cosmostore version` answered.
+  - **Docker is not on this machine,** so the image's stages are first built and checked by slice 3's manual run, on
+    GitHub's Linux runner.
