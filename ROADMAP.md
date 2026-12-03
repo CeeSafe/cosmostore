@@ -7634,3 +7634,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The recommendation is A:** every deploy so far was built by hand from inputs nothing pins, two boxes build two
   images, and binfadel runs `fd27d80`, two milestones behind.
 - **For the owner:** which item is M47.
+
+### 3 Dec 2026: M47 started (the owner's choice, A): ADR-0159 proposed, a pinned, published release
+
+- **The owner:** "A.".
+- **The defaults:**
+  - CeeSafe.Web pinned by commit (git dependencies), with a `[patch]` for lockstep work;
+  - the compiler's floor kept, the release pinned exactly in `deploy/pins.env`;
+  - version 0.1.0, with a `cosmostore version` command;
+  - `deploy/build.sh` and a Dockerfile adapted from cee-proxy's;
+  - `ghcr.io/ceesafe/cosmostore` published on a `v*` tag, after the S3 and stop smokes pass on Linux against the
+    image's own binary;
+  - linux/amd64 only;
+  - the boxes moved one at a time with the owner's word, binfadel first.
+- **For the owner:** the defaults, or changes to them.
