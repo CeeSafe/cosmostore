@@ -7799,3 +7799,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The timers run daily at 02:30,** from 4 Dec 2026.
 - **Fixed on the way:** `backup.sh` read a backup's name with a pattern that took no hex letters (`af8f861`).
 - **Next:** slice 5, the exit review.
+
+### 3 Dec 2026: M48 slice 5: the exit review's fixes (ADR-0161)
+
+- **The review** (`docs/m48-exit-review.md`): 2 important, 8 minor, 7 nits.
+- **I1:** `backup.sh` used `--link-dest=../<name>`, which the boxes' rrsync refuses, so every run from tonight's on
+  would have failed. Fixed (`d7e74cb`), installed on both boxes with the owner's word, and proved by a second run
+  on each (6 s and 41 s, linked).
+- **I2:** retention could delete good copies after one failed check; it now lists once and stops on any error.
+- **M1 to M7** fixed in the binary, version 0.2.1:
+  - pruning errors, restore's trust of `BACKUP`, a partial restore left behind;
+  - pruning's order, and pruning under the sweeps;
+  - order by LSN, a stale snapshot;
+  - `--backup-dir`'s volume checked at start.
+- **The checks:** 617 tests; the six smokes; `backup_test.sh` 18, two through rrsync; two mutants caught.
+- **For the owner:** `v0.2.1` to the boxes (a deploy as today's), and ADR-0161's acceptance.

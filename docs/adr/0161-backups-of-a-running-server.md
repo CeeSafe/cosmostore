@@ -272,3 +272,17 @@ item A (the owner: "A.").
       serves them. That drill runs detached (`/root/cosmostore-backup/drill.sh`), since an SSH session dropped
       the first try.
   - **`cosmostore-backup.timer` is enabled on both:** daily at 02:30 box time, the first run on 4 Dec 2026.
+- **Slice 5, the exit review** (`docs/m48-exit-review.md`): 2 important findings, 8 minor and 7 nits.
+  - **I1, fixed:** `--link-dest=../<name>`, which rrsync refuses, would have failed every run from the second on.
+    It is now `/<name>`, tested through rrsync, installed on both boxes, and proved by a second run on each.
+  - **I2, fixed:** retention could remove good copies after one failed check. It now lists once, stops on an error,
+    and removes only what it saw.
+  - **M1 to M7, fixed** in the binary (0.2.1):
+    - a pruning error no longer fails a complete backup;
+    - restore takes only a store's own file names and requires its replay segment, and removes a target it failed
+      to finish;
+    - pruning removes `BACKUP` first, and the sweeps now prune;
+    - order by LSN;
+    - a stale snapshot is ended;
+    - `--backup-dir` is probed at start.
+  - **M8 kept** with its reason.

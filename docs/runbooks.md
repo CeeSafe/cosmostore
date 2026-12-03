@@ -418,13 +418,15 @@ smokes ran against; and every box names it by its version.
 ## Backups and restores
 
 `serve --backup-dir <dir> [--backup-keep <n>]` takes backups of the running store on request (ADR-0161). The
-directory must be on the store's volume, beside its directory, since a backup is hard links: `/data/cosmostore/backups`
+directory must be on the store's volume, beside its directory, since a backup is hard links (`serve` checks it at its
+start): `/data/cosmostore/backups`
 on both boxes.
 
 - **Taking one:** `cosmostore admin <endpoint> <credentials-file> backup`.
   - Only the credentials file's first key may; one backup runs at a time (a second is 409 OperationAborted).
-  - The server writes a checkpoint, then links that checkpoint, the journal segments before it, and the extents it
-    names into `<backup-dir>/<YYYYMMDD>T<HHMMSS>Z-<lsn>/`. Writes go on meanwhile; a write acknowledged before the
+  - The server writes a checkpoint (unless nothing was written since its last one, which it then uses), then links
+    that checkpoint, the journal segments before it, and the extents it names into
+    `<backup-dir>/<YYYYMMDD>T<HHMMSS>Z-<lsn>/`. Writes go on meanwhile; a write acknowledged before the
     backup began is in it, and none after its checkpoint.
   - It answers its name, files, bytes and extents when it is complete, and logs a line. On hanan it takes seconds,
     and writes no data but the checkpoint.
@@ -440,7 +442,7 @@ on both boxes.
   - `journalctl -u cosmostore-backup` shows each run's line, `FAILED` on a failure.
   - To restore from the other box's copy, run `cosmostore restore /data/cosmostore-copies/<box>/<name> <new-store-dir>`
     there, or copy it back first.
-- **Listing them:** `cosmostore admin <endpoint> <credentials-file> backups`. A backup is complete only once its
+- **Listing them:** `cosmostore admin <endpoint> <credentials-file> backups`, for the first key too. A backup is complete only once its
   `BACKUP` file is whole. A directory without one is a backup a crash or failure left part way; it is never listed,
   and the next backup removes it.
 - **Restoring:** `cosmostore restore <backup-dir>/<name> <new-store-dir>`.

@@ -162,7 +162,9 @@ struct BackupJob {
         sio(file.writeAt(text.bytes(), 0))?;
         sio(file.syncData())?;
         sio(Fs.syncDirectory(this.path.view()))?;
-        pruneBackups(this.root.view(), keep)?;
+        // The backup is complete: a failure to remove old ones is not its failure (the M48 exit review), and the next
+        // backup removes them.
+        let _ = pruneBackups(this.root.view(), keep);
         return Ok();
     }
 
@@ -193,7 +195,11 @@ fn listBackupNames(root: StringView) -> Result<Vector<String>, StoreError> {
         let n = names[i].view();
         if (isBackupName(n) && backupComplete(root, n)?) { out.push(textCopy(n)?)?; }
     }
-    out.viewMut().sortBy((a, b) => a.view().compare(b.view()));
+    // By LSN, then time: a clock that steps back does not make the newest backup look the oldest (the M48 exit review).
+    out.viewMut().sortBy((a, b) => {
+        let byLsn = a.view()[17..].compare(b.view()[17..]);
+        return if (byLsn != 0) byLsn else a.view()[0..16].compare(b.view()[0..16]);
+    });
     return Ok(out);
 }
 
@@ -223,15 +229,37 @@ fn isBackupName(n: StringView) -> bool {
     return b[8] == 'T' && b[15] == 'Z' && b[16] == '-';
 }
 
-/// Removes the oldest complete backups under `root` past the newest `keep`, then syncs `root`.
+/// Removes the oldest complete backups under `root` past the newest `keep`, then syncs `root`. Each one's `BACKUP`
+/// goes first, made durable by its directory's sync, so a crash part way leaves a backup that is no longer listed,
+/// never one that is listed without all its files (the M48 exit review).
 fn pruneBackups(root: StringView, keep: usize) -> Result<void, StoreError> {
     let names = listBackupNames(root)?;
     if (names.length <= keep) { return Ok(); }
     for (i in 0..names.length - keep) {
         let path = childOf(root, names[i].view())?;
+        let manifest = childOf(path.view(), BACKUP_MANIFEST)?;
+        sio(Fs.unlink(manifest.view()))?;
+        sio(Fs.syncDirectory(path.view()))?;
         removeBackupTree(path.view());
     }
     sio(Fs.syncDirectory(root))?;
+    return Ok();
+}
+
+/// Checks at `serve`'s start that `root` takes hard links to the store's files (ADR-0161 §1): a probe file in the
+/// store's directory, linked into `root`, then both removed. Fails if `root` is on another volume.
+fn probeBackupDir(storeDir: StringView, root: StringView) -> Result<void, StoreError> {
+    sio(Fs.ensureDirectory(root))?;
+    let probe = childOf(storeDir, ".backup-probe")?;
+    let linked = childOf(root, ".backup-probe")?;
+    let _ = Fs.unlink(linked.view());
+    let _ = Fs.unlink(probe.view());
+    let file = sio(DurableFile.createNew(probe.view()))?;
+    let _ = file;
+    let made = Fs.link(probe.view(), linked.view());
+    let _ = Fs.unlink(linked.view());
+    let _ = Fs.unlink(probe.view());
+    sio(made)?;
     return Ok();
 }
 
@@ -367,13 +395,23 @@ fn readBackupInfo(root: StringView, name: StringView) -> Result<BackupInfo?, Sto
         Some(t) => t,
         null => { return Ok(null); }
     };
+    var seenLsn = false;
+    var seenSegment = false;
     for (line in all.split("\n")) {
         if (line.startsWith("tool ")) {
             info.tool.append(line[5..])?;
         } else if (line.startsWith("lsn ")) {
-            info.lsn = line[4..].parseInt<u64>() ?? 0;
+            info.lsn = match (line[4..].parseInt<u64>()) {
+                Some(n) => n,
+                null => { return Ok(null); }
+            };
+            seenLsn = true;
         } else if (line.startsWith("segment ")) {
-            info.segment = line[8..].parseInt<u64>() ?? 0;
+            info.segment = match (line[8..].parseInt<u64>()) {
+                Some(n) => n,
+                null => { return Ok(null); }
+            };
+            seenSegment = true;
         } else if (line.startsWith("taken ")) {
             info.takenMillis = line[6..].parseInt<i64>() ?? 0;
         } else if (line.startsWith("extents ")) {
@@ -395,6 +433,7 @@ fn readBackupInfo(root: StringView, name: StringView) -> Result<BackupInfo?, Sto
             info.bytes += size;
         }
     }
+    if (!seenLsn || !seenSegment) { return Ok(null); }
     return Ok(Some(info));
 }
 
@@ -419,11 +458,21 @@ fn restoreBackup(root: StringView, name: StringView, target: StringView) -> Resu
     };
     match (Fs.exists(target)) {
         Ok(false) => {}
-        _ => { return Err(restoreMessage("the new store's directory exists already: ", target)); }
+        Ok(true) => { return Err(restoreMessage("the new store's directory exists already: ", target)); }
+        Err(_) => { return Err(restoreMessage("the new store's directory cannot be looked at: ", target)); }
     }
     let source = oomText(childOf(root, name))?;
     let sourceExtents = oomText(childOf(source.view(), "extents"))?;
-    // The checks, before anything is written.
+    // The checks, before anything is written. A backup may come from another box: its names are a store's own, or it
+    // is refused (the M48 exit review), and the segment replay starts in is one of its files, so it is copied.
+    let replayStart = oomText(segmentNameText(info.segment))?;
+    var listsReplayStart = info.lsn == 0;
+    for (i in 0..info.fileNames.length) {
+        let n = info.fileNames[i].view();
+        if (!isStoreFileName(n)) { return Err(restoreMessage("the backup lists a file that is no store's: ", n)); }
+        if (n == replayStart.view()) { listsReplayStart = true; }
+    }
+    if (!listsReplayStart) { return Err(restoreMessage("the backup does not list its replay segment: ", name)); }
     for (i in 0..info.fileNames.length) {
         let path = oomText(childOf(source.view(), info.fileNames[i].view()))?;
         let size = match (DurableFile.openRead(path.view())) {
@@ -441,8 +490,26 @@ fn restoreBackup(root: StringView, name: StringView, target: StringView) -> Resu
     if (extentNames.length as u64 != info.extents) {
         return Err(restoreMessage("the backup's extents are not as many as it says: ", name));
     }
+    for (i in 0..extentNames.length) {
+        if (extentIdFromName(extentNames[i].view()).isNull()) {
+            return Err(restoreMessage("the backup holds a file that is no extent: ", extentNames[i].view()));
+        }
+    }
     let made = Fs.ensureDirectory(target);
     if (made.isErr()) { return Err(restoreMessage("the new store's directory cannot be made: ", target)); }
+    // What a failure leaves is removed, so a retry finds no directory, and nobody serves half a store.
+    let restored = restoreInto(borrow info, source.view(), sourceExtents.view(), extentNames.view(), target);
+    if (restored.isErr()) { removeBackupTree(target); }
+    return restored;
+}
+
+fn restoreInto(
+    info: borrow BackupInfo,
+    source: StringView,
+    sourceExtents: StringView,
+    extentNames: Slice<String>,
+    target: StringView,
+) -> Result<RestoreReport, String> {
     let targetExtents = oomText(childOf(target, "extents"))?;
     if (Fs.ensureDirectory(targetExtents.view()).isErr()) {
         return Err(restoreMessage("the new store's extents directory cannot be made: ", target));
@@ -451,7 +518,7 @@ fn restoreBackup(root: StringView, name: StringView, target: StringView) -> Resu
     let replayStart = oomText(segmentNameText(info.segment))?;
     for (i in 0..info.fileNames.length) {
         let fileName = info.fileNames[i].view();
-        let from = oomText(childOf(source.view(), fileName))?;
+        let from = oomText(childOf(source, fileName))?;
         let to = oomText(childOf(target, fileName))?;
         let mayLink = fileName != replayStart.view();
         if (!placeFile(from.view(), to.view(), mayLink, mut report)) {
@@ -460,7 +527,7 @@ fn restoreBackup(root: StringView, name: StringView, target: StringView) -> Resu
         report.files += 1;
     }
     for (i in 0..extentNames.length) {
-        let from = oomText(childOf(sourceExtents.view(), extentNames[i].view()))?;
+        let from = oomText(childOf(sourceExtents, extentNames[i].view()))?;
         let to = oomText(childOf(targetExtents.view(), extentNames[i].view()))?;
         if (!placeFile(from.view(), to.view(), true, mut report)) {
             return Err(restoreMessage("an extent could not be restored: ", extentNames[i].view()));
@@ -497,6 +564,14 @@ fn copyWhole(from: StringView, to: StringView) -> Result<void, StoreError> {
     }
     sio(dst.syncData())?;
     return Ok();
+}
+
+/// `ckpt-<16 hex>.ck` or `seg-<16 hex>.cj`: the only files a backup lists.
+fn isStoreFileName(n: StringView) -> bool {
+    let hex16 = (s: StringView) => s.length == 16 && s.parseIntRadix<u64>(16).isSome();
+    if (n.length == 24 && n.startsWith("ckpt-") && n.endsWith(".ck")) { return hex16(n[5..21]); }
+    if (n.length == 23 && n.startsWith("seg-") && n.endsWith(".cj")) { return hex16(n[4..20]); }
+    return false;
 }
 
 fn segmentNameText(id: u64) -> Result<String, AllocError> {

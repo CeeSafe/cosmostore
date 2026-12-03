@@ -252,11 +252,13 @@ fn sweepBackup(name: StringView, mode: SweepMode) -> Result<void, TestFailure> {
     let root = backupPath(parent.view(), "backups");
     Fs.ensureDirectory(dir.view())!;
     let _ = backupBase(dir.view())!;
-    // Count the backup's I/O.
+    // Count the backup's I/O, pruning an older one as each round's does.
     {
         var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+        let _ = s.backup(root.view(), Clock.unixMillis() - 86400000, "test", 1)!;
+        s.putObject("bkt", "newer", "x/y", "n".bytes(), PutCondition.None)!;
         Faults.countOperations();
-        let _ = s.backup(root.view(), Clock.unixMillis(), "test", 2)!;
+        let _ = s.backup(root.view(), Clock.unixMillis(), "test", 1)!;
         Faults.disarm();
     }
     let points = Faults.seen();
@@ -269,6 +271,13 @@ fn sweepBackup(name: StringView, mode: SweepMode) -> Result<void, TestFailure> {
         Fs.ensureDirectory(parent.view())!;
         Fs.ensureDirectory(dir.view())!;
         let base = backupBase(dir.view())!;
+        // An older backup, which the faulted one, keeping one, removes once it is complete.
+        var older = String.create();
+        {
+            var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+            older.append(s.backup(root.view(), Clock.unixMillis() - 86400000, "test", 1)!.name.view())!;
+            s.putObject("bkt", "newer", "x/y", "n".bytes(), PutCondition.None)!;
+        }
         {
             var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
             if (n <= points) {
@@ -276,7 +285,7 @@ fn sweepBackup(name: StringView, mode: SweepMode) -> Result<void, TestFailure> {
             } else {
                 Faults.track();
             }
-            let _ = s.backup(root.view(), Clock.unixMillis(), "test", 2);
+            let _ = s.backup(root.view(), Clock.unixMillis(), "test", 1);
             Faults.disarm();
         }
         if (n <= points) { Check.equalU64(1, Faults.fired().min(1))?; }
@@ -288,11 +297,16 @@ fn sweepBackup(name: StringView, mode: SweepMode) -> Result<void, TestFailure> {
             let s = ObjectStore.open(dir.view(), faultStoreConfig())!;
             checkBase(borrow s, base)?;
         }
+        // The older one, the new one, or both: every one listed opens whole.
         let names = listBackupNames(root.view())!;
-        Check.isTrue(names.length <= 1, "at most the one backup")?;
-        if (n > points) { Check.equalU64(1, names.length as u64)?; } // a finished backup survives the crash
-        if (names.length == 1) {
-            let b = ObjectStore.open(backupPath(root.view(), names[0].view()).view(), faultStoreConfig())!;
+        Check.isTrue(names.length >= 1 && names.length <= 2, "the older backup, the new one, or both")?;
+        if (n > points) {
+            // A finished backup survives the crash, and the older one is gone.
+            Check.equalU64(1, names.length as u64)?;
+            Check.isFalse(names[0].view() == older.view(), "the new one is the one kept")?;
+        }
+        for (i in 0..names.length) {
+            let b = ObjectStore.open(backupPath(root.view(), names[i].view()).view(), faultStoreConfig())!;
             checkBase(borrow b, base)?;
         }
         // The next backup goes through, and removes what this one left part way.
@@ -317,3 +331,114 @@ fn backupFaultsTorn() -> Result<void, TestFailure> => sweepBackup("bfault-torn",
 
 @test
 fn backupFaultsCrash() -> Result<void, TestFailure> => sweepBackup("bfault-crash", SweepMode.Crash);
+
+@test
+fn aBackupWithALaterLsnIsNewerWhateverItsClockSays() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("backup-clock");
+    let root = backupRoot(dir.view());
+    let _ = backupBase(dir.view())!;
+    var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+    let first = s.backup(root.view(), 1764772200000, "test", 1)!;
+    s.putObject("bkt", "later", "x/y", "l".bytes(), PutCondition.None)!;
+    // The clock stepped back a day: the later LSN still makes it the newest, so it is the one kept.
+    let second = s.backup(root.view(), 1764685800000, "test", 1)!;
+    let names = listBackupNames(root.view())!;
+    Check.equalU64(1, names.length as u64)?;
+    Check.equalText(second.name.view(), names[0].view())?;
+    Check.isFalse(first.name.view() == names[0].view(), "the earlier LSN went")?;
+    removeTree(dir.view());
+    removeTree(root.view());
+    return Ok();
+}
+
+@test
+fn aRestoreRefusesABackupItCannotTrust() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("backup-trust");
+    let root = backupRoot(dir.view());
+    let _ = backupBase(dir.view())!;
+    var name = String.create();
+    {
+        var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+        name.append(s.backup(root.view(), Clock.unixMillis(), "test", 2)!.name.view())!;
+    }
+    let path = backupPath(root.view(), name.view());
+    let manifest = backupPath(path.view(), "BACKUP");
+    let good = readBackupManifest(manifest.view())!;
+    let target = backupPath(root.view(), "restored");
+    // Each doctored BACKUP is refused before anything is written.
+    let cases = [
+        "file ../../escape 64\n",
+        "file seg-zzzzzzzzzzzzzzzz.cj 64\n",
+    ];
+    for (c in 0..cases.length) {
+        var text = copyBytes(good.view())!;
+        let at = text.length - 4; // before "end\n"
+        var doctored = copyBytes(text.view()[0..at])!;
+        doctored.extend(cases[c].bytes())!;
+        doctored.extend("end\n".bytes())!;
+        rewrite(manifest.view(), doctored.view());
+        match (restoreBackup(root.view(), name.view(), target.view())) {
+            Ok(_) => { return Check.fail("a doctored BACKUP restored"); }
+            Err(_) => {}
+        }
+        Check.isTrue(File.kind(target.view())!.isNull(), "nothing written")?;
+    }
+    // Without its segment line.
+    var lines = String.create();
+    for (line in (StringView.fromUtf8(good.view()) ?? "").split("\n")) {
+        if (line.startsWith("segment ") || line.length == 0) { continue; }
+        lines.append(line)!;
+        lines.append("\n")!;
+    }
+    rewrite(manifest.view(), lines.bytes());
+    Check.isTrue(restoreBackup(root.view(), name.view(), target.view()).isErr(), "no segment line: refused")?;
+    // A listed file of another size: BACKUP says one byte more for the checkpoint. (The file itself is the store's
+    // own checkpoint, linked, so it is left as it is.)
+    var sized = String.create();
+    for (line in (StringView.fromUtf8(good.view()) ?? "").split("\n")) {
+        if (line.length == 0) { continue; }
+        if (line.startsWith("file ckpt-")) {
+            var cut = line.length;
+            while (cut > 0 && line.bytes()[cut - 1] != ' ') { cut -= 1; }
+            sized.append(line[0..cut])!;
+            sized.appendNumber(line[cut..].parseInt<u64>()! + 1)!;
+        } else {
+            sized.append(line)!;
+        }
+        sized.append("\n")!;
+    }
+    rewrite(manifest.view(), sized.bytes());
+    Check.isTrue(restoreBackup(root.view(), name.view(), target.view()).isErr(), "another size: refused")?;
+    Check.isTrue(File.kind(target.view())!.isNull(), "nothing written")?;
+    rewrite(manifest.view(), good.view());
+    Check.isTrue(restoreBackup(root.view(), name.view(), target.view()).isOk(), "the good one restores")?;
+    removeTree(target.view());
+    let missing = backupPath(path.view(), "extents");
+    let extents = Directory.list(missing.view())!;
+    Fs.unlink(backupPath(missing.view(), extents[0].view()).view())!;
+    Check.isTrue(restoreBackup(root.view(), name.view(), target.view()).isErr(), "an extent missing: refused")?;
+    Check.isTrue(File.kind(target.view())!.isNull(), "nothing written")?;
+    removeTree(dir.view());
+    removeTree(root.view());
+    return Ok();
+}
+
+fn rewrite(path: StringView, bytes: Slice<u8>) {
+    Fs.unlink(path)!;
+    let f = DurableFile.createNew(path)!;
+    f.writeAt(bytes, 0)!;
+}
+
+@test
+fn theBackupDirectoryIsProbedForLinks() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("backup-probe");
+    let root = backupRoot(dir.view());
+    probeBackupDir(dir.view(), root.view())!;
+    Check.isTrue(File.kind(backupPath(dir.view(), ".backup-probe").view())!.isNull(), "the probe is gone")?;
+    Check.isTrue(File.kind(backupPath(root.view(), ".backup-probe").view())!.isNull(), "and its link")?;
+    // A directory that cannot be made fails it.
+    Check.isTrue(probeBackupDir(dir.view(), "/nonexistent-parent-of-cosmostore/backups").isErr(), "no directory")?;
+    removeTree(dir.view());
+    removeTree(root.view());
+    return Ok();
+}
