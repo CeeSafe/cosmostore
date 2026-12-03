@@ -1,6 +1,7 @@
 # ADR-0162: M49 proposed
 
-**Status:** proposed, 3 Dec 2026, after M48 was closed (the owner: "Go ahead with M49").
+**Status:** decided, 3 Dec 2026: M49 is A, by mail only and ready for NATS later (the owner: "A with mail only, ready
+for NATS later."), designed in ADR-0163. Proposed the same day, after M48 was closed (the owner: "Go ahead with M49").
 
 ## Context
 

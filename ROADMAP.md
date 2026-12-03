@@ -7854,3 +7854,19 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The recommendation is A:** a failed backup, a box that stopped sending, a filling volume or a failed journal is
   today a journal line no one reads.
 - **For the owner:** which item is M49.
+
+### 3 Dec 2026: M49 started (the owner's choice, A): ADR-0163 proposed, alerts by mail, ready for NATS later
+
+- **The owner:** "A with mail only, ready for NATS later. Our mailserver has transactional email feature so send mail
+  transactionally."
+- **nats-ceesafe** (its session's answer): not for these boxes yet (no lame duck, limits, soak or security review,
+  no release). The checks' results are shaped as NATS messages for later.
+- **The defaults:**
+  - `deploy/health.sh` every 15 minutes on each box;
+  - its checks: the server, the journal, the last backup and its run, the copy received from the peer (under 26 h),
+    15 % free on `/data`, and the bad log lines;
+  - a mail on each change and every 24 h while failing, through the mail server's transactional API (From
+    `cosmostore-alerts@murshisoft.com`);
+  - a weekly summary on Mondays;
+  - the stats gain `journalFailed` and `lastBackup` (`v0.3.0`).
+- **For the owner:** the address to mail, and the defaults or changes to them.
