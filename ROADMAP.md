@@ -7842,3 +7842,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - both restore drills passed (50 of 50 sampled invoice PDFs byte for byte).
 - **Next:** the owner's choice of M49.
 
+
+### 3 Dec 2026: M49 proposed: ADR-0162, the recommendation being told when production is wrong
+
+- **The owner:** "Go ahead with M49".
+- **The options:**
+  - A: checks on each box, mailed to the owner when one fails and when it clears, plus a weekly all-well;
+  - B: `ExistingObjectReplication`;
+  - C: Iceberg v3's remaining parts;
+  - D: a Glue Data Catalog.
+- **The recommendation is A:** a failed backup, a box that stopped sending, a filling volume or a failed journal is
+  today a journal line no one reads.
+- **For the owner:** which item is M49.
