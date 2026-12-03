@@ -7717,3 +7717,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Production:** binfadel and hanan run `ghcr.io/ceesafe/cosmostore:0.1.0`. A deploy is now a tag, then the image's
   tag in the box's compose file (`docs/runbooks.md`, "Releases and deploys").
 - **Next:** the owner's choice of M48.
+
+### 3 Dec 2026: M48 proposed: ADR-0160, the recommendation backups of a running server
+
+- **The owner:** "Go ahead with M48".
+- **The options:**
+  - A: backups of a running `serve`, taken without stopping it, restored and checked, and each box's kept on the
+    other box;
+  - B: Iceberg v3's remaining parts;
+  - C: a Glue Data Catalog.
+- **The recommendation is A:** hanan (92 GB, 1.1 M versions of ZATCA's invoices) and binfadel (15 GB) have no backup
+  of any kind, and a copy of a running store's files is not one.
+- **For the owner:** which item is M48.
