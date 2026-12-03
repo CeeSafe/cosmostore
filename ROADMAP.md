@@ -7622,3 +7622,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Since 05:55:52Z:** healthy in 8 s; the store opened in 2.84 s, its journal replaying 0 records after the old
   server's stop. HEAD 300/300 and GET 50/50 answered 200, an invoice link through `s3.hanan` answered 200, and ZATCA
   logged no storage error.
+
+### 3 Dec 2026: M47 proposed: ADR-0158, the recommendation a pinned, published release
+
+- **The owner:** "Go ahead with M47".
+- **The options:**
+  - A: a pinned, published release, as cee-proxy's `deploy/build.sh` and Docker workflow: an image built once by CI
+    from a tag, that hanan and binfadel run by its tag;
+  - B: Iceberg v3's remaining parts;
+  - C: a Glue Data Catalog.
+- **The recommendation is A:** every deploy so far was built by hand from inputs nothing pins, two boxes build two
+  images, and binfadel runs `fd27d80`, two milestones behind.
+- **For the owner:** which item is M47.
