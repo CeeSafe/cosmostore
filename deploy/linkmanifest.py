@@ -8,8 +8,8 @@ is compiled with (`-I<dir>`), and then the link's own (`-L`, `-l`). Its paths ar
 checkout of CeeSafe.Web, and the system's OpenSSL. cosmostore's one such file is web_tls's shim, which needs no
 directory of its checkout: it is copied to `c/` beside the generated C, as ceesafec does itself on Linux.
 A file that needed its checkout's directories (as cee-proxy's vendored QUIC libraries do) is refused: this release
-has no place for them yet. `compile.sh` is written, and the manifest removed, so the release is the same on every
-machine.
+has no place for them yet. `compile.sh` is written, and the manifest removed, so nothing in the release depends on
+this machine's paths. (The generated C is still the host platform's: see build.sh.)
 """
 import os, pathlib, shutil, sys
 

@@ -384,17 +384,23 @@ A browser needs the bucket's CORS rules to allow the page's origin, the method a
 
 ## Releases and deploys
 
-A release is a tag (ADR-0159). The image is built once, by CI, from pinned inputs, and named by its version on
-every box.
+A release is a tag (ADR-0159). The image is built once, by CI, from pinned inputs; the image pushed is the one its
+smokes ran against; and every box names it by its version.
 
 - **Releasing:**
   1. move `version` in `ceesafe.toml` and `VERSION` in `src/main.cee` together; CI checks they agree;
-  2. once CI is green on that commit, tag it `v<version>` and push the tag;
+  2. once CI is green on that commit, tag it `v<version>` and push the tag (the release refuses a commit without a
+     successful CI run);
   3. `.github/workflows/release.yml` runs `deploy/build.sh`: the C emitted twice and compared, with ceesafec exactly
      as `deploy/pins.env` pins it and CeeSafe.Web at `ceesafe.toml`'s commit;
-  4. it compiles the C, runs `cosmostore version`, the S3 smoke and the stop smoke against the image's binary on
-     Linux, and only then publishes `ghcr.io/ceesafe/cosmostore:<version>` and `latest` (public: no login to pull).
-  - A manual run of the workflow (Actions, "release", "Run workflow") builds and checks without publishing.
+  4. it compiles the C and builds the runtime image once. It runs `cosmostore version`, the S3 smoke and the stop
+     smoke against that image's binary on Linux (`deploy/Dockerfile.check` adds their tools on top of it). Only then
+     does it push that same image as `ghcr.io/ceesafe/cosmostore:<version>`, and as `latest` unless the version is a
+     prerelease. The image is public: no login is needed to pull it.
+  - A manual run of the workflow (Actions, "release", "Run workflow"), on any branch or tag, builds and checks
+    without publishing.
+  - The release's `c-sha256` is of the C as emitted on Linux x64. The same commit emitted on a Mac gives another,
+    since the C is the host platform's.
 - **What an image is:** `docker run --rm ghcr.io/ceesafe/cosmostore:<version>` prints its version, and
   `/usr/share/cosmostore/BUILD` in it names the commit, ceesafec's version, CeeSafe.Web's commit and the C's SHA-256.
 - **Deploying to a box** (hanan, binfadel: cosmostore is a service of `/data/cee-proxy/docker-compose.yml`):

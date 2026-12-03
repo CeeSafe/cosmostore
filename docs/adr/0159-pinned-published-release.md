@@ -196,3 +196,16 @@ item A (the owner: "A.").
     says otherwise.
   - **`docs/runbooks.md`** gains "Releases and deploys". Its cluster section no longer says a long copy's early 200
     lacks `x-amz-version-id` (stale since M46).
+- **Slice 5, the exit review** (`docs/m47-exit-review.md`): no important finding; 7 minor findings, all fixed.
+  - **The image pushed is now the one checked** (M1): the runtime is built once. `deploy/Dockerfile.check` adds the
+    smokes' tools on top of that image, which is then pushed with `docker push`. This replaces §4's `check` stage
+    and §5's buildx publish.
+  - **The token is out of the check container's reach** (M2): `persist-credentials: false`, only `tools/` mounted,
+    the AWS CLI pinned with its SHA-256.
+  - **The two emits use two directories** (M3). The C's digest is the host platform's, and `BUILD` names the
+    platform: the published one is Linux x64's.
+  - **The lock is enforced** (M4).
+  - **A tag publishes only a commit CI passed** (M5), and **a manual run never publishes** (M6).
+  - **One `[patch]` pattern** catches every spelling (M7).
+  - **Nits:** an empty version refused; no `latest` for a prerelease; CI checks `pins.env`'s SHA-256. The rest are
+    kept with their reasons.

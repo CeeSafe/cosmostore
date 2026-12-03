@@ -7688,3 +7688,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - an invoice link through the box's public host answered 200, and zatca logged no storage errors.
 - **Runbook:** "Releases and deploys" added, and the cluster section's note on a long copy's headers corrected.
 - **Next:** slice 5, the exit review.
+
+### 3 Dec 2026: M47 slice 5: the exit review's fixes (ADR-0159)
+
+- **The review** (`docs/m47-exit-review.md`): no important finding, 7 minor findings and 7 nits.
+- **Fixed:**
+  - the image pushed is the one the smokes ran on;
+  - the registry token is out of the check container's reach, and the AWS CLI there is pinned and checked;
+  - the two emits use two directories, and the digest is named as the platform's;
+  - the lock is enforced;
+  - a tag publishes only a commit CI passed, and a manual run never publishes;
+  - every spelling of `[patch]` is refused;
+  - 3 of the nits.
+- **The checks:** `build.sh` on a scratch clone (one digest across two directories, the lock check, a `  [ patch ]`
+  refused); `bash -n` on every workflow step; then a manual release run.
+- **For the owner:** accept ADR-0159 and close M47.
