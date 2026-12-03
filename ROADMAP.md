@@ -7703,3 +7703,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The checks:** `build.sh` on a scratch clone (one digest across two directories, the lock check, a `  [ patch ]`
   refused); `bash -n` on every workflow step; then a manual release run.
 - **For the owner:** accept ADR-0159 and close M47.
+
+### 3 Dec 2026: M47 closed (ADR-0159 accepted)
+
+- **The owner:** "Yes, I accept ADR-0159 and close M47".
+- **Delivered:**
+  - CeeSafe.Web pinned by commit, and the release's compiler pinned exactly;
+  - `cosmostore version`;
+  - `deploy/build.sh` and the Dockerfile;
+  - `release.yml`, which publishes `ghcr.io/ceesafe/cosmostore:<version>` on a tag of a commit CI passed. The image
+    pushed is the one the S3 and stop smokes ran on, on Linux;
+  - the exit review's 7 minor findings fixed.
+- **Production:** binfadel and hanan run `ghcr.io/ceesafe/cosmostore:0.1.0`. A deploy is now a tag, then the image's
+  tag in the box's compose file (`docs/runbooks.md`, "Releases and deploys").
+- **Next:** the owner's choice of M48.

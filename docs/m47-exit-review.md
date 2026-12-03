@@ -1,5 +1,7 @@
 # M47 exit review: a pinned, published release (3 Dec 2026)
 
+**M47 closed, 3 Dec 2026** (the owner: "Yes, I accept ADR-0159 and close M47"), with ADR-0159 accepted.
+
 **M47's exit (ADR-0159):**
 - **CeeSafe.Web is pinned by commit** in `ceesafe.toml`, and `ceesafe.lock` holds its hash. `deploy/pins.env` pins
   the release's ceesafec exactly.
@@ -50,4 +52,6 @@ and `docker-publish.yml` as the reference.
   - its two emits, in two directories, give one digest;
   - its lock check passes;
   - it refuses a manifest with `  [ patch ]`.
-- The release workflow is checked by a manual run (no push), then by the next tag.
+- A manual release run on `dbbb841` (run 47083553052) passed. It built the runtime image once, the S3 smoke and the
+  stop smoke passed against its binary, and it skipped the CI gate and the push, as a manual run does. The tag
+  path, with its CI gate and push, is first exercised by the next release.

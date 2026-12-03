@@ -1,7 +1,7 @@
 # ADR-0159: a pinned, published release (M47)
 
-**Status:** proposed, 3 Dec 2026; its defaults taken by the owner ("Go ahead with these defaults."). M47 is ADR-0158's
-item A (the owner: "A.").
+**Status:** accepted, 3 Dec 2026 (the owner: "Yes, I accept ADR-0159 and close M47"). Proposed 3 Dec 2026; its
+defaults taken by the owner ("Go ahead with these defaults."). M47 is ADR-0158's item A (the owner: "A.").
 
 ## Context
 
