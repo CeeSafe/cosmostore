@@ -7870,3 +7870,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - a weekly summary on Mondays;
   - the stats gain `journalFailed` and `lastBackup` (`v0.3.0`).
 - **For the owner:** the address to mail, and the defaults or changes to them.
+
+### 4 Dec 2026: M49 slices 1 to 3: alerts on both boxes, mailed through the mail server (ADR-0163)
+
+- **The owner:** the address to mail (kept in the boxes' `health.conf` only, as this repository is public), then "Ye,
+  go ahead".
+- **Slice 1** (`76e722d`): the stats report `journalFailed`, `backupDir` and `lastBackup`; version 0.3.0.
+- **Slice 2** (`288948d`): `deploy/health.py` and its timers; `deploy/health_test.sh` (23 checks) in CI.
+- **Slice 3:**
+  - `v0.3.0` on both boxes, `health.py` installed and its timers enabled;
+  - a drill by settings on each box: six mails, all delivered;
+  - the first drill met cee-proxy's refusal of Python's User-Agent, now sent as `cosmostore-health/1.0`.
+- **Next:** slice 4, the exit review.
+

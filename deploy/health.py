@@ -201,7 +201,9 @@ def send_mail(conf, subject, body):
     message = json.dumps({"From": conf["MAIL_FROM"], "To": conf["MAIL_TO"], "Subject": subject, "TextBody": body,
                           "Tag": "cosmostore-health"}).encode()
     request = urllib.request.Request(conf["MAIL_API"], data=message, method="POST", headers={
-        "X-Postmark-Server-Token": conf["MAIL_TOKEN"], "Content-Type": "application/json", "Accept": "application/json"})
+        "X-Postmark-Server-Token": conf["MAIL_TOKEN"], "Content-Type": "application/json", "Accept": "application/json",
+        # cee-proxy, in front of the mail server, refuses Python's default User-Agent as a bot's.
+        "User-Agent": "cosmostore-health/1.0"})
     try:
         with urllib.request.urlopen(request, timeout=30) as answer:
             reply = json.loads(answer.read() or b"{}")

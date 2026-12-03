@@ -139,3 +139,17 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
     - a refused mail sent on the next run;
     - the weekly summary;
     - the JSON lines under `cosmostore.<box>.health.<check>`.
+- **Slice 3, the boxes** (the owner: "Ye, go ahead"):
+  - **`v0.3.0`** (`288948d`) published, and deployed at 22:40Z on 3 Dec: binfadel then hanan, each healthy in about
+    8 s with 0 records replayed. The stats report each box's last backup.
+  - **`health.py`** in `/root/cosmostore-health/` on each box. Its `health.conf` (mode 600) holds the mail token,
+    piped from hanan's `/mailserver-new/.env` without being printed, and the owner's address.
+  - **The first drill failed with 403 at the API:** cee-proxy, in front of the mail server, refuses Python's default
+    User-Agent. `health.py` now sends `cosmostore-health/1.0`, and the test checks it.
+  - **The drill on each box,** by settings with a state directory of its own, gave three mails per box: `FAILING:
+    server, copy, disk`; `FAILING: backup; cleared: server, copy, disk`; `cleared: backup`. All six show
+    `delivered` in the mail server's message status.
+  - **`cosmostore-health.timer` and `cosmostore-health-summary.timer` are enabled on both;** their first runs found
+    all six checks ok on each box.
+  - **The runbook gains "Alerts".**
+

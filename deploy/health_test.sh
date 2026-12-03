@@ -42,6 +42,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         body["token"] = self.headers.get("X-Postmark-Server-Token")
+        body["agent"] = self.headers.get("User-Agent")
         refused = os.path.exists(os.path.join(work, "refuse"))
         if not refused:
             with open(os.path.join(work, "mails.jsonl"), "a") as f:
@@ -134,8 +135,8 @@ check "it answers again: cleared" "$(mails) $(lastsubject)" "2 [cosmostore testb
 conf "NOW=$now" "MIN_FREE_PERCENT=100"
 health
 check "the disk under its threshold: a mail" "$(lastsubject)" "[cosmostore testbox] FAILING: disk"
-check "with the token, from and to" "$(tail -1 "$work/mails.jsonl" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["token"], m["From"], m["To"], m["Tag"])')" \
-    "test-token cosmostore-alerts@example.com owner@example.com cosmostore-health"
+check "with the token, from and to, and its own User-Agent" "$(tail -1 "$work/mails.jsonl" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["token"], m["From"], m["To"], m["Tag"], m["agent"])')" \
+    "test-token cosmostore-alerts@example.com owner@example.com cosmostore-health cosmostore-health/1.0"
 # A day later, still failing: a reminder.
 conf "NOW=$((now + 25 * 3600))" "MIN_FREE_PERCENT=100" "BACKUP_MAX_HOURS=1000" "COPY_MAX_HOURS=1000"
 health

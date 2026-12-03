@@ -463,6 +463,37 @@ on both boxes.
   and so is a snapshot of the volume taken while the server runs. A copy of the files of a running server is *not*:
   the files change under the copy.
 
+## Alerts
+
+Each box checks itself every 15 minutes and mails the owner when a check changes (ADR-0163): `deploy/health.py`, run
+by `cosmostore-health.timer`, its config in `/root/cosmostore-health/health.conf` (root's, mode 600: it holds the mail
+server's token).
+
+- **The checks:**
+  - **server:** the stats answer;
+  - **journal:** it has not failed;
+  - **backup:** the last one is under 26 h old, and the last nightly run succeeded;
+  - **copy:** the newest copy *from the other box* is under 26 h old, so a box that stopped sending is seen by its
+    peer;
+  - **disk:** `/data` has at least 15 % free;
+  - **log:** no `journal failed`, `maintenance failed`, `backup failed`, `ended short` or `replica was refused` line
+    since the last run.
+- **The mail:**
+  - `[cosmostore <box>] FAILING: <checks>` when a check fails, `still failing` every 24 h, `cleared` when it clears;
+  - a bad log line is mailed once, with the lines;
+  - `[cosmostore <box>] weekly: all well` (or what is failing) every Monday at 08:00, from
+    `cosmostore-health-summary.timer`. **No weekly mail by Monday noon means the alerts themselves are broken:** look
+    at `journalctl -u cosmostore-health` on both boxes.
+  - The mail goes through the mail server's transactional API (`https://mail.murshisoft.com/postmark/email`, the
+    token being `/mailserver-new/.env`'s `COSMOMAIL_POSTMARK_TOKEN`), from `cosmostore-alerts@murshisoft.com`.
+  - A mail the API does not take is sent on the next run. `health.py` sends its own User-Agent, since cee-proxy
+    refuses Python's default.
+- **By hand:** `python3 -I /root/cosmostore-health/health.py /root/cosmostore-health/health.conf` prints each check
+  as a JSON line, under the subject `cosmostore.<box>.health.<check>` a NATS publisher would use later.
+- **A drill without harm:** a copy of the config with its own `STATE_DIR`, and a check made to fail by a setting
+  (`ENDPOINT=http://127.0.0.1:1`, `MIN_FREE_PERCENT=100`, `COPY_MAX_HOURS=0`, `BACKUP_MAX_HOURS=0`), then run once
+  with them and once without.
+
 ## A cluster (preview, M6)
 
 A cluster of nodes replicates each shard over Raft (ADR-0056 to ADR-0061) and serves S3 through any node. A large
