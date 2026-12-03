@@ -105,6 +105,28 @@ check "one copy a day" "$days" "$left"
 check "the part-way copy is gone" "$([ -d "$work/other/testbox/20200101T000000Z-00000000000000ff" ] && echo there || echo gone)" gone
 check "the newest is kept" "$(ls "$work/other/testbox" | sort | tail -1 | cut -c1-16)" "$(sed -n 's/.*cosmostore-backup: testbox: \([0-9TZ]*\)-.*/\1/p' "$work/run3.out")"
 
+# Through rrsync, as on the boxes: a remote DEST whose "ssh" runs rrsync rooted at the copies' directory, as the
+# receiving box's authorized_keys does. Two runs: the second links to the first (rrsync refuses `..` in --link-dest).
+# rrsync runs /usr/bin/rsync, which on macOS is openrsync: a copy of it runs the rsync 3 this test uses.
+sed "s#^RSYNC = .*#RSYNC = '$(command -v rsync)'#" "$(command -v rrsync)" > "$work/rrsync"
+mkdir -p "$work/other2/testbox"
+cat > "$work/fakessh.sh" <<EOF
+#!/bin/sh
+# rsync runs: \$RSH [-l user] host command...
+while [ "\$1" = "-l" ]; do shift 2; done
+shift
+SSH_ORIGINAL_COMMAND="\$*" exec python3 "$work/rrsync" "$work/other2/testbox"
+EOF
+sed -e "s#^DEST=.*#DEST=cosmobackup@localhost:#" "$work/backup.conf" > "$work/backup-rrsync.conf"
+echo "RSH=\"sh $work/fakessh.sh\"" >> "$work/backup-rrsync.conf"
+sleep 1.1 # a backup with nothing new in the same second would have the last one's name
+sh "$here/backup.sh" "$work/backup-rrsync.conf" > "$work/rr1.out" 2>&1
+check "through rrsync, a run succeeds" "$?" 0
+sleep 1.1
+sh "$here/backup.sh" "$work/backup-rrsync.conf" > "$work/rr2.out" 2>&1
+check "and a second, linked to the first" "$? $(grep -c 'linked to ' "$work/rr2.out")" "0 1"
+[ -s "$work/rr2.out" ] && sed -n 1,3p "$work/rr2.out" | grep FAILED
+
 kill "$server"
 wait "$server" 2> /dev/null
 server=

@@ -19,6 +19,8 @@
 #   ENDPOINT      the server, as ADMIN reaches it (default: http://127.0.0.1:9200)
 #   CREDENTIALS   the credentials file, as ADMIN reads it (default: /data/cosmostore/credentials)
 #   SSH_KEY       the key for DEST (default: /root/.ssh/cosmobackup); unused for a local DEST
+#   RSH           the remote shell rsync uses for a remote DEST (default: ssh with SSH_KEY, host keys checked); tests
+#                 set one that runs rrsync locally
 #   KEEP_DAILY    default 7; KEEP_WEEKLY default 4
 set -eu
 [ $# -eq 1 ] || { echo "usage: deploy/backup.sh <config-file>" >&2; exit 2; }
@@ -34,13 +36,15 @@ KEEP_WEEKLY=${KEEP_WEEKLY:-4}
 started=$(date +%s)
 fail() { echo "cosmostore-backup: $BOX: FAILED: $*"; exit 1; }
 
+# A remote DEST is `user@host:`, its root rrsync's restricted directory; anything else is a local directory.
 case "$DEST" in
-    *:*) remote=1 ;;
+    *@*:) remote=1 ;;
     *) remote=0 ;;
 esac
+RSH=${RSH:-ssh -i $SSH_KEY -o BatchMode=yes -o StrictHostKeyChecking=yes}
 rs() {
     if [ "$remote" -eq 1 ]; then
-        rsync -e "ssh -i $SSH_KEY -o BatchMode=yes -o StrictHostKeyChecking=yes" "$@"
+        rsync -e "$RSH" "$@"
     else
         rsync "$@"
     fi
@@ -57,24 +61,44 @@ name=$(printf '%s' "$answer" | python3 -c 'import json, sys; print(json.load(sys
 [ -n "$name" ] || fail "no backup's name in the answer: $answer"
 [ -f "$BACKUP_DIR/$name/BACKUP" ] || fail "$BACKUP_DIR/$name/BACKUP is not there"
 
-# The copies already there, complete ones only (their BACKUP is there), oldest first.
-list() {
-    rs --list-only "$root" 2> /dev/null | awk '{ print $NF }' |
-        grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$' | sort | while read -r d; do
-            if rs --list-only "$root$d/BACKUP" > /dev/null 2>&1; then echo "$d"; fi
-        done
+# What is there, in one listing (rsync stops on any error, and so does this run): `complete` the copies with their
+# BACKUP, `partial` the directories with a copy's name and none. Retention acts only on what this listing showed.
+look() {
+    rs -r --list-only --include='/*/' --include='/*/BACKUP' --exclude='*' "$root" > "$listing" 2> "$listing.err" ||
+        fail "listing $DEST: $(tr '\n' ' ' < "$listing.err")"
+    awk '{ print $NF }' "$listing" | python3 -c '
+import re, sys
+name = re.compile(r"^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$")
+dirs, done = set(), set()
+for line in sys.stdin:
+    parts = line.strip().rstrip("/").split("/")
+    if len(parts) == 1 and name.match(parts[0]): dirs.add(parts[0])
+    if len(parts) == 2 and parts[1] == "BACKUP" and name.match(parts[0]): done.add(parts[0])
+open(sys.argv[1], "w").write("".join(n + "\n" for n in sorted(done)))
+open(sys.argv[2], "w").write("".join(n + "\n" for n in sorted(dirs - done)))
+' "$complete" "$partial" || fail "reading the listing of $DEST"
 }
-previous=$(list | grep -v "^$name\$" | tail -1 || true)
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+listing=$scratch/listing
+complete=$scratch/complete
+partial=$scratch/partial
+look
+previous=$(grep -v "^$name\$" "$complete" | tail -1 || true)
 
 # 2. The copy: everything but BACKUP, then BACKUP.
+# The previous copy, as rrsync takes it: a leading `/` is its restricted root (it refuses `..`).
 link=
-[ -n "$previous" ] && link="--link-dest=../$previous"
+if [ -n "$previous" ]; then
+    if [ "$remote" -eq 1 ]; then link="--link-dest=/$previous"; else link="--link-dest=$root$previous"; fi
+fi
 # shellcheck disable=SC2086
 rs -aH $link --exclude=/BACKUP "$BACKUP_DIR/$name/" "$root$name/" || fail "rsync of $name"
 rs -a "$BACKUP_DIR/$name/BACKUP" "$root$name/BACKUP" || fail "rsync of $name/BACKUP"
 
 # 3. Retention on the other box: the newest of each of the last KEEP_DAILY days and KEEP_WEEKLY ISO weeks.
-kept=$(list | python3 -c '
+look
+kept=$(python3 -c '
 import datetime, sys
 names = sorted(l.strip() for l in sys.stdin if l.strip())
 daily, weekly = int(sys.argv[1]), int(sys.argv[2])
@@ -88,15 +112,22 @@ for n in reversed(names):
     if w not in weeks and len(weeks) < weekly:
         weeks.append(w); keep.add(n)
 print("\n".join(sorted(keep)))
-' "$KEEP_DAILY" "$KEEP_WEEKLY")
+' "$KEEP_DAILY" "$KEEP_WEEKLY" < "$complete")
 echo "$kept" | grep -q "^$name\$" || fail "retention would remove the copy just made"
-empty=$(mktemp -d)
-trap 'rm -rf "$empty"' EXIT
-excludes=
-for k in $kept; do excludes="$excludes --exclude=/$k/"; done
-# Removes every other entry at the root, a copy left part way too; the kept ones are excluded, so never touched.
-# shellcheck disable=SC2086
-rs -r --delete $excludes "$empty/" "$root" || fail "retention on the other box"
+# Removes, by name, only what the listing showed: complete copies past retention, and copies left part way (not the
+# one just made). Everything else is excluded, so never touched: an empty directory as the source, with --delete.
+echo "$kept" > "$scratch/kept"
+mkdir "$scratch/empty"
+filters=
+for d in $(grep -vxF -f "$scratch/kept" "$complete" || true) $(grep -vxF "$name" "$partial" || true); do
+    filters="$filters --include=/$d/***"
+done
+if [ -n "$filters" ]; then
+    set -f # the filters' `***` is rsync's, not the shell's
+    # shellcheck disable=SC2086
+    rs -r --delete $filters --exclude='*' "$scratch/empty/" "$root" || fail "retention on $DEST"
+    set +f
+fi
 
 count=$(echo "$kept" | grep -c . || true)
 echo "cosmostore-backup: $BOX: $name sent to $DEST in $(($(date +%s) - started)) s${previous:+, linked to $previous}; $count copies kept there"
