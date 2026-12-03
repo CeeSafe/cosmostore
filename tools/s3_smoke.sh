@@ -184,7 +184,7 @@ aws s3api copy-object --bucket smoke --key c/copy1 --copy-source smoke/m/manual 
 aws s3api get-object --bucket smoke --key c/copy1 got.bin > /dev/null 2>&1
 cmp -s got.bin want.bin && pass "copy-object" || fail "copy-object"
 check "copy keeps the content type" "$(aws s3api head-object --bucket smoke --key c/copy1 --query ContentType --output text)" text/x-test
-check "copy of a multipart object is one part" "$(aws s3api head-object --bucket smoke --key c/copy1 --query ETag --output text)" "\"$(md5 -q want.bin)\""
+check "copy of a multipart object is one part" "$(aws s3api head-object --bucket smoke --key c/copy1 --query ETag --output text)" "\"$(md5 -q want.bin 2>/dev/null || md5sum want.bin | cut -d' ' -f1)\""
 aws s3api copy-object --bucket smoke --key c/copy1 --copy-source smoke/c/copy1 --metadata-directive REPLACE --content-type x/y > /dev/null 2>&1
 check "copy onto itself, REPLACE" "$(aws s3api head-object --bucket smoke --key c/copy1 --query ContentType --output text)" x/y
 check "copy onto itself, COPY" "$(code s3api copy-object --bucket smoke --key c/copy1 --copy-source smoke/c/copy1)" InvalidRequest
