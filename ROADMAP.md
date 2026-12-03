@@ -7814,3 +7814,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - `--backup-dir`'s volume checked at start.
 - **The checks:** 617 tests; the six smokes; `backup_test.sh` 18, two through rrsync; two mutants caught.
 - **For the owner:** `v0.2.1` to the boxes (a deploy as today's), and ADR-0161's acceptance.
+
+### 3 Dec 2026: both boxes run v0.2.1 (M48's review fixes)
+
+- **The owner:** "Go ahead deploy v0.2.1 on both boxes".
+- **`v0.2.1`** (`c703e38`) published after its CI gate and the Linux smokes.
+- **binfadel** (18:55:37Z) and **hanan** (18:56:08Z): healthy in about 8 s, 0 journal records replayed, the
+  `--backup-dir` probe passed (no file left), both backups listed, invoice links 200, zatca without storage errors.
+  - hanan's HEAD and GET medians are as before.
+  - binfadel's GET on fresh keys reads 1.3–1.4 ms, and 0.43 ms once read: its page cache was taken by the 92 GB copy
+    from hanan this afternoon. These are disk reads, not the release.
+- **Backups of the compose files:** `docker-compose.yml.bak-20261203-cosmostore-0.2.0`.
+- **For the owner:** accept ADR-0161 and close M48.
