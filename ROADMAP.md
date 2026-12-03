@@ -7648,3 +7648,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - linux/amd64 only;
   - the boxes moved one at a time with the owner's word, binfadel first.
 - **For the owner:** the defaults, or changes to them.
+
+### 3 Dec 2026: M47 slice 1: CeeSafe.Web pinned by commit, the release's compiler pinned, version 0.1.0 (ADR-0159)
+
+- **The owner:** "Go ahead with these defaults.".
+- **CeeSafe.Web** is a git dependency at `b14efab`, its hash in `ceesafe.lock`; CI no longer clones it. Lockstep work
+  adds a `[patch]`, which CI refuses.
+- **`deploy/pins.env`** pins ceesafec 0.95.46 and its Linux archive's SHA-256; CI checks it against `CEESAFE_VERSION`.
+- **`cosmostore version`** prints `cosmostore 0.1.0`; CI checks it against `ceesafe.toml`.
+- **The checks:** 604 tests; the S3 smoke, the cluster S3 smoke (266), the cluster smoke (6), the cluster stream
+  smoke (17) and the stop smoke (28), on a build that fetched CeeSafe.Web by its commit.

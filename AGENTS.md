@@ -97,9 +97,12 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
     - the master key's cells as `[AtomicU64; 4]` (G41, ADR 0198);
     - lib/std's `Crc32` and `Sha1` in place of its own (G26, ADR 0194).
   - **Also since 0.85.1:** `ceesafec test` needs no `-fbracket-depth` (G36, ADR 0195).
-  - **CI** installs the release `CEESAFE_VERSION` names (v0.95.46) in every job, and
-  CeeSafe.Web's pinned commit (CI's `CEESAFE_WEB_REF`, `b14efab`, its main) needs 0.95.46; move both together, after
-  `ceesafec check`, `test` and the smokes pass with them. Earlier floors, for the record: 0.95.40 (until 2 Dec 2026), 0.95.1 (until 1 Dec 2026), 0.94.4 (24 Nov 2026, briefly), 0.94.0 (23 Nov 2026, briefly), 0.90.0, 0.87.0 and 0.85.1 (21 Nov 2026, briefly); 0.54.0 (CI's
+  - **CI** installs the release `CEESAFE_VERSION` names (v0.95.46) in every job; `deploy/pins.env` pins a release's
+  compiler exactly, with its archive's SHA-256, and CI checks the two agree (ADR-0159).
+  - **CeeSafe.Web** is pinned by commit in `ceesafe.toml` (git dependencies, `b14efab`, its main, which needs
+  0.95.46), and `ceesafe.lock` holds its hash. Move the compiler and CeeSafe.Web together, after `ceesafec check`,
+  `test` and the smokes pass with them. Work across both repositories adds a `[patch]` to the local checkout while
+  it lasts; CI and `deploy/build.sh` refuse one. Earlier floors, for the record: 0.95.40 (until 2 Dec 2026), 0.95.1 (until 1 Dec 2026), 0.94.4 (24 Nov 2026, briefly), 0.94.0 (23 Nov 2026, briefly), 0.90.0, 0.87.0 and 0.85.1 (21 Nov 2026, briefly); 0.54.0 (CI's
   v0.56.0 until 21 Nov 2026); 0.44 (`AsyncError.Closed`,
   CeeSafe ADR 0128; 0.27 made its route handlers `Send + Share`, ADR 0084); 0.30.0 adds `Crc32c` on the CPU's instruction (ADR 0089, G31);
   0.36.0 runs `Async.blocking` on a pool of reused threads (ADR 0094, G28); 0.38.0 resizes into zeroed memory, removes
@@ -111,7 +114,7 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
   CeeSafe.Web's `web_tls` (OpenSSL 3 through its shim) for TLS, a dependency chosen in ADR-0016; building needs
   OpenSSL 3 (Homebrew `openssl@3` on macOS).
 - CRC32C and MD5 are lib/std's; `src/storage/checksums/checksums.cee` pins the values the on-disk formats use.
-- The S3 layer (`src/s3/`, ADR-0008) uses CeeSafe.Web by path (`../../CeeSafe.Web/packages`). Async code must not
+- The S3 layer (`src/s3/`, ADR-0008) uses CeeSafe.Web's packages, pinned by commit (ADR-0159). Async code must not
   block (N0295): store calls go through `Async.blocking`, and no `drop` may do I/O or take a lock.
 - After changing `src/s3/` or the store's API: `ceesafec build && tools/s3_smoke.sh` (needs the AWS CLI v2), and
   `tools/tls_smoke.sh` after changing how `serve` listens.

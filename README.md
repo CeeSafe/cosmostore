@@ -151,14 +151,12 @@ The dependencies are CeeSafe's standard library and CeeSafe.Web's packages (`cee
 
 ## Building
 
-You need `ceesafec` 0.45.0 or later (`ceesafe.toml` requires it), a C compiler and OpenSSL 3 (Homebrew `openssl@3`
-on macOS). CeeSafe.Web is used by path, from a checkout two directories up; CI pins the commit it was last built
-against (`CEESAFE_WEB_REF` in `.github/workflows/ci.yml`).
+You need `ceesafec` 0.95.46 or later (`ceesafe.toml` requires it), git, a C compiler and OpenSSL 3 (Homebrew
+`openssl@3` on macOS). CeeSafe.Web is pinned by commit in `ceesafe.toml`, and ceesafec fetches it
+([ADR-0159](docs/adr/0159-pinned-published-release.md)).
 
 ```sh
-mkdir -p CeeSafeApps && cd CeeSafeApps
 git clone https://github.com/CeeSafe/cosmostore.git
-git clone https://github.com/CeeSafe/CeeSafe.Web.git ../CeeSafe.Web
 cd cosmostore
 ceesafec check
 ceesafec build

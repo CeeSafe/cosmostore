@@ -1,6 +1,7 @@
 # ADR-0159: a pinned, published release (M47)
 
-**Status:** proposed, 3 Dec 2026. M47 is ADR-0158's item A (the owner: "A.").
+**Status:** proposed, 3 Dec 2026; its defaults taken by the owner ("Go ahead with these defaults."). M47 is ADR-0158's
+item A (the owner: "A.").
 
 ## Context
 
@@ -49,7 +50,7 @@
 3. **A version:**
    - `ceesafe.toml`'s version becomes `0.1.0`; the first tag is `v0.1.0`.
    - `cosmostore version` prints `cosmostore 0.1.0`, from a constant in `src/main.cee`.
-   - A test, and the workflow, check that the constant, the manifest and the tag agree.
+   - CI checks that the constant and the manifest agree, and the release workflow checks the tag too.
    - The image's `BUILD` file holds:
      - the commit;
      - ceesafec's version;
@@ -128,3 +129,18 @@
 - **A local build no longer depends on a checkout beside the repository,** and a scratch workspace needs no
   CeeSafe.Web clone. Lockstep work with CeeSafe.Web adds a `[patch]` for its duration.
 - **If the package stays private,** each box needs a read-only token to pull it.
+
+## As built
+
+- **Slice 1:**
+  - `ceesafe.toml`'s six CeeSafe.Web packages are git dependencies at `b14efab` with `dir`. `ceesafe.lock` holds the
+    ten packages the build reaches, each with its commit and hash.
+  - `deploy/pins.env` pins ceesafec 0.95.46 and its Linux archive's SHA-256, from the release's `SHA256SUMS`.
+  - `cosmostore version` prints `cosmostore 0.1.0`, from `VERSION` in `src/main.cee`; `ceesafe.toml` says 0.1.0.
+  - **CI:**
+    - no CeeSafe.Web clone and no `CEESAFE_WEB_REF`;
+    - a step that refuses a `[patch]`, and checks `pins.env` against `CEESAFE_VERSION` and `VERSION` against the
+      manifest;
+    - the perf gate's base clones CeeSafe.Web only when its own `ci.yml` still names a `CEESAFE_WEB_REF`;
+    - the mixed-version job's old node (`c9d2f0b`) is unchanged, with its own pins.
+  - README's build steps and AGENTS.md's toolchain notes say so.
