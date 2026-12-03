@@ -1,0 +1,319 @@
+// Backups of a running store (ADR-0161): what a backup holds, the hold, the kept count, and the fault sweeps.
+
+/// A store with inline and extent-backed objects, a deleted one, and an upload in progress: what each backup test
+/// starts from. Keys `a<i>` are inline, `b<i>` extent-backed (70,000 bytes and more).
+fn backupBase(dir: StringView) -> Result<[u8; 16], StoreError> {
+    var s = ObjectStore.open(dir, faultStoreConfig())?;
+    s.createBucket("bkt")?;
+    let ctype = "application/octet-stream";
+    for (i in 0u64..6) {
+        s.putObject(
+            "bkt",
+            backupKey("a", i).view(),
+            ctype,
+            patterned(300 + i as usize * 50, i).view(),
+            PutCondition.None,
+        )?;
+        s.putObject(
+            "bkt",
+            backupKey("b", i).view(),
+            ctype,
+            patterned(70000 + i as usize * 1000, i + 100).view(),
+            PutCondition.None,
+        )?;
+    }
+    s.deleteObject("bkt", backupKey("b", 5).view())?;
+    let id = s.createUpload("bkt", "up", ctype)?;
+    let _ = sendPart(mut s, "bkt", "up", id, 1, patterned(70000, 777).view())?;
+    let _ = s.checkpoint()?;
+    // Written after the last checkpoint: the backup's own checkpoint takes it.
+    s.putObject("bkt", "late", ctype, patterned(80000, 555).view(), PutCondition.None)?;
+    return Ok(id);
+}
+
+fn backupKey(prefix: StringView, i: u64) -> String {
+    var k = String.create();
+    k.append(prefix)!;
+    k.appendNumber(i)!;
+    return k;
+}
+
+/// Checks that `s` holds the base: every key byte for byte, b5 gone, the upload's part there.
+fn checkBase(s: borrow ObjectStore, id: [u8; 16]) -> Result<void, TestFailure> {
+    for (i in 0u64..6) {
+        Check.equalBytes(
+            patterned(300 + i as usize * 50, i).view(),
+            s.getObject("bkt", backupKey("a", i).view())!.view(),
+        )?;
+        if (i == 5) {
+            Check.isTrue(s.getObject("bkt", backupKey("b", 5).view()).isErr(), "a deleted key stays deleted")?;
+            continue;
+        }
+        Check.equalBytes(
+            patterned(70000 + i as usize * 1000, i + 100).view(),
+            s.getObject("bkt", backupKey("b", i).view())!.view(),
+        )?;
+    }
+    Check.equalBytes(patterned(80000, 555).view(), s.getObject("bkt", "late")!.view())?;
+    let _ = id;
+    Check.equalU64(2, s.uploadExtentCount())?; // the upload's part, 70,000 bytes: two extents of at most 64 KiB
+    let report = s.verify()!;
+    Check.equalU64(0, report.problems.length as u64)?;
+    Check.equalU64(0, report.orphanExtents as u64)?;
+    return Ok();
+}
+
+fn backupRoot(dir: StringView) -> String {
+    var r = String.create();
+    r.append(dir)!;
+    r.append("-backups")!;
+    removeTree(r.view());
+    return r;
+}
+
+fn backupPath(root: StringView, name: StringView) -> String {
+    var p = String.create();
+    p.append(root)!;
+    p.append("/")!;
+    p.append(name)!;
+    return p;
+}
+
+@test
+fn aBackupOpensAsTheStoreItWasTakenOf() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("backup-opens");
+    let root = backupRoot(dir.view());
+    let id = backupBase(dir.view())!;
+    var name = String.create();
+    {
+        var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+        let job = s.backup(root.view(), 1764772200000, "test", 2)!;
+        name.append(job.name.view())!;
+        Check.isFalse(s.backupHeld(), "the hold ends with the backup")?;
+        Check.equalU64(1, listBackupNames(root.view())!.length as u64)?;
+        // The store goes on as before.
+        checkBase(borrow s, id)?;
+        s.putObject("bkt", "after", "text/plain", "x".bytes(), PutCondition.None)!;
+    }
+    Check.isTrue(name.view().startsWith("20251203T143000Z-"), "named by its time, then its LSN")?;
+    let path = backupPath(root.view(), name.view());
+    let b = ObjectStore.open(path.view(), faultStoreConfig())!;
+    checkBase(borrow b, id)?;
+    Check.isTrue(b.getObject("bkt", "after").isErr(), "a write after the backup is not in it")?;
+    // Its extents are exactly the checkpoint's: b0 to b4, late and the upload's part, two each (at most 64 KiB each).
+    Check.equalU64(14, extentFiles(path.view()))?;
+    removeTree(dir.view());
+    removeTree(root.view());
+    return Ok();
+}
+
+@test
+fn aBackupWithNothingNewSinceTheCheckpointTakesItsExtents() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("backup-ready");
+    let root = backupRoot(dir.view());
+    let id = backupBase(dir.view())!;
+    var name = String.create();
+    {
+        var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+        let _ = s.checkpoint()!;
+        // Nothing written since: no new checkpoint, the newest one's extents.
+        match (s.beginBackup()!) {
+            BackupCheckpoint.Ready(ids) => {
+                Check.equalU64(14, ids.length as u64)?;
+                s.endBackup();
+            }
+            BackupCheckpoint.Job(_) => { return Check.fail("nothing new: no checkpoint job"); }
+        }
+        let job = s.backup(root.view(), Clock.unixMillis(), "test", 2)!;
+        name.append(job.name.view())!;
+    }
+    let b = ObjectStore.open(backupPath(root.view(), name.view()).view(), faultStoreConfig())!;
+    checkBase(borrow b, id)?;
+    removeTree(dir.view());
+    removeTree(root.view());
+    return Ok();
+}
+
+@test
+fn anEmptyStoresBackupIsAnEmptyStore() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("backup-empty");
+    let root = backupRoot(dir.view());
+    var name = String.create();
+    {
+        var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+        let job = s.backup(root.view(), Clock.unixMillis(), "test", 2)!;
+        name.append(job.name.view())!;
+    }
+    var b = ObjectStore.open(backupPath(root.view(), name.view()).view(), faultStoreConfig())!;
+    Check.isFalse(b.bucketExists("bkt")!, "nothing in it")?;
+    b.createBucket("bkt")!; // a store like any other
+    removeTree(dir.view());
+    removeTree(root.view());
+    return Ok();
+}
+
+@test
+fn theHoldKeepsWhatDiesDuringABackupUntilItIsLinked() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("backup-hold");
+    let root = backupRoot(dir.view());
+    let id = backupBase(dir.view())!;
+    var name = String.create();
+    {
+        var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+        Check.isTrue(s.beginBackup().isErr() == false, "a backup begins")?;
+        Check.isTrue(
+            match (s.beginBackup()) {
+                Err(StoreError.BackupBusy) => true,
+                _ => false,
+            },
+            "one at a time",
+        )?;
+        s.endBackup();
+        // The steps a server runs, with writes between them.
+        var ckpt = match (s.beginBackup()!) {
+            BackupCheckpoint.Job(j) => j,
+            BackupCheckpoint.Ready(_) => { return Check.fail("the late write wants a checkpoint"); }
+        };
+        // Between the checkpoint's start and its steps: an extent-backed key replaced, another deleted. Their
+        // extents die after the checkpoint's LSN, and the backup needs them.
+        s.putObject("bkt", backupKey("b", 0).view(), "x/y", patterned(90000, 9).view(), PutCondition.None)!;
+        s.deleteObject("bkt", backupKey("b", 1).view())!;
+        s.backupCheckpointInARow(mut ckpt)!;
+        let ids = ckpt.takeExtentIds();
+        let extentsBefore = extentFiles(dir.view());
+        var job = s.backupFiles(root.view(), Clock.unixMillis(), ids)!;
+        // More between the links: a key deleted, and the store's reaping run.
+        s.deleteObject("bkt", backupKey("b", 2).view())!;
+        let _ = s.maintain()!;
+        Check.equalU64(extentsBefore + 0, extentFiles(dir.view()))?; // nothing unlinked under the hold
+        while (!job.linkStep(1)!) {}
+        job.finish("test", 2)!;
+        name.append(job.name.view())!;
+        s.endBackup();
+        let _ = s.maintain()!;
+        // The hold's end lets the dead ones go: b0's old extents, b1's and b2's, two each.
+        Check.equalU64(extentsBefore - 6, extentFiles(dir.view()))?;
+    }
+    let b = ObjectStore.open(backupPath(root.view(), name.view()).view(), faultStoreConfig())!;
+    checkBase(borrow b, id)?;
+    removeTree(dir.view());
+    removeTree(root.view());
+    return Ok();
+}
+
+@test
+fn onlyTheNewestBackupsAreKeptAndPartialOnesGo() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("backup-keep");
+    let root = backupRoot(dir.view());
+    let _ = backupBase(dir.view())!;
+    var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+    for (i in 0u64..3) {
+        s.putObject("bkt", backupKey("k", i).view(), "x/y", "v".bytes(), PutCondition.None)!;
+        let _ = s.backup(root.view(), 1764772200000 + truncate<i64>(i) * 1000, "test", 2)!;
+    }
+    let names = listBackupNames(root.view())!;
+    Check.equalU64(2, names.length as u64)?;
+    Check.isTrue(names[0].view().startsWith("20251203T143001Z"), "the oldest went")?;
+    // A backup a crash left part way is removed by the next one, and never listed.
+    let partial = backupPath(root.view(), "20251203T150000Z-0000000000000001");
+    Fs.ensureDirectory(partial.view())!;
+    Check.equalU64(2, listBackupNames(root.view())!.length as u64)?;
+    let _ = s.backup(root.view(), 1764772300000, "test", 2)!;
+    Check.isTrue(File.kind(partial.view())!.isNull(), "the partial one is gone")?;
+    removeTree(dir.view());
+    removeTree(root.view());
+    return Ok();
+}
+
+@test
+fn aBackupsNameAndTimeAreUtc() -> Result<void, TestFailure> {
+    var t = String.create();
+    appendBackupTime(mut t, 0)!;
+    Check.equalText("19700101T000000Z", t.view())?;
+    t.clear();
+    appendBackupTime(mut t, 951782400000)!; // 2000-02-29, a leap day
+    Check.equalText("20000229T000000Z", t.view())?;
+    t.clear();
+    appendBackupTime(mut t, 1764772199999)!;
+    Check.equalText("20251203T142959Z", t.view())?;
+    Check.isTrue(isBackupName("20251203T142959Z-000000000000002a"), "a backup's name")?;
+    Check.isFalse(isBackupName("20251203T142959Z-000000000000002a.tmp"), "nor anything else")?;
+    return Ok();
+}
+
+/// A backup under faults (ADR-0004): every I/O of a backup fails once, sticky, torn, or with a crash after it; and,
+/// for the crash, a crash after a backup that finished. The store must reopen whole, and a backup is listed only if
+/// it is complete, in which case it opens whole too. The store and its backups are under one directory, which the
+/// crash model cuts at once.
+fn sweepBackup(name: StringView, mode: SweepMode) -> Result<void, TestFailure> {
+    Faults.elideSyncs(true);
+    let parent = scratchDirectory(name);
+    let dir = backupPath(parent.view(), "store");
+    let root = backupPath(parent.view(), "backups");
+    Fs.ensureDirectory(dir.view())!;
+    let _ = backupBase(dir.view())!;
+    // Count the backup's I/O.
+    {
+        var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+        Faults.countOperations();
+        let _ = s.backup(root.view(), Clock.unixMillis(), "test", 2)!;
+        Faults.disarm();
+    }
+    let points = Faults.seen();
+    Check.isTrue(points > 10, "a backup performs I/O")?;
+    let crash = isCrash(borrow mode);
+    // For the crash, one more round: the backup finishes, then the crash.
+    let rounds = if (crash) points + 1 else points;
+    for (n in 1..rounds + 1) {
+        removeTree(parent.view());
+        Fs.ensureDirectory(parent.view())!;
+        Fs.ensureDirectory(dir.view())!;
+        let base = backupBase(dir.view())!;
+        {
+            var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+            if (n <= points) {
+                armMode(borrow mode, n);
+            } else {
+                Faults.track();
+            }
+            let _ = s.backup(root.view(), Clock.unixMillis(), "test", 2);
+            Faults.disarm();
+        }
+        if (n <= points) { Check.equalU64(1, Faults.fired().min(1))?; }
+        if (crash) {
+            Check.equalU64(0, Faults.violations())?;
+            Faults.crash(parent.view())!;
+        }
+        {
+            let s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+            checkBase(borrow s, base)?;
+        }
+        let names = listBackupNames(root.view())!;
+        Check.isTrue(names.length <= 1, "at most the one backup")?;
+        if (n > points) { Check.equalU64(1, names.length as u64)?; } // a finished backup survives the crash
+        if (names.length == 1) {
+            let b = ObjectStore.open(backupPath(root.view(), names[0].view()).view(), faultStoreConfig())!;
+            checkBase(borrow b, base)?;
+        }
+        // The next backup goes through, and removes what this one left part way.
+        var s = ObjectStore.open(dir.view(), faultStoreConfig())!;
+        let job = s.backup(root.view(), Clock.unixMillis() + 1000, "test", 2)!;
+        let b = ObjectStore.open(backupPath(root.view(), job.name.view()).view(), faultStoreConfig())!;
+        checkBase(borrow b, base)?;
+    }
+    removeTree(parent.view());
+    Faults.elideSyncs(false);
+    return Ok();
+}
+
+@test
+fn backupFaultsOnce() -> Result<void, TestFailure> => sweepBackup("bfault-once", SweepMode.Once);
+
+@test
+fn backupFaultsSticky() -> Result<void, TestFailure> => sweepBackup("bfault-sticky", SweepMode.Sticky);
+
+@test
+fn backupFaultsTorn() -> Result<void, TestFailure> => sweepBackup("bfault-torn", SweepMode.StickyTorn);
+
+@test
+fn backupFaultsCrash() -> Result<void, TestFailure> => sweepBackup("bfault-crash", SweepMode.Crash);

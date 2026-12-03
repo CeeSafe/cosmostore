@@ -97,6 +97,10 @@ enum StoreError {
     BadDigest,
     /// The key has no version with the id asked for (ADR-0041).
     NoSuchVersion,
+    /// A backup is already being taken (ADR-0161): one at a time.
+    BackupBusy,
+    /// A cluster shard's store takes no backup (ADR-0161 §2).
+    BackupNotSupported,
     /// The version asked for is a delete marker: it has nothing to read.
     MethodNotAllowed,
     /// The bucket's state does not allow the change: object lock needs versioning enabled, and keeps it so
@@ -1769,6 +1773,10 @@ struct ObjectStore {
     private segmentPins: ExtentPins;
     private deferred: Vector<DeferredExtent>;
     private deferredBytes: u64;
+    /// A backup's hold (ADR-0161 §1): while it is on, no extent and no segment is removed, so the files a backup links
+    /// stay until it has linked them. The extents retired meanwhile wait in `held`, counted in `deferredBytes`.
+    private backupHold: bool;
+    private held: Vector<DeferredExtent>;
     /// The sizes of copies prepared and not yet committed (ADR-0157 §3, the M40 exit review's B2): their extents are
     /// written but no record counts them, so the space they take is reserved until they commit or are let go.
     private reservedBytes: u64;
@@ -1970,6 +1978,8 @@ struct ObjectStore {
             abandoned: Channel<u64>.create(ABANDONED_CAPACITY)?,
             deferred: Vector<DeferredExtent>.create(),
             deferredBytes: 0,
+            backupHold: false,
+            held: Vector<DeferredExtent>.create(),
             reservedBytes: 0,
             lifecycleRan: 0,
             volumeMeasured: false,
@@ -3220,11 +3230,20 @@ struct ObjectStore {
                 }
                 null => {}
             }
+            let fileBytes = ext.length + EXTENT_HEADER_LEN;
+            if (this.backupHold) {
+                // A backup may still link it (ADR-0161): it waits for the hold's end.
+                match (this.held.push(DeferredExtent { id: ext.id, fileBytes: fileBytes })) {
+                    Ok() => { this.deferredBytes += fileBytes; }
+                    // Never unlinked under a backup: the file is left for the next open's orphan sweep.
+                    Err(_) => {}
+                }
+                continue;
+            }
             if (!this.pins.isPinned(ext.id)) {
                 removeExtent(this.extentDir.view(), ext.id);
                 continue;
             }
-            let fileBytes = ext.length + EXTENT_HEADER_LEN;
             match (this.deferred.push(DeferredExtent { id: ext.id, fileBytes: fileBytes })) {
                 Ok() => { this.deferredBytes += fileBytes; }
                 // Never unlinked under its reader: the file is left for the next open's orphan sweep.
@@ -3244,8 +3263,9 @@ struct ObjectStore {
         }
     }
 
-    /// Removes the deferred extents that no reader pins any more.
+    /// Removes the deferred extents that no reader pins any more; none while a backup holds them (ADR-0161).
     fn reapDeferred(borrow mut this) {
+        if (this.backupHold) { return; }
         var i: usize = 0;
         while (i < this.deferred.length) {
             let d = this.deferred[i];
@@ -6234,7 +6254,7 @@ struct ObjectStore {
             let id: u64 = job.chosen.keyAt(i);
             let usage = this.segmentUsage(id);
             if (usage.liveBytes != 0) { continue; }
-            if (this.segmentPins.isPinned(id)) { continue; }
+            if (this.segmentPins.isPinned(id) || this.backupHold) { continue; }
             if (this.segmentIsCoded(id)) {
                 this.dropCodedSegment(id)?;
             } else {
@@ -6260,7 +6280,7 @@ struct ObjectStore {
         }
         for (k in 0..dead.length) {
             let id = dead[k];
-            if (this.segmentPins.isPinned(id)) { continue; }
+            if (this.segmentPins.isPinned(id) || this.backupHold) { continue; }
             let usage = this.segmentUsage(id);
             if (this.segmentIsCoded(id)) {
                 this.dropCodedSegment(id)?;
@@ -6318,6 +6338,210 @@ struct ObjectStore {
         }
         bundle.viewMut().writeLE(countAt, count);
         return Ok(bundle);
+    }
+
+    /// Starts a backup (ADR-0161 §1): the backup hold, so no extent or segment is removed until `endBackup`, and the
+    /// backup's checkpoint. A checkpoint job, whose steps note the extents they encode, as a due checkpoint is written
+    /// (the server's upkeep and a backup never run at once); or, when nothing was written since the newest
+    /// checkpoint, the extents the store names now, which are that checkpoint's. On an error the hold ends.
+    fn beginBackup(borrow mut this) -> Result<BackupCheckpoint, StoreError> {
+        if (this.raft) { return Err(StoreError.BackupNotSupported); }
+        if (this.backupHold) { return Err(StoreError.BackupBusy); }
+        this.backupHold = true;
+        let begun = this.beginCheckpoint();
+        let started = match (begun) {
+            Ok(j) => j,
+            Err(e) => {
+                this.endBackup();
+                return Err(e);
+            }
+        };
+        match (started) {
+            Some(j) => {
+                var job = j;
+                job.collect = true;
+                // The uploads' parts as of the checkpoint's LSN: the job encodes the uploads it took now.
+                match (this.noteUploadExtents(mut job.extentIds)) {
+                    Ok() => {}
+                    Err(e) => {
+                        this.checkpointAbandoned(mut job);
+                        this.endBackup();
+                        return Err(StoreError.OutOfMemory(e));
+                    }
+                }
+                return Ok(BackupCheckpoint.Job(job));
+            }
+            null => {
+                var ids = Vector<u64>.create();
+                match (this.noteAllExtents(mut ids)) {
+                    Ok() => {}
+                    Err(e) => {
+                        this.endBackup();
+                        return Err(StoreError.OutOfMemory(e));
+                    }
+                }
+                return Ok(BackupCheckpoint.Ready(ids));
+            }
+        }
+    }
+
+    /// Every extent the store's versions and uploads name now.
+    fn noteAllExtents(borrow this, ids: borrow mut Vector<u64>) -> Result<void, AllocError> {
+        var cursor = this.state.index.first();
+        loop {
+            let at = match (cursor) {
+                Some(c) => c,
+                null => { break; }
+            };
+            cursor = this.state.index.next(at);
+            var slot = this.state.index.slotAt(at);
+            while (slot != NO_VERSION_SLOT) {
+                noteExtents(ids, borrow this.state.index.versionAt(slot).extents)?;
+                slot = this.state.index.olderOf(slot);
+            }
+        }
+        return this.noteUploadExtents(ids);
+    }
+
+    /// Every extent the uploads' parts name now.
+    fn noteUploadExtents(borrow this, ids: borrow mut Vector<u64>) -> Result<void, AllocError> {
+        for (i in 0..this.state.uploads.length()) {
+            let u = this.state.uploads.valueAt(i);
+            for (p in 0..u.parts.length) { noteExtents(ids, borrow u.parts[p].extents)?; }
+        }
+        return Ok();
+    }
+
+    /// The backup's files of the newest checkpoint (ADR-0161 §1), under the store, once the backup's checkpoint is
+    /// published: the job that links them, with the checkpoint and the segments before the one its replay starts in
+    /// linked, and that one's header written as an empty segment. Its extents are linked by the job's steps, without
+    /// the store; the hold keeps them meanwhile.
+    fn backupFiles(
+        borrow this,
+        root: StringView,
+        takenMillis: i64,
+        extents: Vector<u64>,
+    ) -> Result<BackupJob, StoreError> {
+        let lsn = this.checkpointLsn;
+        let start = this.checkpointSegment;
+        var job = BackupJob.begin(root, this.extentDir.view(), lsn, start, takenMillis, extents)?;
+        match (this.linkJournalInto(mut job)) {
+            Ok() => {}
+            Err(e) => {
+                job.abandon();
+                return Err(e);
+            }
+        }
+        return Ok(job);
+    }
+
+    fn linkJournalInto(borrow this, job: borrow mut BackupJob) -> Result<void, StoreError> {
+        // A store that never wrote a checkpoint has written nothing (the backup's checkpoint is taken first): its
+        // backup is an empty store.
+        if (job.lsn == 0) { return Ok(); }
+        let dir = this.dir.view();
+        job.linkFile(checkpointPath(dir, job.lsn, false)?.view(), checkpointName(job.lsn)?.view())?;
+        let ids = listSegmentIds(dir)?;
+        for (k in 0..ids.length) {
+            let id = ids[k];
+            if (id >= job.segment) { continue; }
+            job.linkFile(segmentPath(dir, id)?.view(), segmentName(id)?.view())?;
+        }
+        job.copyHead(segmentPath(dir, job.segment)?.view(), segmentName(job.segment)?.view(), SEGMENT_HEADER_LEN)?;
+        return Ok();
+    }
+
+    /// Ends a backup's hold: what it kept goes now, or when its readers are done.
+    fn endBackup(borrow mut this) {
+        if (!this.backupHold) { return; }
+        this.backupHold = false;
+        for (i in 0..this.held.length) {
+            match (this.deferred.push(this.held[i])) {
+                Ok() => {}
+                // Left on disk for the next open's orphan sweep; its bytes are no longer counted.
+                Err(_) => {
+                    let b = this.held[i].fileBytes;
+                    this.deferredBytes = if (this.deferredBytes > b) this.deferredBytes - b else 0;
+                }
+            }
+        }
+        this.held.clear();
+        this.reapDeferred();
+    }
+
+    /// Whether a backup holds the store's removals.
+    fn backupHeld(borrow this) -> bool => this.backupHold;
+
+    /// Takes a backup into `root` (ADR-0161), holding the store throughout: the steps a server runs with its lock
+    /// released between them, in a row. Keeps the newest `keep` backups. Returns the backup's job, finished.
+    fn backup(
+        borrow mut this,
+        root: StringView,
+        takenMillis: i64,
+        tool: StringView,
+        keep: usize,
+    ) -> Result<BackupJob, StoreError> {
+        let extents = match (this.beginBackup()?) {
+            BackupCheckpoint.Job(j) => {
+                var job = j;
+                match (this.backupCheckpointInARow(mut job)) {
+                    Ok() => {}
+                    Err(e) => {
+                        this.endBackup();
+                        return Err(e);
+                    }
+                }
+                job.takeExtentIds()
+            }
+            BackupCheckpoint.Ready(ids) => ids,
+        };
+        let made = this.backupFiles(root, takenMillis, extents);
+        var job = match (made) {
+            Ok(j) => j,
+            Err(e) => {
+                this.endBackup();
+                return Err(e);
+            }
+        };
+        let linked = BackupJob.linkAll(mut job, tool, keep);
+        this.endBackup();
+        match (linked) {
+            Ok() => {}
+            Err(e) => {
+                job.abandon();
+                return Err(e);
+            }
+        }
+        return Ok(job);
+    }
+
+    /// A backup's checkpoint, its steps in a row: published, or abandoned on an error.
+    fn backupCheckpointInARow(borrow mut this, job: borrow mut CheckpointJob) -> Result<void, StoreError> {
+        loop {
+            let finished = match (this.checkpointStep(job, CHECKPOINT_STEP_ENTRIES)) {
+                Ok(f) => f,
+                Err(e) => {
+                    job.abandon();
+                    return Err(e);
+                }
+            };
+            match (job.flush()) {
+                Ok() => {}
+                Err(e) => {
+                    this.checkpointAbandoned(job);
+                    return Err(e);
+                }
+            }
+            if (finished) { break; }
+        }
+        match (job.publish()) {
+            Ok(size) => { this.checkpointPublished(job, size); }
+            Err(e) => {
+                this.checkpointAbandoned(job);
+                return Err(e);
+            }
+        }
+        return Ok();
     }
 
     /// The newest checkpoint: its index, the term of its entry, and the segment recovery starts in.

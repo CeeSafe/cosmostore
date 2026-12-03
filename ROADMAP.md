@@ -7742,3 +7742,22 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - `cosmostore restore`, and a restore drill on each box;
   - `node` refused for now.
 - **For the owner:** the defaults, or changes to them.
+
+### 3 Dec 2026: M48 slice 1: the store's backup (ADR-0161)
+
+- **The owner:** "Go ahead with these defaults.".
+- **A backup is a store directory of hard links:**
+  - the backup's checkpoint;
+  - the segments before the one its replay starts in;
+  - that one's header, as an empty segment;
+  - the extents the checkpoint names, noted by the checkpoint's own steps.
+  A hold keeps every extent and segment from removal until the links are made. A backup counts once its `BACKUP`
+  is whole.
+- **`Fs.link`** is a fault point, tracked by the crash model.
+- **The design changed in one point:** completion is a whole `BACKUP`, not a rename. A renamed directory's children
+  escaped the crash model, and a missing sync of `extents/` passed the sweep that way.
+- **The checks:**
+  - 10 new tests (614 in all), including four fault sweeps;
+  - the crash sweep also crashes after a finished backup;
+  - four mutants fail them (no hold, no segment header, no sync of `extents/`, no sync of `BACKUP`);
+  - the five smokes pass.

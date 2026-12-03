@@ -1,0 +1,332 @@
+// Backups of a running store (ADR-0161): a checkpoint, the segments before the one its replay starts in, and the
+// extents it names, as hard links in `<root>/<name>/`, which opens as a store. The store begins one under its lock
+// (`ObjectStore.beginBackup`, `backupFiles`); this job links the extents in steps without the store, syncs every
+// directory, and only then writes `BACKUP`: a backup's directory without it is one left part way, never listed, and
+// removed by the next backup. No directory is renamed. Every file it links is one the store no longer writes, and the
+// store's backup hold keeps each from removal until the job ends.
+
+/// The backup's description, `BACKUP`, is its last file: a directory without one is not a backup.
+const BACKUP_MANIFEST: StringView = "BACKUP";
+/// `<YYYYMMDD>T<HHMMSS>Z-<16 hex>`: the time it was taken, then the checkpoint's LSN.
+const BACKUP_NAME_LEN: usize = 33;
+/// The extents a step links without the store: a few milliseconds of links.
+const BACKUP_LINK_STEP: usize = 2000;
+
+/// A backup being taken: its files linked into `<root>/<name>/`, its extents a step at a time.
+struct BackupJob {
+    /// `<time>-<lsn>`.
+    name: String;
+    /// The checkpoint's LSN, and the segment its replay starts in.
+    lsn: u64;
+    segment: u64;
+    takenMillis: i64;
+    /// The files linked or written, and their bytes (the extents' bytes are not read: they are counted).
+    files: u64;
+    bytes: u64;
+    private root: String;
+    /// `<root>/<name>`, and its `extents/`.
+    private path: String;
+    private pathExtents: String;
+    private extentSource: String;
+    /// The extents the checkpoint names, ascending, each once.
+    private extents: Vector<u64>;
+    private next: usize;
+    /// `BACKUP`'s file lines so far.
+    private manifest: String;
+
+    /// Starts the job: removes any backup left part way under `root`, and makes `<root>/<name>/extents/`.
+    fn begin(
+        root: StringView,
+        extentSource: StringView,
+        lsn: u64,
+        segment: u64,
+        takenMillis: i64,
+        extents: Vector<u64>,
+    ) -> Result<BackupJob, StoreError> {
+        sio(Fs.ensureDirectory(root))?;
+        removeUnfinishedBackups(root)?;
+        var name = String.create();
+        appendBackupTime(mut name, takenMillis)?;
+        name.append("-")?;
+        appendHex16Text(mut name, lsn)?;
+        let path = childOf(root, name.view())?;
+        // A name taken already (two backups of one LSN in one second) is not reused.
+        if (sio(Fs.exists(path.view()))?) { return Err(StoreError.BackupBusy); }
+        sio(Fs.ensureDirectory(path.view()))?;
+        let pathExtents = childOf(path.view(), "extents")?;
+        sio(Fs.ensureDirectory(pathExtents.view()))?;
+        var ids = extents;
+        ids.viewMut().sortBy((a, b) => if (a < b) -1 else if (a > b) 1 else 0);
+        // A version's extents may be another's too (a copy): each is linked once.
+        var k: usize = 1;
+        while (k < ids.length) {
+            if (ids[k] == ids[k - 1]) { let _ = ids.remove(k); } else { k += 1; }
+        }
+        return Ok(BackupJob {
+            name: name,
+            lsn: lsn,
+            segment: segment,
+            takenMillis: takenMillis,
+            files: 0,
+            bytes: 0,
+            root: textCopy(root)?,
+            path: path,
+            pathExtents: pathExtents,
+            extentSource: textCopy(extentSource)?,
+            extents: ids,
+            next: 0,
+            manifest: String.create(),
+        });
+    }
+
+    /// Links `source` into the backup as `name`, noting it in `BACKUP`.
+    fn linkFile(borrow mut this, source: StringView, name: StringView) -> Result<void, StoreError> {
+        let size = sio(sio(DurableFile.openRead(source))?.size())?;
+        let target = childOf(this.path.view(), name)?;
+        sio(Fs.link(source, target.view()))?;
+        this.noteFile(name, size)?;
+        return Ok();
+    }
+
+    /// Writes the first `length` bytes of `source` into the backup as `name`: the segment replay starts in, whose
+    /// records after the checkpoint are not the backup's, as an empty segment with its header (ADR-0161 §1).
+    fn copyHead(borrow mut this, source: StringView, name: StringView, length: usize) -> Result<void, StoreError> {
+        var head = Vector<u8>.create();
+        head.resize(length, 0)?;
+        sio(sio(DurableFile.openRead(source))?.readExactAt(mut head.viewMut(), 0))?;
+        let target = childOf(this.path.view(), name)?;
+        let file = sio(DurableFile.createNew(target.view()))?;
+        sio(file.writeAt(head.view(), 0))?;
+        sio(file.syncData())?;
+        this.noteFile(name, length as u64)?;
+        return Ok();
+    }
+
+    fn noteFile(borrow mut this, name: StringView, size: u64) -> Result<void, AllocError> {
+        this.manifest.append("file ")?;
+        this.manifest.append(name)?;
+        this.manifest.append(" ")?;
+        this.manifest.appendNumber(size)?;
+        this.manifest.append("\n")?;
+        this.files += 1;
+        this.bytes += size;
+        return Ok();
+    }
+
+    /// Links up to `max` more extents (I/O, without the store). Returns whether all are linked.
+    fn linkStep(borrow mut this, max: usize) -> Result<bool, StoreError> {
+        var n: usize = 0;
+        while (n < max && this.next < this.extents.length) {
+            let id = this.extents[this.next];
+            let source = extentPath(this.extentSource.view(), id)?;
+            let target = extentPath(this.pathExtents.view(), id)?;
+            sio(Fs.link(source.view(), target.view()))?;
+            this.next += 1;
+            n += 1;
+        }
+        return Ok(this.next == this.extents.length);
+    }
+
+    /// The extents linked so far, and in all.
+    fn extentsLinked(borrow this) -> usize => this.next;
+
+    fn extentCount(borrow this) -> usize => this.extents.length;
+
+    /// Links every extent, then finishes (`ObjectStore.backup`, and tests).
+    fn linkAll(job: borrow mut BackupJob, tool: StringView, keep: usize) -> Result<void, StoreError> {
+        while (!job.linkStep(BACKUP_LINK_STEP)?) {}
+        return job.finish(tool, keep);
+    }
+
+    /// Finishes the backup (I/O, without the store): its directories synced, so every link is durable, then `BACKUP`
+    /// written and synced, and the directory synced again. Then removes the oldest complete backups past `keep`.
+    fn finish(borrow mut this, tool: StringView, keep: usize) -> Result<void, StoreError> {
+        sio(Fs.syncDirectory(this.pathExtents.view()))?;
+        sio(Fs.syncDirectory(this.path.view()))?;
+        var text = String.create();
+        text.append("cosmostore backup 1\ntool ")?;
+        text.append(tool)?;
+        text.append("\nlsn ")?;
+        text.appendNumber(this.lsn)?;
+        text.append("\nsegment ")?;
+        text.appendNumber(this.segment)?;
+        text.append("\ntaken ")?;
+        text.appendNumber(this.takenMillis)?;
+        text.append("\n")?;
+        text.append(this.manifest.view())?;
+        text.append("extents ")?;
+        text.appendNumber(this.extents.length as u64)?;
+        text.append("\nend\n")?;
+        let manifest = childOf(this.path.view(), BACKUP_MANIFEST)?;
+        let file = sio(DurableFile.createNew(manifest.view()))?;
+        sio(file.writeAt(text.bytes(), 0))?;
+        sio(file.syncData())?;
+        sio(Fs.syncDirectory(this.path.view()))?;
+        pruneBackups(this.root.view(), keep)?;
+        return Ok();
+    }
+
+    /// Gives the backup up: what was linked goes (the files themselves stay: they are the store's).
+    fn abandon(borrow this) { removeBackupTree(this.path.view()); }
+
+    /// `<root>/<name>`.
+    fn directory(borrow this) -> StringView => this.path.view();
+}
+
+/// What a store hands a backup's job: its checkpoint and the extents it names (ADR-0161 §1). `Job` is a checkpoint to
+/// write in steps, its steps noting the extents; `Ready` is the extents of the store's newest checkpoint, when nothing
+/// was written since it.
+enum BackupCheckpoint {
+    Job(CheckpointJob),
+    Ready(Vector<u64>),
+}
+
+/// The complete backups under `root`, oldest first: directories with a backup's name and a `BACKUP`.
+fn listBackupNames(root: StringView) -> Result<Vector<String>, StoreError> {
+    var out = Vector<String>.create();
+    let names = match (Directory.list(root)) {
+        Ok(n) => n,
+        Err(IoError.NotFound) => { return Ok(out); }
+        Err(e) => { return Err(StoreError.Io(IoFailure.of(IoOp.Open, e))); }
+    };
+    for (i in 0..names.length) {
+        let n = names[i].view();
+        if (isBackupName(n) && backupComplete(root, n)?) { out.push(textCopy(n)?)?; }
+    }
+    out.viewMut().sortBy((a, b) => a.view().compare(b.view()));
+    return Ok(out);
+}
+
+/// Whether `<root>/<name>` holds its `BACKUP`, whole: ending with its `end` line, which is written last.
+fn backupComplete(root: StringView, name: StringView) -> Result<bool, StoreError> {
+    let dir = childOf(root, name)?;
+    let manifest = childOf(dir.view(), BACKUP_MANIFEST)?;
+    if (!sio(Fs.exists(manifest.view()))?) { return Ok(false); }
+    let text = readBackupManifest(manifest.view())?;
+    return Ok(text.view().endsWith("\nend\n".bytes()));
+}
+
+/// A backup's `BACKUP`, whole; at most 1 MiB (it lists the checkpoint and the segments, not the extents).
+fn readBackupManifest(path: StringView) -> Result<Vector<u8>, StoreError> {
+    let file = sio(DurableFile.openRead(path))?;
+    let size = sio(file.size())?;
+    var text = Vector<u8>.create();
+    if (size > 1048576) { return Ok(text); }
+    text.resize(size as usize, 0)?;
+    sio(file.readExactAt(mut text.viewMut(), 0))?;
+    return Ok(text);
+}
+
+fn isBackupName(n: StringView) -> bool {
+    if (n.length != BACKUP_NAME_LEN) { return false; }
+    let b = n.bytes();
+    return b[8] == 'T' && b[15] == 'Z' && b[16] == '-';
+}
+
+/// Removes the oldest complete backups under `root` past the newest `keep`, then syncs `root`.
+fn pruneBackups(root: StringView, keep: usize) -> Result<void, StoreError> {
+    let names = listBackupNames(root)?;
+    if (names.length <= keep) { return Ok(); }
+    for (i in 0..names.length - keep) {
+        let path = childOf(root, names[i].view())?;
+        removeBackupTree(path.view());
+    }
+    sio(Fs.syncDirectory(root))?;
+    return Ok();
+}
+
+/// Removes every backup directory under `root` without its `BACKUP`: one a crash or a failure left part way, never
+/// listed.
+fn removeUnfinishedBackups(root: StringView) -> Result<void, StoreError> {
+    let names = match (Directory.list(root)) {
+        Ok(n) => n,
+        Err(_) => { return Ok(); }
+    };
+    var removed = false;
+    for (i in 0..names.length) {
+        let n = names[i].view();
+        if (!isBackupName(n) || backupComplete(root, n)?) { continue; }
+        let path = childOf(root, n)?;
+        removeBackupTree(path.view());
+        removed = true;
+    }
+    if (removed) { sio(Fs.syncDirectory(root))?; }
+    return Ok();
+}
+
+/// Removes a directory and everything below it, best effort: what is left is removed by the next attempt.
+fn removeBackupTree(path: StringView) {
+    match (File.kind(path)) {
+        Ok(Some(PathKind.Directory)) => {}
+        Ok(Some(_)) => {
+            let _ = Fs.unlink(path);
+            return;
+        }
+        _ => { return; }
+    }
+    match (Directory.list(path)) {
+        Ok(names) => {
+            for (i in 0..names.length) {
+                match (childOf(path, names[i].view())) {
+                    Ok(child) => { removeBackupTree(child.view()); }
+                    Err(_) => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    let _ = Fs.removeDirectory(path);
+}
+
+fn childOf(dir: StringView, name: StringView) -> Result<String, AllocError> {
+    var p = String.create();
+    p.append(dir)?;
+    p.append("/")?;
+    p.append(name)?;
+    return Ok(p);
+}
+
+fn textCopy(s: StringView) -> Result<String, AllocError> {
+    var out = String.create();
+    out.append(s)?;
+    return Ok(out);
+}
+
+/// `YYYYMMDDTHHMMSSZ` of Unix milliseconds, in UTC.
+fn appendBackupTime(out: borrow mut String, millis: i64) -> Result<void, AllocError> {
+    let seconds = if (millis < 0) 0i64 else millis / 1000;
+    let days = seconds / 86400;
+    let rest = seconds % 86400;
+    // Days to a civil date (H. Hinnant's algorithm), for days since 1970 (never negative here).
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if (mp < 10) mp + 3 else mp - 9;
+    let year = yoe + era * 400 + (if (month <= 2) 1i64 else 0i64);
+    appendDigits(out, year, 4)?;
+    appendDigits(out, month, 2)?;
+    appendDigits(out, day, 2)?;
+    out.append("T")?;
+    appendDigits(out, rest / 3600, 2)?;
+    appendDigits(out, (rest % 3600) / 60, 2)?;
+    appendDigits(out, rest % 60, 2)?;
+    out.append("Z")?;
+    return Ok();
+}
+
+fn appendDigits(out: borrow mut String, value: i64, width: usize) -> Result<void, AllocError> {
+    var digits = [0u8; 8];
+    var v = value;
+    var i = width;
+    while (i > 0) {
+        i -= 1;
+        digits[i] = '0' + truncate<u8>(v % 10);
+        v /= 10;
+    }
+    out.append(StringView.fromUtf8(digits[0..width]) ?? "")?;
+    return Ok();
+}

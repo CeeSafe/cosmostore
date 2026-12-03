@@ -1,6 +1,7 @@
 # ADR-0161: backups of a running server (M48)
 
-**Status:** proposed, 3 Dec 2026. M48 is ADR-0160's item A (the owner: "A.").
+**Status:** proposed, 3 Dec 2026; its defaults taken by the owner ("Go ahead with these defaults."). M48 is ADR-0160's
+item A (the owner: "A.").
 
 ## Context
 
@@ -43,9 +44,10 @@
      3. without the lock, link the extents in steps, while a **backup hold** stops two things:
         - `reapExtents` unlinking an extent that died after L (it defers them all, then reaps when the hold ends);
         - compaction deleting a segment before S;
-     4. write `BACKUP`, sync every directory, and rename `<name>.partial` to `<name>`, then sync the backup
-        directory.
-     - A crash or error leaves a `.partial` directory, which the next backup or open removes and never counts.
+     4. sync every directory of the backup, then write `BACKUP`, sync it, and sync the backup's directory again.
+        No directory is renamed (as built; slice 1).
+     - A backup is complete only once its `BACKUP` is whole, ending with its `end` line. A crash or error leaves a
+       directory without one, which is never listed and which the next backup removes.
    - **The cost:** about 280,000 links on hanan, a few seconds, and no bytes written but the checkpoint's. A backup
      keeps the extents it names on disk until it is removed, so the store's deletes free their space only then.
      The store's own space accounting does not count a backup.
@@ -144,3 +146,51 @@
   so space frees later than it does today: about two days later, with `--backup-keep 2`.
 - **A restore has been tried** before it is needed.
 - **The boxes trust each other a little:** each can write into one directory on the other, and nothing else.
+
+## As built
+
+- **Slice 1, the store's backup:**
+  - **`Fs`:**
+    - `Fs.link` (`IoOp.Link`, a fault point). The crash model tracks a link like a rename that keeps its source:
+      the new name holds the source's synced length, and is durable once its directory is synced.
+    - `Fs.exists`, read-only.
+  - **`ObjectStore`:**
+    - `beginBackup` starts the hold and the backup's checkpoint. When something was written since the newest
+      checkpoint, that checkpoint is a job whose steps note every extent they encode (`CheckpointJob.collect`), with
+      the uploads' parts noted at its start. When nothing was written, the extents the store names now, which are
+      that checkpoint's. A second backup is `BackupBusy`; a cluster shard's store is `BackupNotSupported`.
+    - `backupFiles` links the checkpoint and the segments before S, and writes S's 64-byte header as an empty
+      segment. Recovery needs segment S to exist, and the backup holds none of its records.
+    - `endBackup` ends the hold: the extents retired meanwhile join the deferred ones and are reaped. During the
+      hold, `reapExtents` and `reapDeferred` unlink nothing, and compaction removes no segment.
+    - `backup(...)` runs the whole thing in a row, as `checkpoint()` does. The server drives the same steps with its
+      lock released between them (slice 2).
+  - **`BackupJob`** (`src/store/backup.cee`):
+    - it links the extents, deduplicated, a step at a time without the store;
+    - its `finish` syncs `extents/` and the backup's directory, then writes `BACKUP` and syncs it and the directory;
+    - it removes the oldest complete backups past `keep`, and any backup left without a whole `BACKUP`.
+    - `BACKUP` holds the tool, L, S, the time taken, each file's name and size, and the extents' count.
+    - Names are `<YYYYMMDD>T<HHMMSS>Z-<L as 16 hex>`, in UTC.
+  - **The design changed in one point:** completion is a whole `BACKUP`, not a rename of `<name>.partial`. The
+    crash model tracks paths, so a renamed directory's children escaped it. With the rename, removing the sync of
+    `extents/` passed the crash sweep.
+  - **Tests** (`src/store/backup_tests.cee`, 10):
+    - a backup opens as the store it was taken of: byte for byte, with the upload's part, `verify` clean, no
+      orphan extent, a later write absent;
+    - the case with nothing new since the checkpoint;
+    - an empty store's backup;
+    - the hold, with an extent-backed key replaced and two deleted between the backup's steps;
+    - `BackupBusy`;
+    - the kept count, and a backup left part way removed;
+    - the UTC names;
+    - four fault sweeps (once, sticky, torn, crash). The crash sweep cuts the store and its backups together, and
+      also crashes after a finished backup, which must survive whole.
+  - **Mutants checked:** each of these fails a test:
+    - no hold;
+    - no S header;
+    - no sync of `extents/`;
+    - no sync of `BACKUP`'s data.
+
+    One survives: no sync of the backup's directory before `BACKUP` is written. The model syncs a directory's
+    entries all or none, so it cannot lose the links while keeping `BACKUP`, as a real file system may. That sync
+    is kept.
