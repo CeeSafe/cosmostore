@@ -23,7 +23,8 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
   - `cosmostore: the journal failed`;
   - `cosmostore: maintenance failed: `;
   - `cosmostore: a backup failed: `;
-  - `ended short` (M44).
+  - `ended short` (M44);
+  - `cosmostore: a replica was refused` (replication, ADR-0077).
   The stats endpoint does not yet say whether the journal failed, nor the last backup.
 
 ## Decision (proposed; the defaults are marked)
@@ -41,8 +42,8 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
    - **copy received:** the newest complete copy from the other box, in `/data/cosmostore-copies/<peer>/`, is under
      26 h old. This is how a box that stopped sending is seen: by its peer;
    - **disk:** `/data` has at least 15 % free *(default)*;
-   - **log:** no `the journal failed`, `maintenance failed`, `a backup failed` or `ended short` line since the
-     check before (`docker logs --since`). Such a line fails the check for that run, with the lines as its detail.
+   - **log:** no `the journal failed`, `maintenance failed`, `a backup failed`, `ended short` or `a replica was
+     refused` line since the check before (`docker logs --since`). Such a line fails the check for that run, with the lines as its detail.
    Each result is also one JSON message, `{"box", "check", "status", "detail", "at"}`, written as a line under the
    subject `cosmostore.<box>.health.<check>`. A later NATS publisher can take the same lines. Nothing else changes
    for that move.
