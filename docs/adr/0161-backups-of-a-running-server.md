@@ -245,3 +245,30 @@ item A (the owner: "A.").
     - retention over 60 dated copies keeps one a day for 7 days plus up to 4 weeks, and removes a part-way copy;
     - a server that is down fails the run with a line and changes nothing there.
   - **Version 0.2.0,** for the release `v0.2.0` the boxes take in slice 4.
+- **Slice 4, the boxes** (the owner: "Go ahead"):
+  - **`v0.2.0`** (`4a89571`) was the first tag through ADR-0159's CI gate and single-image push:
+    `ghcr.io/ceesafe/cosmostore:0.2.0`, after the S3, stop and backup smokes passed on Linux.
+  - **binfadel** (14:35:25Z) and **hanan** (14:42:25Z) run it:
+    - `command:` adds `--backup-dir /data/cosmostore/backups --backup-keep 2`;
+    - healthy in about 8 s; 0 journal records replayed; opened in 0.26 s and 2.90 s;
+    - HEAD and GET latencies as before, invoice links 200, zatca without storage errors;
+    - backups of the compose files `docker-compose.yml.bak-20261203-cosmostore-0.1.0`.
+  - **The receiving side differs from §3 in one point:** copies go to `/data/cosmostore-copies/<sending box>`, not
+    `/data/backups/<box>`, since hanan's `/data/backups` holds other archives (CosmoKvD's, July 2026).
+    - Each box has a `cosmobackup` system user. Its `authorized_keys` holds the other box's new ed25519 key with
+      `from="<that box's address>",command="/usr/bin/rrsync /data/cosmostore-copies/<that box>",restrict`.
+    - Tested both ways: rsync lists, and a shell command is refused by rrsync.
+    - Each sender knows the receiver's ed25519 host key, and the script checks it strictly.
+  - **The first runs, by hand:**
+    - **binfadel's:** a backup of 32,800 extents and 1.1 GB of checkpoint and segments in 0.4 s; 15 GB sent to
+      hanan in 279 s.
+    - **hanan's:** 278,243 extents and 9.8 GB in 6.1 s; 92 GB sent to binfadel in 27.6 min.
+    - The first try on binfadel failed: `backup.sh` read the backup's name with a pattern that took no hex letters,
+      which binfadel's LSN has. It now parses the answer as JSON (`af8f861`).
+  - **The drills,** each box's copy on the other box, in a scratch directory removed afterwards:
+    - **binfadel's on hanan:** restored and checked, 127,941 objects and 15.9 GB with no problem, in 44 s. A
+      throwaway server on 127.0.0.1 answered 50 of 50 sampled invoice PDFs byte for byte as binfadel does.
+    - **hanan's on binfadel:** 1,112,984 objects and 97.4 GB with no problem, in 480 s; 50 of 50 as hanan
+      serves them. That drill runs detached (`/root/cosmostore-backup/drill.sh`), since an SSH session dropped
+      the first try.
+  - **`cosmostore-backup.timer` is enabled on both:** daily at 02:30 box time, the first run on 4 Dec 2026.

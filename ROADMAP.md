@@ -7786,3 +7786,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **`deploy/backup_test.sh`** (16 checks) in CI: the copy restores; the second shares the first's extents by inode;
   retention over 60 dated copies; a down server fails cleanly.
 - **0.2.0** carries backups; it is tagged once CI is green, for slice 4.
+
+### 3 Dec 2026: M48 slice 4: both boxes back up each night to the other; both drills passed (ADR-0161)
+
+- **The owner:** "Go ahead".
+- **`v0.2.0`** published (the first tag through the CI gate); binfadel and hanan run it with `--backup-dir`.
+- **Each box's backups go to the other** as `cosmobackup`, limited by rrsync to `/data/cosmostore-copies/<box>`:
+  - hanan's first: 6.1 s on the server, 92 GB sent in 27.6 min;
+  - binfadel's: 0.4 s, 15 GB in 279 s.
+- **The drills:** each box's copy restored on the other, checked (`fsck`: no problem), served, and 50 of 50
+  sampled invoice PDFs byte for byte as production serves them.
+- **The timers run daily at 02:30,** from 4 Dec 2026.
+- **Fixed on the way:** `backup.sh` read a backup's name with a pattern that took no hex letters (`af8f861`).
+- **Next:** slice 5, the exit review.
