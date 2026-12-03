@@ -103,6 +103,11 @@ writer=
 name=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["name"])' "$work/backup.json" 2> /dev/null)
 check "it answers its name" "$(echo "$name" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$')" 1
 check "and logs a line" "$(grep -c "cosmostore: backup $name" "$work/server.log")" 1
+# The stats a box's health checks read (ADR-0163 §1).
+stat() { admin stats | python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
+check "stats: the journal has not failed" "$(stat 'd["journalFailed"]')" False
+check "stats: backups are on" "$(stat 'd["backupDir"]')" True
+check "stats: the last backup is it" "$(stat 'd["lastBackup"]["name"]')" "$name"
 check "backups lists it" "$(admin backups | python3 -c 'import json,sys; print([b["name"] for b in json.load(sys.stdin)["backups"]])')" "['$name']"
 
 # Only the first key, and one at a time is checked by the store's tests.
@@ -168,6 +173,7 @@ start "$work/store" "$port" "$work/server.log"
 server=$started
 admin backup > /dev/null 2> "$work/none.err"
 check "without --backup-dir it is NotImplemented" "$(grep -c NotImplemented "$work/none.err")" 1
+check "and the stats say so" "$(stat '(d["backupDir"], d["lastBackup"])')" "(False, None)"
 kill "$server"
 wait "$server" 2> /dev/null
 server=

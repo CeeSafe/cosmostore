@@ -1,6 +1,8 @@
 # ADR-0163: being told when production is wrong (M49)
 
-**Status:** proposed, 3 Dec 2026. M49 is ADR-0162's item A, by mail only, ready for NATS later (the owner: "A with
+**Status:** proposed, 3 Dec 2026; the owner named the address to mail, and its defaults stand as proposed (the owner
+changed none). The address is kept in the boxes' `health.conf` only, not in this public repository. M49 is ADR-0162's
+item A, by mail only, ready for NATS later (the owner: "A with
 mail only, ready for NATS later. Our mailserver has transactional email feature so send mail transactionally.").
 
 ## Context
@@ -108,3 +110,13 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
 - **The weekly summary** makes silence mean that all is well.
 - **Moving the checks onto NATS** later means publishing the lines it already writes. The mail becomes one
   subscriber.
+
+## As built
+
+- **Slice 1:** `GET /_cosmostore/stats` gains:
+  - `journalFailed`;
+  - `backupDir`;
+  - `lastBackup`: `{name, taken, takenMillis}`, read from the newest backup's `BACKUP` on a worker thread, or null.
+
+  `tools/backup_smoke.sh` checks all three with and without `--backup-dir` (22 checks), and a store test checks
+  `newestBackup`. Version 0.3.0. 618 tests and the S3, backup, cluster S3, cluster and stop smokes pass.
