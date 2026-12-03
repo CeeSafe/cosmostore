@@ -7612,3 +7612,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the exit review's important finding and 3 minor ones fixed; M2, M3 and N2 kept with their reasons.
 - **Production:** hanan runs `2d18eaf`, without M45 or M46, until it is redeployed.
 - **Next:** the owner's choice of M47.
+
+### 3 Dec 2026: hanan runs 26dfc94 (M45 and M46)
+
+- **The owner:** "Yes, go ahead re-deploy the latest on hanan".
+- **The build:** `26dfc94`'s C (the source of `8864ba9`), CeeSafe.Web `b14efab`, ceesafec 0.95.46, compiled on the box in
+  `cosmostore-builder:26.04`; the image `cosmostore:26dfc94`, set in `/data/cee-proxy/docker-compose.yml` (a backup of
+  the file beside it).
+- **Since 05:55:52Z:** healthy in 8 s; the store opened in 2.84 s, its journal replaying 0 records after the old
+  server's stop. HEAD 300/300 and GET 50/50 answered 200, an invoice link through `s3.hanan` answered 200, and ZATCA
+  logged no storage error.
