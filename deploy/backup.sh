@@ -13,7 +13,7 @@
 # The config file sets, as shell variables:
 #   BOX           this box's name, as the other box keeps its copies under it (`hanan`)
 #   DEST          rsync's destination: `cosmobackup@<other box>:` with rrsync on the other side rooted at
-#                 /data/backups/<BOX>, or a local directory (tests)
+#                 /data/cosmostore-copies/<BOX>, or a local directory (tests)
 #   BACKUP_DIR    the server's --backup-dir, as this host sees it (`/data/cosmostore/backups`)
 #   ADMIN         the command that runs `cosmostore admin` (default: `docker exec cosmostore cosmostore admin`)
 #   ENDPOINT      the server, as ADMIN reaches it (default: http://127.0.0.1:9200)
@@ -53,7 +53,7 @@ esac
 
 # 1. The backup.
 answer=$($ADMIN "$ENDPOINT" "$CREDENTIALS" backup) || fail "the server did not take a backup: $answer"
-name=$(printf '%s' "$answer" | sed -n 's/.*"name": "\([0-9TZ-]*\)".*/\1/p')
+name=$(printf '%s' "$answer" | python3 -c 'import json, sys; print(json.load(sys.stdin)["name"])' 2> /dev/null || true)
 [ -n "$name" ] || fail "no backup's name in the answer: $answer"
 [ -f "$BACKUP_DIR/$name/BACKUP" ] || fail "$BACKUP_DIR/$name/BACKUP is not there"
 
