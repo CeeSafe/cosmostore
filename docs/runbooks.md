@@ -432,6 +432,13 @@ on both boxes.
   - **Space:** a backup keeps the extents it names. An object deleted after a backup frees its space only when the
     last backup holding it goes, about two days later with two kept. A backup on the same volume does not survive
     the volume: copy it elsewhere (below).
+- **Off the box:** each box sends its backups to the other every night (`deploy/backup.sh`, run by
+  `cosmostore-backup.timer` at 02:30 box time).
+  - It goes as `cosmobackup`, whose key may only run rsync into `/data/backups/<box>/` there.
+  - There, the newest copy of each of the last 7 days and 4 weeks is kept; only new extents travel each night.
+  - `journalctl -u cosmostore-backup` shows each run's line, `FAILED` on a failure.
+  - To restore from the other box's copy, run `cosmostore restore /data/backups/<box>/<name> <new-store-dir>`
+    there, or copy it back first.
 - **Listing them:** `cosmostore admin <endpoint> <credentials-file> backups`. A backup is complete only once its
   `BACKUP` file is whole. A directory without one is a backup a crash or failure left part way; it is never listed,
   and the next backup removes it.

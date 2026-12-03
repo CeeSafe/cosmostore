@@ -228,3 +228,20 @@ item A (the owner: "A.").
     - a write to the restored store leaves the backup unchanged;
     - `backups`, the count kept, another key refused, NotImplemented without `--backup-dir`.
   - **The runbook's "Backups and restores"** replaces "Backup".
+- **Slice 3, off the box:**
+  - **`deploy/backup.sh <config>`** takes a backup through the container (`docker exec cosmostore cosmostore
+    admin … backup`), then sends it to the other box:
+    - with `rsync -aH --link-dest=../<the newest complete copy there>`, everything but `BACKUP`, then `BACKUP`;
+    - a copy there is complete exactly when its `BACKUP` is.
+    - It then keeps the newest copy of each of the last 7 days and 4 ISO weeks, removing the rest and any copy left
+      part way. It does this with an rsync of an empty directory, `--delete`, the kept ones excluded, so the
+      receiving key needs nothing but rsync through `rrsync`.
+    - It logs one line, or a `FAILED` line and status 1.
+  - **`deploy/cosmostore-backup.service` and `.timer`:** daily at 02:30 box time, `Persistent`, at nice 10 and idle
+    I/O. Plus `deploy/backup.conf.example`.
+  - **`deploy/backup_test.sh`,** 16 checks in CI, against a local server and a local directory as the other box:
+    - a copy arrives whole and restores clean;
+    - the second copy's extents are the first's files (one inode), and only the new ones travel;
+    - retention over 60 dated copies keeps one a day for 7 days plus up to 4 weeks, and removes a part-way copy;
+    - a server that is down fails the run with a line and changes nothing there.
+  - **Version 0.2.0,** for the release `v0.2.0` the boxes take in slice 4.

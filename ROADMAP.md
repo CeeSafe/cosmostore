@@ -7774,3 +7774,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   served and read back byte for byte, the backup unchanged by the restored store's writes.
 - **The runbook's "Backups and restores".**
 - **The checks:** 614 tests; the S3, backup, cluster S3, cluster, cluster stream, stop and TLS smokes.
+
+### 3 Dec 2026: M48 slice 3: the nightly copy to the other box; version 0.2.0 (ADR-0161)
+
+- **`deploy/backup.sh`:**
+  - a backup through the container;
+  - `rsync --link-dest` to the other box, `BACKUP` last;
+  - 7 daily and 4 weekly copies kept there, by an rsync of an empty directory, so the receiving key runs rsync only;
+  - a line per run.
+- **`cosmostore-backup.timer`:** daily at 02:30 box time.
+- **`deploy/backup_test.sh`** (16 checks) in CI: the copy restores; the second shares the first's extents by inode;
+  retention over 60 dated copies; a down server fails cleanly.
+- **0.2.0** carries backups; it is tagged once CI is green, for slice 4.
