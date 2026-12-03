@@ -120,3 +120,22 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
 
   `tools/backup_smoke.sh` checks all three with and without `--backup-dir` (22 checks), and a store test checks
   `newestBackup`. Version 0.3.0. 618 tests and the S3, backup, cluster S3, cluster and stop smokes pass.
+- **Slice 2:**
+  - **`deploy/health.py`** (Python 3, which both boxes have) holds the six checks, the JSON lines, the state and the
+    mail. Its config is `KEY=VALUE` lines.
+  - **The log check is one-shot:** its lines are mailed once and the next run does not mail "cleared", since there
+    is nothing to clear.
+  - **A refusal's reason is read:** the API answers a refusal with a 4xx, and its reason is in the body, which is
+    logged.
+  - **The units:** `cosmostore-health.timer` every 15 minutes, and `cosmostore-health-summary.timer` on Mondays at
+    08:00. Plus `deploy/health.conf.example`.
+  - **`deploy/health_test.sh`,** 23 checks, in CI, with a stand-in for the API:
+    - the server stopped and started;
+    - the disk's threshold;
+    - a reminder a day on;
+    - backups and copies 27 h old, in one mail;
+    - a failed backup run;
+    - a bad log line, mailed once with the line;
+    - a refused mail sent on the next run;
+    - the weekly summary;
+    - the JSON lines under `cosmostore.<box>.health.<check>`.
