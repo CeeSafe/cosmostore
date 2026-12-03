@@ -159,3 +159,18 @@ item A (the owner: "A.").
     - `compile.sh` built the release with clang and Homebrew's OpenSSL, and `cosmostore version` answered.
   - **Docker is not on this machine,** so the image's stages are first built and checked by slice 3's manual run, on
     GitHub's Linux runner.
+- **Slice 3:**
+  - **`.github/workflows/release.yml`** runs on a `v*` tag, or by hand without pushing. It checks the tag against
+    `ceesafe.toml` and `VERSION`, installs the pinned ceesafec with its archive's SHA-256 checked, and runs
+    `build.sh`. It then compiles in `builder` and runs `cosmostore version`, the S3 smoke and the stop smoke in
+    `check` against the image's binary, with the smoke's host names added. Only then does it build the runtime and,
+    on a tag, push `ghcr.io/ceesafe/cosmostore:<version>` and `latest`, labelled with the C's SHA-256.
+  - **The first manual run** found one check of the S3 smoke that was not portable: the multipart copy's ETag check
+    used macOS's `md5 -q` with no `md5sum` fallback, as every other check has. It is fixed (`209200c`).
+  - **The second manual run passed:**
+    - `cosmostore 0.1.0`;
+    - S3 smoke: all passed;
+    - stop smoke: 28 passed.
+    These are the first runs of both smokes on Linux in CI.
+  - **Slice 1's CI edit** broke the perf gate's base step, with an apostrophe inside `${…:-…}`. It is fixed
+    (`92ba5f7`), and every `run:` of both workflows now passes `bash -n`.

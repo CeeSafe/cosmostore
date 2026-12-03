@@ -7658,3 +7658,19 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **`cosmostore version`** prints `cosmostore 0.1.0`; CI checks it against `ceesafe.toml`.
 - **The checks:** 604 tests; the S3 smoke, the cluster S3 smoke (266), the cluster smoke (6), the cluster stream
   smoke (17) and the stop smoke (28), on a build that fetched CeeSafe.Web by its commit.
+
+### 3 Dec 2026: M47 slices 2 and 3: deploy/build.sh, the Dockerfile and release.yml; v0.1.0 tagged (ADR-0159)
+
+- **Slice 2** (`c99cde7`):
+  - `deploy/build.sh` emits the C twice from a commit, with the pinned compiler and CeeSafe.Web, and compares the two;
+  - `linkmanifest.py` places web_tls's shim and writes `compile.sh`;
+  - the Dockerfile has `builder`, `runtime` and `check` stages.
+- **Slice 3** (`cfa2c4a`): `release.yml` builds the release and compiles it. It runs `cosmostore version`, the S3
+  smoke and the stop smoke against the image's binary on Linux, then publishes `ghcr.io/ceesafe/cosmostore` on a
+  `v*` tag.
+  - The first manual run found an S3 smoke check that was not portable (`md5 -q`), fixed in `209200c`.
+  - The second passed: all of the S3 smoke and the stop smoke's 28. These are their first runs on Linux in CI.
+  - Slice 1's perf gate edit failed to parse; it is fixed (`92ba5f7`).
+- **v0.1.0 tagged** on this commit.
+- **For the owner, once:** set the package `cosmostore` (the organization's Packages) to public, or each box needs a
+  read-only token to pull it.
