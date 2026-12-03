@@ -41,7 +41,7 @@ struct BackupJob {
         lsn: u64,
         segment: u64,
         takenMillis: i64,
-        extents: Vector<u64>,
+        extents: borrow mut Vector<u64>,
     ) -> Result<BackupJob, StoreError> {
         sio(Fs.ensureDirectory(root))?;
         removeUnfinishedBackups(root)?;
@@ -55,7 +55,7 @@ struct BackupJob {
         sio(Fs.ensureDirectory(path.view()))?;
         let pathExtents = childOf(path.view(), "extents")?;
         sio(Fs.ensureDirectory(pathExtents.view()))?;
-        var ids = extents;
+        var ids = replace(mut extents, Vector<u64>.create());
         ids.viewMut().sortBy((a, b) => if (a < b) -1 else if (a > b) 1 else 0);
         // A version's extents may be another's too (a copy): each is linked once.
         var k: usize = 1;
@@ -330,3 +330,197 @@ fn appendDigits(out: borrow mut String, value: i64, width: usize) -> Result<void
     out.append(StringView.fromUtf8(digits[0..width]) ?? "")?;
     return Ok();
 }
+
+/// What a backup's `BACKUP` says (ADR-0161 §2): for `GET /_cosmostore/backups`, and a restore's checks.
+struct BackupInfo {
+    name: String;
+    tool: String;
+    lsn: u64;
+    segment: u64;
+    takenMillis: i64;
+    /// The checkpoint's and the segments' names and sizes.
+    fileNames: Vector<String>;
+    fileSizes: Vector<u64>;
+    bytes: u64;
+    extents: u64;
+}
+
+/// Reads `<root>/<name>/BACKUP`; null if it is not whole or does not parse.
+fn readBackupInfo(root: StringView, name: StringView) -> Result<BackupInfo?, StoreError> {
+    let dir = childOf(root, name)?;
+    let manifest = childOf(dir.view(), BACKUP_MANIFEST)?;
+    if (!sio(Fs.exists(manifest.view()))?) { return Ok(null); }
+    let text = readBackupManifest(manifest.view())?;
+    if (!text.view().endsWith("\nend\n".bytes())) { return Ok(null); }
+    var info = BackupInfo {
+        name: textCopy(name)?,
+        tool: String.create(),
+        lsn: 0,
+        segment: 0,
+        takenMillis: 0,
+        fileNames: Vector<String>.create(),
+        fileSizes: Vector<u64>.create(),
+        bytes: 0,
+        extents: 0,
+    };
+    let all = match (StringView.fromUtf8(text.view())) {
+        Some(t) => t,
+        null => { return Ok(null); }
+    };
+    for (line in all.split("\n")) {
+        if (line.startsWith("tool ")) {
+            info.tool.append(line[5..])?;
+        } else if (line.startsWith("lsn ")) {
+            info.lsn = line[4..].parseInt<u64>() ?? 0;
+        } else if (line.startsWith("segment ")) {
+            info.segment = line[8..].parseInt<u64>() ?? 0;
+        } else if (line.startsWith("taken ")) {
+            info.takenMillis = line[6..].parseInt<i64>() ?? 0;
+        } else if (line.startsWith("extents ")) {
+            info.extents = match (line[8..].parseInt<u64>()) {
+                Some(n) => n,
+                null => { return Ok(null); }
+            };
+        } else if (line.startsWith("file ")) {
+            let rest = line[5..];
+            var cut = rest.length;
+            while (cut > 0 && rest.bytes()[cut - 1] != ' ') { cut -= 1; }
+            if (cut == 0) { return Ok(null); }
+            let size = match (rest[cut..].parseInt<u64>()) {
+                Some(n) => n,
+                null => { return Ok(null); }
+            };
+            info.fileNames.push(textCopy(rest[0..cut - 1])?)?;
+            info.fileSizes.push(size)?;
+            info.bytes += size;
+        }
+    }
+    return Ok(Some(info));
+}
+
+/// What a restore did.
+struct RestoreReport {
+    files: u64;
+    extents: u64;
+    /// Files linked rather than copied: the backup and the new store are on one volume.
+    linked: u64;
+}
+
+/// Restores the backup at `<root>/<name>` into `target`, a directory that must not exist (ADR-0161 §4). Checks the
+/// backup first: its `BACKUP` whole, each file it lists there with its size, and as many extents as it says. Links
+/// what the store never writes again (the checkpoint, the sealed segments, the extents) when it can, else copies;
+/// always copies the segment replay starts in, which the restored store appends to, so the backup never changes.
+/// Then syncs the new directories. The caller opens and verifies the new store (`fsck`).
+fn restoreBackup(root: StringView, name: StringView, target: StringView) -> Result<RestoreReport, String> {
+    let info = match (readBackupInfo(root, name)) {
+        Ok(Some(i)) => i,
+        Ok(null) => { return Err(restoreMessage("not a complete backup (no whole BACKUP): ", name)); }
+        Err(e) => { return Err(restoreMessage("the backup cannot be read: ", storeErrorName(e))); }
+    };
+    match (Fs.exists(target)) {
+        Ok(false) => {}
+        _ => { return Err(restoreMessage("the new store's directory exists already: ", target)); }
+    }
+    let source = oomText(childOf(root, name))?;
+    let sourceExtents = oomText(childOf(source.view(), "extents"))?;
+    // The checks, before anything is written.
+    for (i in 0..info.fileNames.length) {
+        let path = oomText(childOf(source.view(), info.fileNames[i].view()))?;
+        let size = match (DurableFile.openRead(path.view())) {
+            Ok(f) => f.size().ok() ?? 0xFFFFFFFFFFFFFFFF,
+            Err(_) => { return Err(restoreMessage("a file the backup lists is missing: ", info.fileNames[i].view())); }
+        };
+        if (size != info.fileSizes[i]) {
+            return Err(restoreMessage("a file the backup lists has another size: ", info.fileNames[i].view()));
+        }
+    }
+    let extentNames = match (Directory.list(sourceExtents.view())) {
+        Ok(n) => n,
+        Err(_) => { return Err(restoreMessage("the backup has no extents directory: ", name)); }
+    };
+    if (extentNames.length as u64 != info.extents) {
+        return Err(restoreMessage("the backup's extents are not as many as it says: ", name));
+    }
+    let made = Fs.ensureDirectory(target);
+    if (made.isErr()) { return Err(restoreMessage("the new store's directory cannot be made: ", target)); }
+    let targetExtents = oomText(childOf(target, "extents"))?;
+    if (Fs.ensureDirectory(targetExtents.view()).isErr()) {
+        return Err(restoreMessage("the new store's extents directory cannot be made: ", target));
+    }
+    var report = RestoreReport { files: 0, extents: 0, linked: 0 };
+    let replayStart = oomText(segmentNameText(info.segment))?;
+    for (i in 0..info.fileNames.length) {
+        let fileName = info.fileNames[i].view();
+        let from = oomText(childOf(source.view(), fileName))?;
+        let to = oomText(childOf(target, fileName))?;
+        let mayLink = fileName != replayStart.view();
+        if (!placeFile(from.view(), to.view(), mayLink, mut report)) {
+            return Err(restoreMessage("a file could not be restored: ", fileName));
+        }
+        report.files += 1;
+    }
+    for (i in 0..extentNames.length) {
+        let from = oomText(childOf(sourceExtents.view(), extentNames[i].view()))?;
+        let to = oomText(childOf(targetExtents.view(), extentNames[i].view()))?;
+        if (!placeFile(from.view(), to.view(), true, mut report)) {
+            return Err(restoreMessage("an extent could not be restored: ", extentNames[i].view()));
+        }
+        report.extents += 1;
+    }
+    if (Fs.syncDirectory(targetExtents.view()).isErr() || Fs.syncDirectory(target).isErr()) {
+        return Err(restoreMessage("the new store's directories could not be synced: ", target));
+    }
+    return Ok(report);
+}
+
+/// Links `from` to `to` if `mayLink` and the volume allows, else copies it and syncs the copy.
+fn placeFile(from: StringView, to: StringView, mayLink: bool, report: borrow mut RestoreReport) -> bool {
+    if (mayLink && Fs.link(from, to).isOk()) {
+        report.linked += 1;
+        return true;
+    }
+    return copyWhole(from, to).isOk();
+}
+
+fn copyWhole(from: StringView, to: StringView) -> Result<void, StoreError> {
+    let src = sio(DurableFile.openRead(from))?;
+    let size = sio(src.size())?;
+    let dst = sio(DurableFile.createNew(to))?;
+    var buffer = Vector<u8>.create();
+    buffer.resize(1048576, 0)?;
+    var at: u64 = 0;
+    while (at < size) {
+        let n = if (size - at < 1048576) (size - at) as usize else 1048576;
+        sio(src.readExactAt(mut buffer.viewMut()[0..n], at))?;
+        sio(dst.writeAt(buffer.view()[0..n], at))?;
+        at += n as u64;
+    }
+    sio(dst.syncData())?;
+    return Ok();
+}
+
+fn segmentNameText(id: u64) -> Result<String, AllocError> {
+    var s = String.create();
+    s.append("seg-")?;
+    appendHex16Text(mut s, id)?;
+    s.append(".cj")?;
+    return Ok(s);
+}
+
+fn restoreMessage(what: StringView, detail: StringView) -> String {
+    var m = String.create();
+    let _ = m.append(what);
+    let _ = m.append(detail);
+    return m;
+}
+
+fn oomText(r: Result<String, AllocError>) -> Result<String, String> => match (r) {
+    Ok(s) => Ok(s),
+    Err(_) => Err(restoreMessage("out of memory", "")),
+};
+
+fn storeErrorName(e: StoreError) -> StringView => match (e) {
+    StoreError.Io(_) => "I/O",
+    StoreError.OutOfMemory(_) => "out of memory",
+    _ => "store error",
+};

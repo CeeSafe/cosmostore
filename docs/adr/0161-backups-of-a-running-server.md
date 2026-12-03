@@ -194,3 +194,37 @@ item A (the owner: "A.").
     One survives: no sync of the backup's directory before `BACKUP` is written. The model syncs a directory's
     entries all or none, so it cannot lose the links while keeping `BACKUP`, as a real file system may. That sync
     is kept.
+- **Slice 2, `serve`'s side:**
+  - **Options:** `--backup-dir` and `--backup-keep` (1 to 1000, default 2).
+  - **`Backups`** (`src/s3/backups.cee`), shared by the app and the upkeep, holds the directory, the count kept, a
+    gate and a running flag.
+    - The upkeep's round (checkpoint, compaction, `upkeep`) holds the gate throughout, and a backup holds it for its
+      whole run. So a backup's checkpoint never meets the upkeep's: two checkpoint jobs at once would end one
+      another's snapshot of the index.
+    - A round that holds the gate and finds the store's hold still on ends it. Such a hold is one whose request went
+      away part way (`endStrayHold`), since a drop may not take a lock.
+  - **`POST /_cosmostore/backup`** runs the store's steps:
+    - `beginBackup` under the lock;
+    - the checkpoint's steps under the lock, their I/O without;
+    - `backupFiles` under the lock;
+    - the extents' links and the finish on a worker thread without the lock;
+    - `endBackup` under the lock.
+    It answers the name, LSN, files, bytes, extents and milliseconds, and logs a line. Its codes:
+    - another key: AccessDenied;
+    - a backup running: 409 OperationAborted, a new code;
+    - no `--backup-dir`, or a node: 501 NotImplemented.
+  - **`GET /_cosmostore/backups`** lists the complete backups with what their `BACKUP` says.
+  - **`cosmostore admin … backup | backups`**. A backup's call may take 30 minutes, where the other calls' limit is
+    60 s.
+  - **`cosmostore restore <backup> <new-dir>`:**
+    - it checks the backup: `BACKUP` whole, each listed file there with its size, the extents' count;
+    - it links what the store never writes again, or copies it across volumes, and always copies the segment replay
+      starts in, which the restored store appends to;
+    - it syncs, then runs `fsck`'s check on the new store.
+  - **`tools/backup_smoke.sh`,** 18 checks, in CI and in the release's Linux check:
+    - a backup while PUTs and a replace and a delete go on;
+    - restored, checked and served on another port: every object acknowledged before it reads back byte for byte,
+      the replaced key holds a whole version, the deleted one is gone;
+    - a write to the restored store leaves the backup unchanged;
+    - `backups`, the count kept, another key refused, NotImplemented without `--backup-dir`.
+  - **The runbook's "Backups and restores"** replaces "Backup".

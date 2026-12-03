@@ -393,8 +393,8 @@ smokes ran against; and every box names it by its version.
      successful CI run);
   3. `.github/workflows/release.yml` runs `deploy/build.sh`: the C emitted twice and compared, with ceesafec exactly
      as `deploy/pins.env` pins it and CeeSafe.Web at `ceesafe.toml`'s commit;
-  4. it compiles the C and builds the runtime image once. It runs `cosmostore version`, the S3 smoke and the stop
-     smoke against that image's binary on Linux (`deploy/Dockerfile.check` adds their tools on top of it). Only then
+  4. it compiles the C and builds the runtime image once. It runs `cosmostore version`, the S3, stop and backup
+     smokes against that image's binary on Linux (`deploy/Dockerfile.check` adds their tools on top of it). Only then
      does it push that same image as `ghcr.io/ceesafe/cosmostore:<version>`, and as `latest` unless the version is a
      prerelease. The image is public: no login is needed to pull it.
   - A manual run of the workflow (Actions, "release", "Run workflow"), on any branch or tag, builds and checks
@@ -415,15 +415,43 @@ smokes ran against; and every box names it by its version.
 - **Rolling back:** restore the backed-up compose file and `docker compose up -d cosmostore`; the older image stays on
   the box. A store written by a newer build may not be readable by an older one (see "Upgrades").
 
-## Backup
+## Backups and restores
 
-There is no backup command and no replication yet (M6).
+`serve --backup-dir <dir> [--backup-keep <n>]` takes backups of the running store on request (ADR-0161). The
+directory must be on the store's volume, beside its directory, since a backup is hard links: `/data/cosmostore/backups`
+on both boxes.
 
-- **A copy of the stopped store's directory** is a backup: stop, copy `/var/lib/cosmostore` whole, start.
-- **A snapshot of the volume** taken while the server runs is what a crash would leave, which recovery is built
-  for: restore it and start. Copying the directory file by file while the server runs is *not* a backup: the
-  files change under the copy.
-- Back up the credentials file, the targets file and the certificates beside it; they are not in the store.
+- **Taking one:** `cosmostore admin <endpoint> <credentials-file> backup`.
+  - Only the credentials file's first key may; one backup runs at a time (a second is 409 OperationAborted).
+  - The server writes a checkpoint, then links that checkpoint, the journal segments before it, and the extents it
+    names into `<backup-dir>/<YYYYMMDD>T<HHMMSS>Z-<lsn>/`. Writes go on meanwhile; a write acknowledged before the
+    backup began is in it, and none after its checkpoint.
+  - It answers its name, files, bytes and extents when it is complete, and logs a line. On hanan it takes seconds,
+    and writes no data but the checkpoint.
+  - The newest `--backup-keep` (2 by default) are kept; older ones go when a new one completes.
+  - **Space:** a backup keeps the extents it names. An object deleted after a backup frees its space only when the
+    last backup holding it goes, about two days later with two kept. A backup on the same volume does not survive
+    the volume: copy it elsewhere (below).
+- **Listing them:** `cosmostore admin <endpoint> <credentials-file> backups`. A backup is complete only once its
+  `BACKUP` file is whole. A directory without one is a backup a crash or failure left part way; it is never listed,
+  and the next backup removes it.
+- **Restoring:** `cosmostore restore <backup-dir>/<name> <new-store-dir>`.
+  - It checks the backup: its `BACKUP` whole, each file it lists with its size, and the count of its extents.
+  - It restores into a new directory: links on the same volume, copies otherwise. The segment the restored store
+    appends to is always copied, so the backup never changes.
+  - Then it checks the new store as `fsck` does. Exit status 0 means a clean store.
+  - Point `serve` at the new directory (the `command:` in the box's compose file) and start it. The old directory
+    stays until you remove it.
+- **Not in a backup:**
+  - the credentials file;
+  - the key files (`--sse-key-file`, `--kms-key-file`, `--sts-key-file`): an encrypted object is unreadable
+    without its key;
+  - the targets files and the certificates.
+  Keep copies of those beside the backups.
+- **A cluster's node** takes no backup (501 NotImplemented).
+- **Without `--backup-dir`:** a backup is NotImplemented. A copy of the stopped store's directory is a backup too,
+  and so is a snapshot of the volume taken while the server runs. A copy of the files of a running server is *not*:
+  the files change under the copy.
 
 ## A cluster (preview, M6)
 

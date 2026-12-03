@@ -7761,3 +7761,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the crash sweep also crashes after a finished backup;
   - four mutants fail them (no hold, no segment header, no sync of `extents/`, no sync of `BACKUP`);
   - the five smokes pass.
+
+### 3 Dec 2026: M48 slice 2: backups through `serve`, and `cosmostore restore` (ADR-0161)
+
+- **`serve --backup-dir <dir> [--backup-keep <n>]`:** `POST /_cosmostore/backup` takes a backup, for the first key
+  only, one at a time; `GET /_cosmostore/backups` lists them. `cosmostore admin … backup | backups` calls them.
+- **The upkeep and a backup share a gate,** so their checkpoints never meet. The upkeep ends a hold left by a
+  request that went away.
+- **`cosmostore restore <backup> <new-dir>`** checks the backup and restores it: links what the store never writes
+  again, always copies the segment it appends to, then checks the new store as `fsck` does.
+- **`tools/backup_smoke.sh`** (18 checks), in CI and in the release's Linux check: a backup during writes, restored,
+  served and read back byte for byte, the backup unchanged by the restored store's writes.
+- **The runbook's "Backups and restores".**
+- **The checks:** 614 tests; the S3, backup, cluster S3, cluster, cluster stream, stop and TLS smokes.

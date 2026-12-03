@@ -1,0 +1,285 @@
+// Backups of a running `serve` (ADR-0161 §2): `POST /_cosmostore/backup` takes one, `GET /_cosmostore/backups`
+// lists them. A backup's steps are the store's (`beginBackup`, the checkpoint's steps, `backupFiles`, the job's links,
+// `endBackup`); the store's lock is held for each step under the store and let go between them, so requests go on.
+// A backup and the upkeep's checkpoint and compaction never run at once: both take `Backups.gate` for their whole run.
+import web_core;
+import web_transport;
+import web_http;
+import web_server;
+
+/// `--backup-dir` and `--backup-keep`, and what a backup and the upkeep share. `root` is empty without
+/// `--backup-dir` (and on a cluster's node): a backup is then NotImplemented.
+struct Backups {
+    root: String;
+    keep: usize;
+    /// Held by the upkeep's checkpoint and compaction, and by a backup, for their whole run.
+    gate: AsyncMutex<u8>;
+    /// Whether a backup is being taken: one at a time.
+    running: AtomicBool;
+
+    fn none() -> Result<Arc<Backups>, AllocError> => Backups.at("", 0);
+
+    fn at(root: StringView, keep: usize) -> Result<Arc<Backups>, AllocError> {
+        var r = String.create();
+        r.append(root)?;
+        return Arc<Backups>.create(Backups {
+            root: r,
+            keep: keep,
+            gate: AsyncMutex<u8>.create(0)?,
+            running: AtomicBool.create(false),
+        });
+    }
+}
+
+/// While a backup is being taken: its drop lets the next one begin (no I/O, no lock). If the request is cancelled
+/// part way, the store's hold stays on until the upkeep ends it (`endStrayHold`).
+struct BackupRunning {
+    backups: Arc<Backups>;
+
+    drop { this.backups.get().running.store(false); }
+}
+
+/// `POST /_cosmostore/backup`: takes a backup, and answers what it is once it is complete. Only the credentials file's
+/// first key (`firstKey`) may.
+async fn serveBackup(app: borrow S3App, firstKey: bool, exchange: borrow mut Exchange) -> Result<void, S3Fail> {
+    if (!firstKey) { return Err(S3Fail.Code(S3Code.AccessDenied)); }
+    let b = app.backups.get();
+    if (b.root.length == 0) { return Err(S3Fail.Code(S3Code.NotImplemented)); }
+    if (b.running.swap(true)) { return Err(S3Fail.Code(S3Code.OperationAborted)); }
+    let running = BackupRunning { backups: app.backups.clone() };
+    let started = Clock.monotonicNanos();
+    let taken = await takeBackup(borrow app.store, b);
+    let job = match (taken) {
+        Ok(j) => j,
+        Err(e) => {
+            var line = String.create();
+            let _ = line.append("cosmostore: a backup failed: ");
+            let _ = line.append(storeErrorLine(e).view());
+            let _ = await AsyncConsole.writeError(line.view());
+            return Err(storeFail(e, 0));
+        }
+    };
+    let micros = (Clock.monotonicNanos() - started) / 1000;
+    let _ = await AsyncConsole.writeError(backupLine(borrow job, micros).view());
+    var body = Vector<u8>.create();
+    body.extend("{\"name\": \"".bytes())?;
+    body.extend(job.name.bytes())?;
+    body.extend("\", ".bytes())?;
+    jsonField(mut body, "lsn", job.lsn, false)?;
+    jsonField(mut body, "files", job.files, false)?;
+    jsonField(mut body, "bytes", job.bytes, false)?;
+    jsonField(mut body, "extents", job.extentCount() as u64, false)?;
+    jsonField(mut body, "millis", micros / 1000, true)?;
+    body.extend("}\n".bytes())?;
+    exchange.header("content-type", "application/json".bytes())?;
+    await exchange.send(Status.ok(), body.view())?;
+    return Ok();
+}
+
+/// "cosmostore: backup 20261203T023000Z-000000000010f949: 117 files (10234 MB), 276981 extents in 8.4 s"
+fn backupLine(job: borrow BackupJob, micros: u64) -> String {
+    var line = String.create();
+    let _ = line.append("cosmostore: backup ");
+    let _ = line.append(job.name.view());
+    let _ = line.append(": ");
+    let _ = line.appendNumber(job.files);
+    let _ = line.append(" files (");
+    let _ = line.appendNumber(job.bytes / 1048576);
+    let _ = line.append(" MB), ");
+    let _ = line.appendNumber(job.extentCount() as u64);
+    let _ = line.append(" extents in ");
+    let _ = line.appendNumber(micros / 1000000);
+    let _ = line.append(".");
+    let _ = line.appendNumber((micros / 100000) % 10);
+    let _ = line.append(" s\n");
+    return line;
+}
+
+/// `GET /_cosmostore/backups`: the complete backups, oldest first, as JSON.
+async fn serveBackupList(app: borrow S3App, exchange: borrow mut Exchange) -> Result<void, S3Fail> {
+    let b = app.backups.get();
+    if (b.root.length == 0) { return Err(S3Fail.Code(S3Code.NotImplemented)); }
+    let root = b.root.view();
+    let listed = await Async.blocking(() => backupInfos(root));
+    let infos = match (listed) {
+        Ok(i) => i,
+        Err(e) => { return Err(storeFail(e, 0)); }
+    };
+    var body = Vector<u8>.create();
+    body.extend("{\"backups\": [".bytes())?;
+    for (i in 0..infos.length) {
+        let info = borrow infos[i];
+        body.extend(if (i > 0) ",\n  {".bytes() else "\n  {".bytes())?;
+        body.extend("\"name\": \"".bytes())?;
+        body.extend(info.name.bytes())?;
+        body.extend("\", \"taken\": \"".bytes())?;
+        appendIso8601(mut body, info.takenMillis)?;
+        body.extend("\", \"tool\": \"".bytes())?;
+        appendJsonText(mut body, info.tool.bytes())?;
+        body.extend("\", ".bytes())?;
+        jsonField(mut body, "lsn", info.lsn, false)?;
+        jsonField(mut body, "files", info.fileNames.length as u64, false)?;
+        jsonField(mut body, "bytes", info.bytes, false)?;
+        jsonField(mut body, "extents", info.extents, true)?;
+        body.push('}')?;
+    }
+    body.extend("\n]}\n".bytes())?;
+    exchange.header("content-type", "application/json".bytes())?;
+    await exchange.send(Status.ok(), body.view())?;
+    return Ok();
+}
+
+fn backupInfos(root: StringView) -> Result<Vector<BackupInfo>, StoreError> {
+    var out = Vector<BackupInfo>.create();
+    let names = listBackupNames(root)?;
+    for (i in 0..names.length) {
+        match (readBackupInfo(root, names[i].view())?) {
+            Some(info) => { out.push(info)?; }
+            null => {}
+        }
+    }
+    return Ok(out);
+}
+
+/// The tool `BACKUP` names.
+const BACKUP_TOOL: StringView = "cosmostore serve";
+
+/// A backup's steps, the gate held throughout (so no upkeep job runs meanwhile): the hold and the backup's checkpoint;
+/// its steps under the lock and its I/O without; the checkpoint's and the segments' links under the lock; the
+/// extents' links and the finish without it; then the hold's end. Any failure ends the hold and removes what was
+/// linked.
+async fn takeBackup(store: borrow Arc<AsyncMutex<ObjectStore>>, b: borrow Backups) -> Result<BackupJob, StoreError> {
+    var gate = match (await b.gate.lock()) {
+        Ok(g) => g,
+        Err(_) => { return Err(StoreError.BackupBusy); } // the server is stopping
+    };
+    let extents = match (await beginBackupOf(store)?) {
+        BackupCheckpoint.Job(j) => {
+            var job = j;
+            match (await writeCheckpointInSteps(store, mut job)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    await endBackupOf(store);
+                    return Err(StoreError.BackupBusy);
+                }
+                Err(e) => {
+                    await endBackupOf(store);
+                    return Err(e);
+                }
+            }
+            job.takeExtentIds()
+        }
+        BackupCheckpoint.Ready(ids) => ids,
+    };
+    var ids = extents;
+    var job = match (await backupFilesOf(store, b.root.view(), mut ids)) {
+        Ok(j) => j,
+        Err(e) => {
+            await endBackupOf(store);
+            return Err(e);
+        }
+    };
+    let keep = b.keep;
+    let j = borrow mut job;
+    let linked = await Async.blocking(() => BackupJob.linkAll(j, BACKUP_TOOL, keep));
+    await endBackupOf(store);
+    match (linked) {
+        Ok() => {}
+        Err(e) => {
+            let k = borrow job;
+            await Async.blocking(() => k.abandon());
+            return Err(e);
+        }
+    }
+    let _ = gate.data();
+    return Ok(job);
+}
+
+/// The store's `beginBackup`, under its lock; BackupBusy if the server is stopping.
+async fn beginBackupOf(store: borrow Arc<AsyncMutex<ObjectStore>>) -> Result<BackupCheckpoint, StoreError> {
+    var guard = match (await store.get().lock()) {
+        Ok(g) => g,
+        Err(_) => { return Err(StoreError.BackupBusy); }
+    };
+    let s = guard.data();
+    return await Async.blocking(() => s.beginBackup());
+}
+
+/// The store's `backupFiles`, under its lock.
+async fn backupFilesOf(
+    store: borrow Arc<AsyncMutex<ObjectStore>>,
+    root: StringView,
+    extents: borrow mut Vector<u64>,
+) -> Result<BackupJob, StoreError> {
+    var guard = match (await store.get().lock()) {
+        Ok(g) => g,
+        Err(_) => { return Err(StoreError.BackupBusy); }
+    };
+    let s = guard.data();
+    let now = Clock.unixMillis();
+    return await Async.blocking(() => s.backupFiles(root, now, extents));
+}
+
+/// A checkpoint job's steps, under the lock for each, its I/O without, then its publication and record (as
+/// `checkpointInSteps`). True when published; false if the server is stopping. On an error it is abandoned.
+async fn writeCheckpointInSteps(
+    store: borrow Arc<AsyncMutex<ObjectStore>>,
+    job: borrow mut CheckpointJob,
+) -> Result<bool, StoreError> {
+    var failure: StoreError? = null;
+    loop {
+        let finished = match (await stepJob(store, job)) {
+            Ok(Some(f)) => f,
+            Ok(null) => { return Ok(false); }
+            Err(e) => {
+                failure = e;
+                break;
+            }
+        };
+        match (await Async.blocking(() => job.flush())) {
+            Ok() => {}
+            Err(e) => {
+                failure = e;
+                break;
+            }
+        }
+        if (finished) { break; }
+    }
+    if (failure.isNull()) {
+        match (await Async.blocking(() => job.publish())) {
+            Ok(size) => {
+                await recordJob(store, job, size)?;
+                return Ok(true);
+            }
+            Err(e) => { failure = e; }
+        }
+    }
+    await abandonJob(store, job);
+    return match (failure) {
+        Some(e) => Err(e),
+        null => Ok(false),
+    };
+}
+
+/// Ends the store's backup hold, under its lock.
+async fn endBackupOf(store: borrow Arc<AsyncMutex<ObjectStore>>) {
+    var guard = match (await store.get().lock()) {
+        Ok(g) => g,
+        Err(_) => { return; }
+    };
+    let s = guard.data();
+    await Async.blocking(() => s.endBackup());
+}
+
+/// A hold no backup ends: a backup request cancelled part way. Called by the upkeep with the gate held, when no backup
+/// can be running.
+async fn endStrayHold(store: borrow Arc<AsyncMutex<ObjectStore>>) {
+    var guard = match (await store.get().lock()) {
+        Ok(g) => g,
+        Err(_) => { return; }
+    };
+    let s = guard.data();
+    if (!s.backupHeld()) { return; }
+    await Async.blocking(() => s.endBackup());
+    let _ = await AsyncConsole.writeError("cosmostore: a backup's hold ended by the upkeep (its request went away)\n");
+}

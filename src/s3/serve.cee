@@ -845,6 +845,8 @@ fn tlsConfig(certPath: StringView, keyPath: StringView) -> Result<TlsConfig, Str
 }
 
 /// How often the server runs the store's upkeep, unless `--maintain-seconds` says otherwise (ADR-0017, ADR-0019).
+/// How many backups `serve` keeps by default (ADR-0161 §2): the newest two.
+const BACKUP_KEEP: usize = 2;
 const MAINTAIN_EVERY_MS: u64 = 10000;
 
 fn listenOn(address: SocketAddress) -> Result<Listener, NetError> {
@@ -889,6 +891,7 @@ async fn servePlain(
     server: Server<S3App>,
     address: SocketAddress,
     store: borrow Arc<AsyncMutex<ObjectStore>>,
+    gate: borrow Arc<Backups>,
     everyMs: u64,
     targets: borrow Arc<Reloaded<NotifyTarget>>,
     rotation: borrow mut Rotation,
@@ -904,7 +907,7 @@ async fn servePlain(
         async move () => await server.run(listener, borrow plain, stopLimits(), drain),
         async () => {
             let upkeep = await Async.race(
-                async () => await maintainAndDeliver(store, everyMs, targets, rotation, audit),
+                async () => await maintainAndDeliver(store, gate, everyMs, targets, rotation, audit),
                 async () => await stopOnSignal(signals, borrow stopper),
             );
             return Ok(upkeep?.value);
@@ -1082,13 +1085,14 @@ async fn checkpointAtStop(store: borrow Arc<AsyncMutex<ObjectStore>>, report: bo
 /// The upkeep, and beside it the delivery of event notifications (ADR-0048): neither ends until it is cancelled.
 async fn maintainAndDeliver(
     store: borrow Arc<AsyncMutex<ObjectStore>>,
+    gate: borrow Arc<Backups>,
     everyMs: u64,
     targets: borrow Arc<Reloaded<NotifyTarget>>,
     rotation: borrow mut Rotation,
     audit: borrow AuditWriter,
 ) -> Result<ServerReport, NetError> {
     let raced = await Async.race(
-        async () => await maintainForever(store, everyMs, rotation),
+        async () => await maintainForever(store, gate, everyMs, rotation),
         async () => await deliverAndAudit(store, targets, audit),
     );
     return Ok(raced?.value);
@@ -1097,6 +1101,7 @@ async fn maintainAndDeliver(
 /// `maintainAndDeliver` for a TLS server, whose upkeep also reloads the certificate.
 async fn maintainReloadAndDeliver(
     store: borrow Arc<AsyncMutex<ObjectStore>>,
+    gate: borrow Arc<Backups>,
     everyMs: u64,
     config: borrow TlsConfig,
     watch: borrow mut CertWatch,
@@ -1105,7 +1110,7 @@ async fn maintainReloadAndDeliver(
     audit: borrow AuditWriter,
 ) -> Result<ServerReport, NetError> {
     let raced = await Async.race(
-        async () => await maintainAndReload(store, everyMs, config, watch, rotation),
+        async () => await maintainAndReload(store, gate, everyMs, config, watch, rotation),
         async () => await deliverAndAudit(store, targets, audit),
     );
     return Ok(raced?.value);
@@ -1118,6 +1123,7 @@ async fn serveTls(
     acceptor: borrow TlsAcceptor,
     watch: borrow mut CertWatch,
     store: borrow Arc<AsyncMutex<ObjectStore>>,
+    gate: borrow Arc<Backups>,
     everyMs: u64,
     targets: borrow Arc<Reloaded<NotifyTarget>>,
     rotation: borrow mut Rotation,
@@ -1133,7 +1139,8 @@ async fn serveTls(
         async move () => await server.run(listener, acceptor, stopLimits(), drain),
         async () => {
             let upkeep = await Async.race(
-                async () => await maintainReloadAndDeliver(store, everyMs, config, watch, targets, rotation, audit),
+                async () =>
+                    await maintainReloadAndDeliver(store, gate, everyMs, config, watch, targets, rotation, audit),
                 async () => await stopOnSignal(signals, borrow stopper),
             );
             return Ok(upkeep?.value);
@@ -1170,6 +1177,7 @@ fn certWatch(certPath: StringView, keyPath: StringView) -> CertWatch => CertWatc
 /// tried again next time; the loop ends only when it is cancelled.
 async fn maintainForever(
     store: borrow Arc<AsyncMutex<ObjectStore>>,
+    gate: borrow Arc<Backups>,
     everyMs: u64,
     rotation: borrow mut Rotation,
 ) -> Result<ServerReport, NetError> {
@@ -1178,7 +1186,7 @@ async fn maintainForever(
             Ok() => {}
             Err(e) => { return Err(NetErrors.fromAsync(e)); }
         }
-        await upkeep(store);
+        await upkeep(store, gate);
         let iam = await readIamSnapshot(store);
         await reloadCredentialsIfChanged(rotation, iam.asBorrow());
         await reloadKeysIfChanged(rotation, store);
@@ -1191,6 +1199,7 @@ async fn maintainForever(
 /// The upkeep, and a certificate reload whenever the certificate's or the key's file changed.
 async fn maintainAndReload(
     store: borrow Arc<AsyncMutex<ObjectStore>>,
+    gate: borrow Arc<Backups>,
     everyMs: u64,
     config: borrow TlsConfig,
     watch: borrow mut CertWatch,
@@ -1201,7 +1210,7 @@ async fn maintainAndReload(
             Ok() => {}
             Err(e) => { return Err(NetErrors.fromAsync(e)); }
         }
-        await upkeep(store);
+        await upkeep(store, gate);
         await reloadIfChanged(config, watch);
         let iam = await readIamSnapshot(store);
         await reloadCredentialsIfChanged(rotation, iam.asBorrow());
@@ -1215,9 +1224,9 @@ async fn maintainAndReload(
 /// Whether the journal's failure has been logged: once per process, since a failed journal stays failed.
 static JOURNAL_FAILURE_LOGGED: AtomicBool = AtomicBool.constant(false);
 
-async fn upkeep(store: borrow Arc<AsyncMutex<ObjectStore>>) {
+async fn upkeep(store: borrow Arc<AsyncMutex<ObjectStore>>, gate: borrow Arc<Backups>) {
     await logJournalFailure(store);
-    match (await maintainOnce(store)) {
+    match (await maintainOnce(store, gate)) {
         Ok() => {}
         Err(e) => {
             let _ = await AsyncConsole.writeError("cosmostore: maintenance failed: ");
@@ -1297,7 +1306,18 @@ fn appendIoFailure(line: borrow mut String, f: IoFailure) {
     let _ = line.appendNumber(f.errno as i64);
 }
 
-async fn maintainOnce(store: borrow Arc<AsyncMutex<ObjectStore>>) -> Result<void, StoreError> {
+/// One round of upkeep, holding the backups' gate throughout (ADR-0161 §2): no backup runs meanwhile, so a backup's
+/// hold still on is one whose request went away, and it ends here.
+async fn maintainOnce(
+    store: borrow Arc<AsyncMutex<ObjectStore>>,
+    gate: borrow Arc<Backups>,
+) -> Result<void, StoreError> {
+    var held = match (await gate.get().gate.lock()) {
+        Ok(g) => g,
+        Err(_) => { return Ok(); } // cancelled: the server is stopping
+    };
+    let _ = held.data();
+    await endStrayHold(store);
     await checkpointInSteps(store)?;
     await compactInSteps(store)?;
     var guard = match (await store.get().lock()) {
@@ -1636,6 +1656,8 @@ fn serve() -> i32 {
     var restoreHourSeconds: u64 = 3600;
     var copyKeepaliveMs: u64 = COPY_KEEPALIVE_MS;
     var tablesDaySeconds: u64 = 86400;
+    var backupDirAt: usize = 0;
+    var backupKeep: usize = BACKUP_KEEP;
     var websiteDomain = Vector<u8>.create();
     var zoneId = Vector<u8>.create();
     var sseKeysAt: usize = 0;
@@ -1761,6 +1783,17 @@ fn serve() -> i32 {
                     } else {
                         perAddress = n;
                     }
+                }
+                null => { usage(); }
+            }
+        } else if (option == "--backup-dir") {
+            // Where `POST /_cosmostore/backup` puts backups (ADR-0161 §1): on the store's volume.
+            backupDirAt = at + 1;
+        } else if (option == "--backup-keep") {
+            match (value.parseInt<u64>()) {
+                Some(n) => {
+                    if (n < 1 || n > 1000) { die("--backup-keep is 1 to 1000"); }
+                    backupKeep = n as usize;
                 }
                 null => { usage(); }
             }
@@ -2059,6 +2092,11 @@ fn serve() -> i32 {
         Err(_) => { die("out of memory"); }
     };
     let maintenance = shared.clone();
+    let backups = match (Backups.at(if (backupDirAt == 0) "" else Process.argument(backupDirAt) ?? "", backupKeep)) {
+        Ok(b) => b,
+        Err(_) => { die("out of memory"); }
+    };
+    let upkeepGate = backups.clone();
     let turn = match (AsyncMutex<u8>.create(0)) {
         Ok(m) => m,
         Err(_) => { die("out of memory"); }
@@ -2138,6 +2176,7 @@ fn serve() -> i32 {
             },
             Err(_) => { die("out of memory"); }
         },
+        backups: backups,
     };
     let server = match (s3Server(app)) {
         Ok(s) => s,
@@ -2162,6 +2201,7 @@ fn serve() -> i32 {
                 borrow acceptor,
                 mut watch,
                 borrow maintenance,
+                borrow upkeepGate,
                 everyMs,
                 borrow notifyTargets,
                 mut rotation,
@@ -2174,6 +2214,7 @@ fn serve() -> i32 {
                 server,
                 address,
                 borrow maintenance,
+                borrow upkeepGate,
                 everyMs,
                 borrow notifyTargets,
                 mut rotation,
