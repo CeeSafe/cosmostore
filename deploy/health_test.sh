@@ -85,6 +85,8 @@ cat "$work/unit-result"
 EOF
 cat > "$work/logs.sh" <<EOF
 #!/bin/sh
+echo "\$1" > "$work/since"
+[ -f "$work/logs-fail" ] && { echo "Error response from daemon: No such container" >&2; exit 1; }
 cat "$work/injected.log"
 EOF
 
@@ -106,6 +108,7 @@ conf() { # conf [KEY=VALUE...]: the config, with overrides
         echo "SYSTEMCTL=sh $work/systemctl.sh"
         # The test's disk may have any free space: the disk is checked only where a case sets its threshold.
         echo "MIN_FREE_PERCENT=0"
+        echo "RETRY_SECONDS=0"
         for o in "$@"; do echo "$o"; done
     } > "$work/health.conf"
 }
@@ -172,11 +175,34 @@ check "with the line in it" "$(tail -1 "$work/mails.jsonl" | grep -c 'errno 5')"
 health
 check "and once only, no 'cleared'" "$(mails)" "$((before + 1))"
 
-# The API refuses: nothing recorded, so the next run mails it.
+# The same kind of line again within a day: counted, not mailed; a client's own cut-off is not a bad line.
+echo "cosmostore: the journal failed (again)" > "$work/injected.log"
+health
+check "the same kind again within a day: no mail" "$(mails)" "$((before + 1))"
+echo "cosmostore: GET (serve) data/x ended short: 10 of 100 bytes sent: a write to the client failed" > "$work/injected.log"
+health
+check "a client's own cut-off: no mail" "$(mails)" "$((before + 1))"
+check "the log is read from where the last run began" "$(cut -c1-4 "$work/since")" "$(date -u +%Y)"
+: > "$work/injected.log"
+# The log cannot be read: unknown, not ok, and no mail; a day of it, a mail.
+touch "$work/logs-fail"
+health
+check "the log unreadable: no mail" "$(mails)" "$((before + 1))"
+check "and it says unknown" "$(grep -c '"check": "log", "status": "unknown"' "$work/run.out")" 1
+conf "NOW=$((now + 25 * 3600))" "BACKUP_MAX_HOURS=1000" "COPY_MAX_HOURS=1000"
+health
+check "unknown for a day: mailed as failing" "$(lastsubject)" "[cosmostore testbox] FAILING: log"
+check "saying it cannot be told" "$(tail -1 "$work/mails.jsonl" | grep -c 'cannot be told for')" 1
+rm "$work/logs-fail"
+conf "NOW=$now"
+health
+check "the log readable again: cleared" "$(lastsubject)" "[cosmostore testbox] cleared: log"
+
+# The API refuses: nothing recorded, so the next run mails it; the run fails, so systemd shows it.
 touch "$work/refuse"
 kill "$server"; wait "$server" 2> /dev/null
 health
-check "the API refuses: the run still succeeds" "$?" 0
+check "the API refuses: the run fails" "$?" 1
 check "and no mail is recorded sent" "$(grep -c 'refused' "$work/run.out")" 1
 rm "$work/refuse"
 health

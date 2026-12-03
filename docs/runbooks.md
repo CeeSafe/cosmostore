@@ -488,6 +488,11 @@ server's token).
     token being `/mailserver-new/.env`'s `COSMOMAIL_POSTMARK_TOKEN`), from `cosmostore-alerts@murshisoft.com`.
   - A mail the API does not take is sent on the next run. `health.py` sends its own User-Agent, since cee-proxy
     refuses Python's default.
+- **Every mail goes through hanan's mail server.** If hanan, its mail server or cee-proxy is down, no alert can be
+  sent from either box, so the weekly summary's absence is then the only sign. A second route is the owner's to
+  choose (ADR-0163, the M49 exit review's I1).
+- **Bad log lines** are mailed once a day per kind, with a count. A client's own cut-off (a write or the last flush
+  to the client failed) is not one. A check that cannot be told for a day is mailed as failing.
 - **By hand:** `python3 -I /root/cosmostore-health/health.py /root/cosmostore-health/health.conf` prints each check
   as a JSON line, under the subject `cosmostore.<box>.health.<check>` a NATS publisher would use later.
 - **A drill without harm:** a copy of the config with its own `STATE_DIR`, and a check made to fail by a setting

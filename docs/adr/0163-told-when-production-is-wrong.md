@@ -35,7 +35,7 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
    - `journalFailed`, true once the journal has failed;
    - `lastBackup` (the newest complete backup's name and its time, or null);
    - `backupDir`, whether `--backup-dir` is set.
-2. **`deploy/health.sh <config>`** runs on each box every 15 minutes *(default)*, from `cosmostore-health.timer`.
+2. **`deploy/health.py <config>`** (as built; `health.sh` here first) runs on each box every 15 minutes *(default)*, from `cosmostore-health.timer`.
    Each check gives `ok` or `fail` with a line of detail:
    - **server:** the stats answer through the container, within 10 s;
    - **journal:** `journalFailed` is false;
@@ -54,7 +54,7 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
    - A check still failing is mailed again every 24 h *(default)*, so it is not forgotten.
    - A **weekly summary** goes out every Monday at 08:00 box time *(default)*: every check's state, the backups and
      copies with their ages, and `/data`'s free space. Its silence would itself be the sign that the alerts broke.
-   - **State:** `/var/lib/cosmostore-health/state` holds each check's state and when it was last mailed. A mail that
+   - **State:** `/var/lib/cosmostore-health/state.json` holds each check's state and when it was last mailed. A mail that
      fails (the API refuses, or cannot be reached) leaves the state as it was, so the next run mails again. Each
      failure is logged to the timer's journal.
 4. **The mail goes through the transactional API:**
@@ -107,6 +107,9 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
 
 - **Each failure in ADR-0162's list reaches the owner within about 15 minutes** of a check seeing it: a backup the
   next morning, a box that stopped sending within a day, and a disk, a journal or a bad line at once.
+  - **But only while hanan's mail server can send** (the M49 exit review's I1). Every mail goes through it, so if
+    hanan, its mail server or cee-proxy is down, nothing is mailed, and binfadel's alert about a dead hanan is lost
+    too. Until a second route is chosen, the weekly summary's absence by Monday noon is the sign.
 - **The weekly summary** makes silence mean that all is well.
 - **Moving the checks onto NATS** later means publishing the lines it already writes. The mail becomes one
   subscriber.
@@ -152,4 +155,12 @@ mail only, ready for NATS later. Our mailserver has transactional email feature 
   - **`cosmostore-health.timer` and `cosmostore-health-summary.timer` are enabled on both;** their first runs found
     all six checks ok on each box.
   - **The runbook gains "Alerts".**
+- **Slice 4, the exit review** (`docs/m49-exit-review.md`): 4 important findings, 8 minor and 7 nits.
+  - **I2 to I4 and M5 to M11 are fixed:**
+    - bad log lines mailed once a day per kind, client-side cut-offs left out;
+    - a run whose mail is not sent fails, the summary is retried, and a run is limited to 5 minutes;
+    - an unreadable log is unknown, and unknown for a day is mailed;
+    - each check is guarded, the server is asked twice, and the stats report what they cannot tell (0.3.1).
+  - **I1, the single route through hanan, is the owner's** to choose: an outside relay or a dead-man's switch.
+  - `deploy/health_test.sh` has 31 checks.
 

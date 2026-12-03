@@ -36,13 +36,16 @@ The config is KEY=VALUE lines (# comments, values optionally quoted):
 """
 import datetime, json, os, re, shlex, subprocess, sys, time, urllib.error, urllib.request
 
+# The log's bad lines, by name. A GET cut short by its own client (a write or the last flush to the client failed) is
+# the client's doing, not the store's, and is left out (the M49 exit review).
 BAD_LINES = [
-    "cosmostore: the journal failed",
-    "cosmostore: maintenance failed: ",
-    "cosmostore: a backup failed: ",
-    " ended short: ",
-    "cosmostore: a replica was refused",
+    ("journal", "cosmostore: the journal failed"),
+    ("maintenance", "cosmostore: maintenance failed: "),
+    ("backup", "cosmostore: a backup failed: "),
+    ("ended-short", " ended short: "),
+    ("replica-refused", "cosmostore: a replica was refused"),
 ]
+CLIENT_SIDE = ["a write to the client failed", "the last flush to the client failed"]
 CHECKS = ["server", "journal", "backup", "copy", "disk", "log"]
 COPY_NAME = re.compile(r"^(\d{8}T\d{6}Z)-[0-9a-f]{16}$")
 
@@ -92,11 +95,20 @@ def hours(seconds):
 
 
 def run(command, timeout):
-    return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
 
 
 def stats_of(conf):
-    """The server's stats, or the reason there are none."""
+    """The server's stats, or the reason there are none. Tried a second time after RETRY_SECONDS (5): one slow answer
+    under load is not a failing server (the M49 exit review)."""
+    stats, why = stats_once(conf)
+    if stats is None:
+        time.sleep(number(conf, "RETRY_SECONDS", 5))
+        stats, why = stats_once(conf)
+    return stats, why
+
+
+def stats_once(conf):
     try:
         out = run(shlex.split(conf["ADMIN"]) + [conf["ENDPOINT"], conf["CREDENTIALS"], "stats"], 10)
     except subprocess.TimeoutExpired:
@@ -106,9 +118,12 @@ def stats_of(conf):
     if out.returncode != 0:
         return None, (out.stderr or out.stdout).strip()[:300] or "exit status %d" % out.returncode
     try:
-        return json.loads(out.stdout), None
+        stats = json.loads(out.stdout)
     except ValueError:
         return None, "the stats are not JSON"
+    if not isinstance(stats, dict):
+        return None, "the stats are not a JSON object"
+    return stats, None
 
 
 def backup_unit_result(conf):
@@ -135,12 +150,25 @@ def newest_copy(conf):
 
 
 def check_all(conf, state, now):
-    """Each check's (status, detail); `unknown` when it cannot be told (the journal while the server is down)."""
+    """Each check's (status, detail); `unknown` when it cannot be told (the journal while the server is down). A check
+    that raises anything is `unknown` with the error, so one bad value never stops the others or the mail."""
     results = {}
+    try:
+        check_into(conf, state, now, results)
+    except Exception as e:  # noqa: a guard, by design
+        for check in CHECKS:
+            results.setdefault(check, ("unknown", "the check raised %s: %s" % (type(e).__name__, e)))
+    results.setdefault("logsRead", None)
+    return results
+
+
+def check_into(conf, state, now, results):
     stats, why = stats_of(conf)
     results["server"] = ("ok", "the stats answer") if stats is not None else ("fail", "the server: " + why)
     if stats is None:
         results["journal"] = ("unknown", "the server does not answer")
+    elif stats.get("journalFailed") is None:
+        results["journal"] = ("unknown", "the server cannot tell")
     elif stats.get("journalFailed"):
         results["journal"] = ("fail", "the journal has failed: the store refuses writes until a restart")
     else:
@@ -152,6 +180,8 @@ def check_all(conf, state, now):
         results["backup"] = ("unknown", "the server does not answer")
     elif not stats.get("backupDir"):
         results["backup"] = ("fail", "the server takes no backups (no --backup-dir)")
+    elif stats.get("lastBackupError"):
+        results["backup"] = ("fail", "the server: " + str(stats["lastBackupError"]))
     elif not stats.get("lastBackup"):
         results["backup"] = ("fail", "no backup yet")
     else:
@@ -182,17 +212,28 @@ def check_all(conf, state, now):
     except OSError as e:
         results["disk"] = ("fail", "%s cannot be looked at: %s" % (conf["DATA"], e))
 
+    started = now_of(conf)
     since = state.get("logsSince") or iso(now - 900)
     try:
         out = run(shlex.split(conf["LOGS"].replace("{since}", since)), 30)
-        text = out.stdout + out.stderr
-        bad = [l for l in text.splitlines() if any(b in l for b in BAD_LINES)]
-        if bad:
-            results["log"] = ("fail", "%d bad line(s) since %s:\n%s" % (len(bad), since, "\n".join(bad[-20:])))
+        if out.returncode != 0:
+            # The log could not be read: not "no bad line" (the M49 exit review).
+            results["log"] = ("unknown", "the log cannot be read: %s" % ((out.stderr or out.stdout).strip()[:300]
+                                                                         or "exit status %d" % out.returncode))
         else:
-            results["log"] = ("ok", "no bad line since %s" % since)
+            hits = {}
+            for line in (out.stdout + out.stderr).splitlines():
+                if any(c in line for c in CLIENT_SIDE):
+                    continue
+                for name, pattern in BAD_LINES:
+                    if pattern in line:
+                        hits.setdefault(name, []).append(line)
+                        break
+            results["log"] = ("fail", hits) if hits else ("ok", "no bad line since %s" % since)
     except (OSError, subprocess.TimeoutExpired) as e:
         results["log"] = ("unknown", "the log cannot be read: %s" % e)
+    # The next run reads from when this one began to read: a line is never lost, at most read twice.
+    results["logsRead"] = started
     return results
 
 
@@ -263,21 +304,63 @@ def record(conf, results, now):
         f.write("\n".join(kept + lines) + "\n")
 
 
+def log_detail(hits):
+    """A log failure's detail: each kind's count and its last lines."""
+    if isinstance(hits, str):
+        return hits
+    out = []
+    for name, lines in sorted(hits.items()):
+        out.append("%s: %d line(s), the last:" % (name, len(lines)))
+        out += ["  " + l for l in lines[-5:]]
+    return "\n".join(out)
+
+
 def checks(conf):
     now = now_of(conf)
     state = load_state(conf)
+    state.setdefault("checks", {})
+    state.setdefault("logMailed", {})
     results = check_all(conf, state, now)
-    record(conf, results, now)
     remind = number(conf, "REMIND_HOURS", 24) * 3600
+    # A check that cannot be told for REMIND_HOURS is mailed as failing (the M49 exit review): an alert that cannot
+    # run is itself a problem.
+    for check in CHECKS:
+        status, detail = results[check]
+        entry = state["checks"].get(check, {"status": "ok"})
+        if status == "unknown":
+            since = entry.get("unknownSince", now)
+            if now - since >= remind:
+                results[check] = ("fail", "cannot be told for %s: %s" % (hours(now - since), detail))
+    # The log: each kind mailed at most once per REMIND_HOURS, with its count (the M49 exit review); the others are
+    # counted until they are.
+    log_mail = {}
+    if results["log"][0] == "fail" and not isinstance(results["log"][1], str):
+        for name, lines in results["log"][1].items():
+            quiet = state.get("logQuiet", {}).get(name, 0)
+            if now - state["logMailed"].get(name, 0) >= remind:
+                log_mail[name] = lines if not quiet else lines + ["(and %d more since the last mail of these)" % quiet]
+            else:
+                state.setdefault("logQuiet", {})[name] = quiet + len(lines)
+    try:
+        record(conf, {c: (results[c][0], log_detail(results[c][1])) for c in CHECKS}, now)
+    except OSError as e:
+        # The record is not the alert: a full disk must still be mailed (the M49 exit review).
+        print("health: the JSON lines were not kept: %s" % e)
     failing, cleared, reminders = [], [], []
     for check in CHECKS:
         status, detail = results[check]
         if status == "unknown":
             continue
         before = state["checks"].get(check, {"status": "ok"})
-        if check == "log":
-            if status == "fail":
+        if check == "log" and not isinstance(detail, str):
+            # Bad lines: mailed by kind (above), never "cleared".
+            if log_mail:
                 failing.append(check)
+            continue
+        if check == "log" and status == "ok":
+            # No bad line: nothing to clear, unless the log could not be told before.
+            if before.get("status") == "fail":
+                cleared.append(check)
             continue
         if status == "fail" and before["status"] != "fail":
             failing.append(check)
@@ -298,28 +381,40 @@ def checks(conf):
         body = ["cosmostore on %s, %s." % (conf["BOX"], iso(now)), ""]
         for check in changed:
             status, detail = results[check]
+            if check == "log" and not isinstance(detail, str):
+                detail = log_detail(log_mail)
             word = "cleared" if check in cleared else ("still failing" if check in reminders else "FAILING")
             body.append("%s: %s\n  %s" % (check, word, detail.replace("\n", "\n  ")))
         body += ["", "Every check now:"]
         for check in CHECKS:
             status, detail = results[check]
-            body.append("  %-8s %-7s %s" % (check, status, detail.split("\n")[0]))
+            body.append("  %-8s %-7s %s" % (check, status, log_detail(detail).split("\n")[0]))
         if not send_mail(conf, subject, "\n".join(body) + "\n"):
-            # Nothing recorded: the next run finds the same changes and mails them. The log's lines too.
-            return 0
+            # Nothing recorded: the next run finds the same changes and mails them, the log's lines too. The run
+            # fails, so the timer's unit shows it (the M49 exit review).
+            return 1
     for check in CHECKS:
         status, detail = results[check]
-        if status == "unknown" or check == "log":
-            continue
         entry = state["checks"].get(check, {"status": "ok"})
+        if status == "unknown":
+            entry.setdefault("unknownSince", now)
+            state["checks"][check] = entry
+            continue
+        entry.pop("unknownSince", None)
+        if check == "log" and not isinstance(detail, str):
+            state["checks"][check] = entry
+            continue
         if check in changed:
             entry["mailed"] = now
         if status != entry["status"]:
             entry["since"] = now
         entry["status"] = status
         state["checks"][check] = entry
-    if results["log"][0] != "unknown":
-        state["logsSince"] = iso(now)
+    for name in log_mail:
+        state["logMailed"][name] = now
+        state.get("logQuiet", {}).pop(name, None)
+    if results["log"][0] != "unknown" and results.get("logsRead") is not None:
+        state["logsSince"] = iso(results["logsRead"])
     save_state(conf, state)
     return 0
 
@@ -333,16 +428,19 @@ def summary(conf):
     body = ["cosmostore on %s, the week to %s." % (conf["BOX"], iso(now)), ""]
     for check in CHECKS:
         status, detail = results[check]
-        body.append("%-8s %-7s %s" % (check, status, detail.replace("\n", "\n" + " " * 17)))
+        body.append("%-8s %-7s %s" % (check, status, log_detail(detail).replace("\n", "\n" + " " * 17)))
     try:
         out = run(shlex.split(conf["ADMIN"]) + [conf["ENDPOINT"], conf["CREDENTIALS"], "backups"], 30)
         backups = json.loads(out.stdout).get("backups", [])
-        body += ["", "Backups here:"] + ["  %s (%s extents)" % (b["name"], b["extents"]) for b in backups]
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        body += ["", "Backups here:"] + ["  %s (%s extents)" % (b.get("name"), b.get("extents")) for b in backups]
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
         body += ["", "Backups here: the server did not list them."]
     try:
         copies = sorted(n for n in os.listdir(conf["COPIES_DIR"]) if COPY_NAME.match(n))
-        body += ["", "Copies from %s here:" % conf["PEER"]] + ["  " + n for n in copies]
+        body += ["", "Copies from %s here:" % conf["PEER"]]
+        for n in copies:
+            taken = datetime.datetime.strptime(n[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+            body.append("  %s (%s old)" % (n, hours(now - taken.timestamp())))
     except OSError:
         body += ["", "Copies from %s: none here." % conf["PEER"]]
     return 0 if send_mail(conf, subject, "\n".join(body) + "\n") else 1

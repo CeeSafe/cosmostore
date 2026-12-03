@@ -7883,3 +7883,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the first drill met cee-proxy's refusal of Python's User-Agent, now sent as `cosmostore-health/1.0`.
 - **Next:** slice 4, the exit review.
 
+
+### 4 Dec 2026: M49 slice 4: the exit review's fixes (ADR-0163)
+
+- **The review** (`docs/m49-exit-review.md`): 4 important findings, 8 minor and 7 nits.
+- **Fixed:**
+  - bad log lines mailed once a day per kind, and a client's own cut-off is not one;
+  - a run whose mail is not sent fails, the weekly summary is retried, and a run is limited to 5 minutes;
+  - an unreadable log is unknown, and a day of unknown is mailed;
+  - every check is guarded, and the server is asked twice before it is failing;
+  - the stats say null rather than a guess (0.3.1).
+- **Kept, for the owner:** I1, every mail going through hanan. A second route (an outside relay, or a dead-man's
+  switch) is the owner's choice. Until then, no weekly mail by Monday noon is the sign.
+- **The checks:** 618 tests; the smokes; `health_test.sh` 31; `backup_test.sh` 18.
+- **For the owner:** `v0.3.1` and the new `health.py` and units on the boxes; I1; then ADR-0163's acceptance.
