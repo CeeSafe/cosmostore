@@ -382,6 +382,33 @@ A browser needs the bucket's CORS rules to allow the page's origin, the method a
 - **So:** back up, upgrade, run `fsck` if you can afford the stop, and keep the backup until you are sure.
 - The checkpoint format of each feature is in its ADR (formats 7 to 13 are ADR-0043 to ADR-0052).
 
+## Releases and deploys
+
+A release is a tag (ADR-0159). The image is built once, by CI, from pinned inputs, and named by its version on
+every box.
+
+- **Releasing:**
+  1. move `version` in `ceesafe.toml` and `VERSION` in `src/main.cee` together; CI checks they agree;
+  2. once CI is green on that commit, tag it `v<version>` and push the tag;
+  3. `.github/workflows/release.yml` runs `deploy/build.sh`: the C emitted twice and compared, with ceesafec exactly
+     as `deploy/pins.env` pins it and CeeSafe.Web at `ceesafe.toml`'s commit;
+  4. it compiles the C, runs `cosmostore version`, the S3 smoke and the stop smoke against the image's binary on
+     Linux, and only then publishes `ghcr.io/ceesafe/cosmostore:<version>` and `latest` (public: no login to pull).
+  - A manual run of the workflow (Actions, "release", "Run workflow") builds and checks without publishing.
+- **What an image is:** `docker run --rm ghcr.io/ceesafe/cosmostore:<version>` prints its version, and
+  `/usr/share/cosmostore/BUILD` in it names the commit, ceesafec's version, CeeSafe.Web's commit and the C's SHA-256.
+- **Deploying to a box** (hanan, binfadel: cosmostore is a service of `/data/cee-proxy/docker-compose.yml`):
+  1. save the running container's logs (`docker logs -t cosmostore > …`); recreating it throws them away;
+  2. back up the compose file beside it (`docker-compose.yml.bak-<date>-cosmostore-<old>`);
+  3. set the service's `image:` to `ghcr.io/ceesafe/cosmostore:<version>`, and its `cosmostore.release` label;
+  4. `docker compose config -q`, then `docker compose up -d cosmostore`: only cosmostore restarts. It drains on
+     SIGTERM and writes a checkpoint, so the next start replays no journal;
+  5. check: healthy, the open's lines (`opened in`), `docker exec cosmostore cosmostore version`, anonymous HEAD and
+     GET of public invoice PDFs (`/root/cosmostore-release/s3lat.py`), an invoice link through the box's public S3
+     host, and no storage errors in zatca's log.
+- **Rolling back:** restore the backed-up compose file and `docker compose up -d cosmostore`; the older image stays on
+  the box. A store written by a newer build may not be readable by an older one (see "Upgrades").
+
 ## Backup
 
 There is no backup command and no replication yet (M6).
@@ -405,8 +432,10 @@ long copy does not hold the shard's other writes (ADR-0146). The front waits up 
 If the destination's leader changes mid-copy, the copy answers 503, and the client's retry copies it again.
 A copy still running after 10 seconds answers 200 then and sends a space every 10 seconds, as AWS does, so an SDK's
 default read timeout does not run out (ADR-0148). Its result, or an `<Error>` if it fails after all, follows in the
-body. Such an answer carries no `x-amz-version-id`: read the new version from a HEAD of the key. On a cluster it also
-carries no `x-amz-copy-source-version-id` or encryption fields.
+body. Since M46 (ADR-0157), that early 200 carries the headers an answer within the time carries: the new version's
+`x-amz-version-id`, `x-amz-copy-source-version-id` and the encryption fields, decided before the copy (on a cluster, by
+a plan step at the shard's leader). If versioning is enabled on the bucket while the copy runs, the version written is
+a new id, not the one the 200 named: read it from a HEAD of the key.
 SSE-C is not taken on a cluster's S3 port, which has no TLS, so neither is a copy's SSE-C key.
 A streamed answer whose shard's node sends nothing for 30 s (its first byte, or the next bytes of its body) is cut
 short, and the client's transfer ends before its length: the client retries. `--stream-idle-ms` changes the 30 s, for

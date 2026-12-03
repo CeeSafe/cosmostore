@@ -174,3 +174,25 @@ item A (the owner: "A.").
     These are the first runs of both smokes on Linux in CI.
   - **Slice 1's CI edit** broke the perf gate's base step, with an apostrophe inside `${…:-…}`. It is fixed
     (`92ba5f7`), and every `run:` of both workflows now passes `bash -n`.
+  - **`v0.1.0`** (`e66b6da`): its run passed every step and published `ghcr.io/ceesafe/cosmostore:0.1.0` and
+    `latest`. The package is public as published: an anonymous token pulls its manifest (200). §5's step for the
+    owner is not needed.
+- **Slice 4** (the owner: "Go ahead and switch both"):
+  - **binfadel,** from `fd27d80`, at 09:55:45Z:
+    - healthy in about 8 s; journal replayed 0 records; opened in 0.28 s;
+    - `cosmostore version` answers 0.1.0, and `BUILD` names `e66b6da`, ceesafec 0.95.46, CeeSafe.Web `b14efab` and
+      the C's SHA-256 `d5c794c…`;
+    - HEAD 300/300 and GET 50/50 answered 200, at p50 0.18 ms and 0.44 ms (0.14 ms and 0.73 ms just before);
+    - an invoice link through `s3.binfadel` answered 200, and zatca logged no storage errors.
+  - **hanan,** from `26dfc94`, at 09:56:12Z:
+    - healthy in about 8 s; journal replayed 0 records; opened in 2.84 s;
+    - HEAD 300/300 and GET 50/50 answered 200, at p50 0.12 ms and 0.40 ms;
+    - an invoice link through `s3.hanan` answered 200, and zatca logged no storage errors.
+  - **On each box:** the old container's log was saved, and the compose file backed up
+    (`docker-compose.yml.bak-20261203-cosmostore-<old>`). The image is `ghcr.io/ceesafe/cosmostore:0.1.0`, the label
+    `cosmostore.release=0.1.0`. The comment that cosmostore installs no SIGTERM handler, stale since M43, now says
+    it drains.
+  - **The old local images** (`cosmostore:<commit>`, `cosmostore-builder:26.04`) stay for a rollback, until the owner
+    says otherwise.
+  - **`docs/runbooks.md`** gains "Releases and deploys". Its cluster section no longer says a long copy's early 200
+    lacks `x-amz-version-id` (stale since M46).

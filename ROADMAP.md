@@ -7672,5 +7672,19 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - The second passed: all of the S3 smoke and the stop smoke's 28. These are their first runs on Linux in CI.
   - Slice 1's perf gate edit failed to parse; it is fixed (`92ba5f7`).
 - **v0.1.0 tagged** on this commit.
-- **For the owner, once:** set the package `cosmostore` (the organization's Packages) to public, or each box needs a
-  read-only token to pull it.
+- **Published:** `ghcr.io/ceesafe/cosmostore:0.1.0` and `latest` (run 47074304595). It is public already, since a
+  package published from a public repository's workflow is: an anonymous pull of its manifest answers 200. No step is
+  left for the owner there.
+- **For the owner:** the word for each box (slice 4), binfadel first.
+
+### 3 Dec 2026: M47 slice 4: both boxes run ghcr.io/ceesafe/cosmostore:0.1.0 (ADR-0159)
+
+- **The owner:** "Go ahead and switch both".
+- **binfadel,** from `fd27d80` (09:55:45Z): healthy in about 8 s, opened in 0.28 s, the journal replaying 0 records.
+- **hanan,** from `26dfc94` (09:56:12Z): healthy in about 8 s, opened in 2.84 s, the journal replaying 0 records.
+- **On both:**
+  - `cosmostore version` answers 0.1.0;
+  - HEAD 300/300 and GET 50/50 of public invoice PDFs answered 200, with no slowdown;
+  - an invoice link through the box's public host answered 200, and zatca logged no storage errors.
+- **Runbook:** "Releases and deploys" added, and the cluster section's note on a long copy's headers corrected.
+- **Next:** slice 5, the exit review.
