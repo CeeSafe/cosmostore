@@ -7598,3 +7598,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   version once versioning is turned on. M1, N1 and N3 are fixed too; M2, M3 and N2 are kept with their reasons.
 - **The checks:** 604 tests, and every smoke passes.
 - **For the owner:** accept ADR-0157 and close M46.
+
+### 3 Dec 2026: M46 closed (ADR-0157 accepted)
+
+- **The owner:** "Yes, I accept ADR-0157 and close M46".
+- **Delivered:**
+  - a long copy's early 200 carries the version id, the source's version and the encryption, through a plan step on a
+    cluster (M41 B3, B2, B5);
+  - a keep-alive's write is never cancelled mid-flush (M41 B1);
+  - prepared copies reserve their space and are dropped when expired or leadership is lost; an old leader's whole
+    answer is bounded (M40 B2, B5, M38 B1);
+  - the tests not written of M38 to M41, which found and fixed a part of an aborted upload answering `InvalidPart`;
+  - the exit review's important finding and 3 minor ones fixed; M2, M3 and N2 kept with their reasons.
+- **Production:** hanan runs `2d18eaf`, without M45 or M46, until it is redeployed.
+- **Next:** the owner's choice of M47.

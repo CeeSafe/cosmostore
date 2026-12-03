@@ -1,7 +1,7 @@
 # ADR-0157: a long copy's answer whole, and the recorded items of M38 to M41 (M46)
 
-**Status:** proposed, 2 Dec 2026; its defaults taken by the owner ("Go ahead with these defaults"). M46 is ADR-0156's
-item A (the owner: "A.").
+**Status:** accepted, 3 Dec 2026 (the owner: "Yes, I accept ADR-0157 and close M46"). Proposed 2 Dec 2026; its
+defaults taken by the owner ("Go ahead with these defaults"). M46 is ADR-0156's item A (the owner: "A.").
 
 ## Context
 

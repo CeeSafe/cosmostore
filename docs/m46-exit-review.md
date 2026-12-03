@@ -1,5 +1,7 @@
 # M46 exit review: a long copy's answer whole, and the recorded items of M38 to M41 (3 Dec 2026)
 
+**M46 closed, 3 Dec 2026** (the owner: "Yes, I accept ADR-0157 and close M46"), with ADR-0157 accepted.
+
 **M46's exit (ADR-0157):**
 - **A long copy's early 200** carries what a 200 within the time carries: the new version's id, the source's version,
   the encryption.
