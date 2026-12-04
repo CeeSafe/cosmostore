@@ -8081,3 +8081,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   owner's choice, through the deployment repository.
 - **Still not done:** compaction of an engine-encrypted table, which would need the table's KMS.
 - **Next:** the owner's choice of M52.
+
+### 4 Dec 2026: M52 proposed: ADR-0168, the recommendation restore drills on a timer
+
+- **The owner:** "Go ahead with M52".
+- **The items:**
+  - **A, restore drills on a timer (recommended).**
+  - **B:** a second route for the alerts.
+  - **C:** `ExistingObjectReplication`.
+  - **D:** a Glue Data Catalog.
+  - **E:** compaction of engine-encrypted tables.
+- **For the owner:** which item is M52.
