@@ -15,6 +15,13 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.KeyedSnapshots;
+import org.apache.iceberg.EngineEncryptedTables;
+import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.MetadataColumns;
+import org.apache.iceberg.data.parquet.GenericParquetReaders;
+import org.apache.iceberg.encryption.EncryptedOutputFile;
+import org.apache.iceberg.encryption.EncryptingFileIO;
+import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.encryption.BaseEncryptedKey;
 import java.nio.ByteBuffer;
@@ -57,6 +64,11 @@ import org.apache.iceberg.types.Types;
  *
  * <p>{@code branches} (ADR-0165 §3): a v3 table appended to on {@code main} and on a branch in turns; each data file's
  * first row id and rows printed by ref, so that the check sees that no two files' ids overlap.
+ *
+ * <p>{@code engenc-create}, {@code engenc-write}, {@code engenc-read} (ADR-0169): a v3 table its engine encrypts as
+ * Iceberg 1.10 does ({@code EngineEncryptedTables}): three files appended, each Parquet AES_GCM_V1 under a 16-byte key
+ * of its own, its manifests AES-GCM streams. It prints each row's id and row id, each live file's first row id, rows
+ * and whether it has a key, and whether every manifest has one.
  *
  * <p>usage: java V3Check ENDPOINT WAREHOUSE_ARN create|upgrade|ctas|rtas|calls|write|dvmerge-*|branches|read (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY set)
  */
@@ -222,6 +234,69 @@ public class V3Check {
         System.out.println("parquet-deletes " + parquet);
         String added = table.currentSnapshot().summary().get("added-dvs");
         System.out.println("added-dvs " + (added == null ? "none" : added));
+        print(table);
+    }
+
+    /** A file of `rows` rows written as `table`'s engine encrypts it: Parquet AES_GCM_V1 under a key of its own. */
+    static DataFile writeEncrypted(Table table, long first, int rows) throws Exception {
+        OutputFile plain = table.io().newOutputFile(
+            table.locationProvider().newDataLocation(UUID.randomUUID() + ".parquet"));
+        EncryptedOutputFile out = EngineEncryptedTables.encryption(table).encrypt(plain);
+        // Its key in its entry: `writeData` encrypts with it but does not keep it, as Iceberg's own writer factories
+        // add it themselves.
+        DataWriter<Record> w = Parquet.writeData(out)
+            .schema(SCHEMA)
+            .createWriterFunc(GenericParquetWriter::create)
+            .overwrite()
+            .withSpec(PartitionSpec.unpartitioned())
+            .withKeyMetadata(out.keyMetadata())
+            .build();
+        try (w) {
+            for (int i = 0; i < rows; i++) {
+                GenericRecord r = GenericRecord.create(SCHEMA);
+                r.setField("id", first + i);
+                r.setField("data", "row " + (first + i));
+                w.write(r);
+            }
+        }
+        return w.toDataFile();
+    }
+
+    /**
+     * An encrypted table's live files: `file <first row id> <rows> <keyed>` each; with `rowIds`, `row <id> <row id>`
+     * for each row its file holds a `_row_id` for (a merged file's); whether every manifest has a key, and its rows by Java's reader.
+     */
+    static void printEncrypted(Table table, boolean rowIds) throws Exception {
+        Schema projection = new Schema(SCHEMA.findField("id"), MetadataColumns.ROW_ID);
+        int files = 0;
+        for (FileScanTask t : table.newScan().planFiles()) {
+            files++;
+            DataFile f = t.file();
+            System.out.println("file " + f.firstRowId() + " " + f.recordCount() + " " + (f.keyMetadata() != null));
+            InputFile in = ((EncryptingFileIO) table.io()).newInputFile(f);
+            // The file's first row id as the reader's constant: it reads a row's stored `_row_id`, and one with none
+            // as the first row id plus its position (a merged file's are stored; were they not, the merged file's new
+            // first row id would show).
+            Map<Integer, Object> constants = new HashMap<>();
+            constants.put(MetadataColumns.ROW_ID.fieldId(), f.firstRowId());
+            try (CloseableIterable<Record> rs = Parquet.read(in).project(projection)
+                    .createReaderFunc(fs -> GenericParquetReaders.buildReader(projection, fs, constants)).build()) {
+                for (Record r : rs) {
+                    if (rowIds && r.getField("_row_id") != null) System.out.println("row " + r.getField("id") + " " + r.getField("_row_id"));
+                }
+            }
+        }
+        System.out.println("files " + files);
+        boolean keyed = true;
+        int manifests = 0;
+        for (ManifestFile m : table.currentSnapshot().allManifests(table.io())) {
+            manifests++;
+            if (m.keyMetadata() == null) keyed = false;
+        }
+        System.out.println("manifests-keyed " + (manifests > 0 && keyed));
+        try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
+            for (Record r : rows) System.out.println("id " + r.getField("id"));
+        }
         print(table);
     }
 
@@ -515,6 +590,28 @@ public class V3Check {
             for (var k : ops.refresh().encryptionKeys()) after.add(k.keyId());
             System.out.println("keys-after " + String.join(",", after));
             System.out.println("rows " + count(loaded));
+        } else if (args[2].equals("engenc-create")) {
+            TableIdentifier t = TableIdentifier.of(Namespace.of("javans"), "engenc");
+            Table table = c.buildTable(t, SCHEMA).withProperty("format-version", "3").create();
+            System.out.println("format " + ((HasTableOperations) table).operations().current().formatVersion());
+        } else if (args[2].equals("engenc-write")) {
+            // Three small files, each its own append, encrypted by the engine with Iceberg's default 16-byte keys.
+            Table table = EngineEncryptedTables.of(c.loadTable(TableIdentifier.of(Namespace.of("javans"), "engenc")), 16);
+            for (int f = 0; f < 3; f++) table.newAppend().appendFile(writeEncrypted(table, f * 100, 10)).commit();
+            table.refresh();
+            // Each row's id: its file's first row id plus its position (files of ids 100 * f to 100 * f + 9).
+            for (FileScanTask t : table.newScan().planFiles()) {
+                long firstId = t.file().firstRowId();
+                try (CloseableIterable<Record> rs = Parquet.read(((EncryptingFileIO) table.io()).newInputFile(t.file()))
+                        .project(SCHEMA).createReaderFunc(fs -> GenericParquetReaders.buildReader(SCHEMA, fs)).build()) {
+                    long i = 0;
+                    for (Record r : rs) System.out.println("row " + r.getField("id") + " " + (firstId + i++));
+                }
+            }
+            printEncrypted(table, false);
+        } else if (args[2].equals("engenc-read")) {
+            printEncrypted(EngineEncryptedTables.of(c.loadTable(TableIdentifier.of(Namespace.of("javans"), "engenc")), 16),
+                true);
         } else if (args[2].equals("read-v2pos")) {
             Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "v2pos"));
             try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {

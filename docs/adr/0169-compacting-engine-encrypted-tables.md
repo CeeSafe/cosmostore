@@ -212,7 +212,9 @@
     - each merged file is written encrypted under a new key, row group by row group (`sealRowGroup`), its key in its
       entry's `key_metadata`;
     - every manifest the run writes is an `AGS1` stream under a new key, its key in its list entry and its
-      `manifest_length` its plaintext's, as Iceberg Java counts it;
+      `manifest_length` the stream's stored length, as Iceberg Java's writer states it (`storedLength`) and its
+      reader opens it by. Slice 5 first wrote the plaintext's length, from a misreading of Java's writer. Slice 6's
+      check found it: Java refused such a manifest's last block;
     - the manifest list stays plain, as Java writes it.
   - **Not done in such a table:** a delete file with `key_metadata` leaves its partition as it is. Delete rewrites
     are off and joins too, since they would write in the clear.
@@ -230,3 +232,19 @@
   - Java's 16-byte fixtures now read: its `AGS1` stream and its Parquet file.
   - Compaction's test runs under 16- and 32-byte keys.
   - A file whose `key_metadata` does not open is left as it is, and the run succeeds without it.
+- **Slice 6** (`tools/iceberg_java_check.py`, `V3Check.java`, `EngineEncryptedTables.java`): the Iceberg Java
+  check, an engine that encrypts as 1.10 does.
+  - **The engine:** the REST catalog's table operations, with their `encryption()` a `StandardEncryptionManager` and
+    their `io()` an `EncryptingFileIO`. Its KMS client refuses every call, and none came.
+    - It writes three small files, each Parquet AES_GCM_V1 under a 16-byte key of its own, with its manifests
+      `AGS1` streams.
+    - Iceberg's `Parquet.writeData` encrypts with a file's key but leaves it out of the file's entry, since Iceberg's
+      writer factories add it themselves. So the check adds it with `withKeyMetadata`.
+  - **Checked:**
+    - In the store, before and after compaction, every data file starts with `PARE` and every manifest with `AGS1`.
+    - Compaction succeeds, and Java reads the same 30 rows from one file, its key in its entry.
+    - Each row keeps the `_row_id` it had (read with the file's first row id as the reader's constant, so that ids
+      not stored in the file would show as new ones).
+    - Every manifest has its key, and the snapshot is a `replace`, still v3.
+  - **Found:** an encrypted manifest's `manifest_length` is its stored length (see slice 5's note).
+  - **Results:** 106 checks pass plain (93 before), and 109 with ENCRYPTED=1 (96 before).
