@@ -197,3 +197,30 @@
     encoding stats), and so its reader looks for the right first header.
   - **Tests:** Java's two files, decrypted, sealed here, and decrypted again give the same plain file byte for byte.
     Each sealing is new, and another key does not read it. Java's reader reads what this writes in slice 6's check.
+- **Slice 5** (`src/s3/table_compaction_encrypted.cee`, and compaction's plan, bins and commit): compaction of a
+  table its engine encrypts as Iceberg 1.10 does.
+  - **Which tables:** any whose manifest list or live entries hold `key_metadata`. A table with `encryption-keys` or
+    a snapshot `key-id` is still left as M51 leaves it.
+  - **The key length:** new keys take the table's `encryption.data-key-length` (16 by default). A length not written
+    here leaves the table as it is, and its status says so. Until CeeSafe 0.95.50 is in, that is 16 (G47).
+  - **Reading:**
+    - a manifest whose list entry has a key is opened as an `AGS1` stream;
+    - an encrypted data file of at most 128 MiB (`ENCRYPTED_INPUT_MAX_BYTES`) is read whole and decrypted: at
+      planning for its footer, and again in the merge for its row groups;
+    - such a file is only merged, never joined, and only when its pages all read here.
+  - **Writing:**
+    - each merged file is written encrypted under a new key, row group by row group (`sealRowGroup`), its key in its
+      entry's `key_metadata`;
+    - every manifest the run writes is an `AGS1` stream under a new key, its key in its list entry and its
+      `manifest_length` its plaintext's, as Iceberg Java counts it;
+    - the manifest list stays plain, as Java writes it.
+  - **Not done in such a table:** a delete file with `key_metadata` leaves its partition as it is. Delete rewrites
+    are off and joins too, since they would write in the clear.
+  - **Found while testing:** a row group sealed after being encoded at offset 0 lost its dictionary page, since an
+    offset below 4 is a writer's "none". Rows are now encoded at 4 before sealing. The cluster leader's steps and
+    the test workload pass the merged file's key to its output, as `compactTable` does.
+  - **Tests:**
+    - The compaction fixture's table, encrypted as an engine makes it (data files sealed, the data manifest a stream,
+      keys in entries), is compacted to one file. Decrypted, that file is byte for byte the one the same table in the
+      clear is compacted into, and every manifest is encrypted with its key in its list entry.
+    - A table with 16-byte keys is left with its status saying why.

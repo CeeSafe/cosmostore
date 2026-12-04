@@ -1,0 +1,118 @@
+// Compaction of a table its engine encrypts as Iceberg Java 1.10 does (ADR-0169 slice 5): its manifests AES-GCM
+// streams and its data files Parquet's modular encryption, each with its key in the entry that names it
+// (`key_metadata`); its manifest list plain. Such a table's compaction reads them with those keys, and writes every
+// file it adds the same way, each under a new key: nothing it adds is in the clear.
+// A table whose metadata keeps keys of its own (`encryption-keys`, a snapshot's `key-id`: a later Iceberg's wrapped
+// keys) is still left as M51 leaves it (`engineEncrypted`).
+import web_core;
+
+/// The largest encrypted data file a run reads: it is decrypted whole, as its footer is sealed with its pages'.
+const ENCRYPTED_INPUT_MAX_BYTES: u64 = 134217728;
+
+/// Why a run leaves a table whose new files' keys it cannot make.
+const ENGINE_KEY_LENGTH: StringView =
+    "The table is encrypted by its engine with keys of a length not written here; nothing was compacted.";
+
+/// The length of the keys a table's engine makes for its files (`encryption.data-key-length`, Iceberg's default 16);
+/// null for a length Iceberg does not allow.
+fn engineKeyLengthOf(m: borrow Json) -> usize? {
+    let props = jsonMember(m, "properties") ?? { return Some(16); };
+    let text = jsonMemberText(props, "encryption.data-key-length") ?? { return Some(16); };
+    if (text == "16".bytes()) { return Some(16); }
+    if (text == "24".bytes()) { return Some(24); }
+    if (text == "32".bytes()) { return Some(32); }
+    return null;
+}
+
+/// Whether keys of `length` bytes are read and written here (G47: AES-256 until lib/std has AES-128).
+fn keyLengthWritten(length: usize) -> Result<bool, AllocError> {
+    let key = newFileKey(length)? ?? { return Ok(false); };
+    return Ok(fileCipher(borrow key).isSome());
+}
+
+/// A record's `key_metadata`, when it has one.
+fn keyMetadataIn<region a>(record: borrow(a) Json) -> Slice<a, u8>? {
+    let k = jsonMemberText(record, "key_metadata") ?? { return null; };
+    if (k.length == 0) { return null; }
+    return Some(k);
+}
+
+/// A manifest of the table's bucket read: opened with its `key_metadata` when it has one (an AES-GCM stream), and
+/// with the server's keys when it is sealed (ADR-0126 §4). Null when it is elsewhere, missing, does not open, or is
+/// not Avro.
+fn readKeyedAvro(
+    store: borrow ObjectStore,
+    hidden: Slice<u8>,
+    path: Slice<u8>,
+    keys: borrow WarehouseKeys,
+    keyMetadata: Slice<u8>?,
+) -> Result<AvroFile?, TablesError> {
+    let k = match (keyMetadata) {
+        Some(k) => k,
+        null => { return readWarehouseAvroWith(store, hidden, path, keys); }
+    };
+    match (refPlace(path, hidden)) {
+        RefPlace.Here => {}
+        _ => { return Ok(null); }
+    }
+    let bytes = match (warehouseObjectWith(store, hidden, refKey(path), keys)?) {
+        Some(b) => b,
+        null => { return Ok(null); }
+    };
+    let key = parseKeyMetadata(k)? ?? { return Ok(null); };
+    let plain = openGcmStream(bytes.view(), borrow key, bytes.length)? ?? { return Ok(null); };
+    return match (readAvro(plain.view())) {
+        Ok(f) => Ok(Some(f)),
+        Err(AvroError.OutOfMemory(e)) => Err(TablesError.OutOfMemory(e)),
+        Err(_) => Ok(null),
+    };
+}
+
+/// An encrypted Parquet file's plain file, by the key in its `key_metadata`; null when it does not open.
+fn openKeyedParquet(bytes: Slice<u8>, keyMetadata: Slice<u8>) -> Result<Vector<u8>?, AllocError> {
+    let key = parseKeyMetadata(keyMetadata)? ?? { return Ok(null); };
+    return decryptParquet(bytes, borrow key);
+}
+
+/// A manifest sealed for an encrypted table: its stream, and the key metadata its list entry names it by.
+struct SealedManifest {
+    bytes: Vector<u8>;
+    keyMetadata: Vector<u8>;
+}
+
+/// `avro` sealed as an AES-GCM stream under a new key of `keyLength` bytes; null when the key cannot be made.
+fn sealManifest(avro: Slice<u8>, keyLength: usize) -> Result<SealedManifest?, AllocError> {
+    let key = newFileKey(keyLength)? ?? { return Ok(null); };
+    let bytes = sealGcmStream(avro, borrow key)? ?? { return Ok(null); };
+    let keyMetadata = keyMetadataOf(key.key.view(), key.aadPrefix.view())?;
+    return Ok(Some(SealedManifest { bytes: bytes, keyMetadata: keyMetadata }));
+}
+
+/// A manifest the run writes put in the warehouse: sealed under a new key in a table its engine encrypts, its key
+/// metadata then given in `keyMetadata` (left empty for a plain one). Its path; null when it could not be put.
+fn putManifestFile(
+    store: borrow mut ObjectStore,
+    plan: borrow CompactionPlan,
+    scheme: Slice<u8>,
+    key: Slice<u8>,
+    avro: Slice<u8>,
+    written: borrow mut Vector<Vector<u8>>,
+    keyMetadata: borrow mut Vector<u8>,
+) -> Result<Vector<u8>?, TablesError> {
+    if (plan.engineKeyLength == 0) { return putWarehouseFile(store, plan, scheme, key, avro, written); }
+    let sealed = sealManifest(avro, plan.engineKeyLength)? ?? { return Ok(null); };
+    let path = putWarehouseFile(store, plan, scheme, key, sealed.bytes.view(), written)? ?? { return Ok(null); };
+    keyMetadata.extend(sealed.keyMetadata.view())?;
+    return Ok(Some(path));
+}
+
+/// A new manifest's list entry given its key metadata (null for a plain manifest), its template's replaced. Its
+/// `manifest_length` stays its Avro's, as Iceberg Java counts a stream by its plaintext.
+fn setManifestKey(record: borrow mut Json, keyMetadata: Slice<u8>) -> Result<void, AllocError> {
+    if (keyMetadata.length > 0) {
+        jsonSet(record, "key_metadata", Json.Text(copyBytes(keyMetadata)?))?;
+    } else if (jsonMember(record, "key_metadata").isSome()) {
+        jsonSet(record, "key_metadata", Json.Null)?;
+    }
+    return Ok();
+}
