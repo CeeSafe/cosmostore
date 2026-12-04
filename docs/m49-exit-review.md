@@ -41,7 +41,15 @@ findings, 8 minor ones and 7 nits, and checked these as fine:
 - `deploy/health_test.sh`: 31 checks.
 - `ceesafec check` and `fmt --check` are clean; the tests and the smokes pass (below).
 
+## Deployed (4 Dec 2026)
+
+- **`v0.3.1`** (tag of `463f4e6`, its release run green, `ghcr.io/ceesafe/cosmostore:0.3.1`) runs on both boxes
+  since 08:15Z, by the runbook's steps: healthy, opened in 2.9 s (hanan) and 0.3 s (binfadel), and anonymous HEAD and
+  GET of public invoice PDFs all 200 (HEAD p50 0.12 and 0.13 ms).
+- **The reviewed `health.py` and its four units** are installed on both, the old script kept as
+  `health.py.bak-pre-review`. systemd shows the 5-minute limit and the summary's restart every 15 minutes. A run by
+  hand gave all six checks `ok` on each box, exit 0.
+
 **For the owner:**
 - I1's second route.
-- `v0.3.1` and the new `health.py` and units on the boxes.
 - Then ADR-0163's acceptance.
