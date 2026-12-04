@@ -8008,3 +8008,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   there only by the owner's choice.
 - **Still not done:** v3's `encryption-keys`.
 - **Next:** the owner's choice of M51.
+
+### 4 Dec 2026: M51 proposed: ADR-0166, the recommendation restore drills on a timer
+
+- **The owner:** "Go ahead with M51".
+- **The items:**
+  - **A, restore drills on a timer (recommended):** as ADR-0164 A, delivered as a script, units and a health check
+    for the deployment repository;
+  - **B:** a second route for the alerts;
+  - **C:** `ExistingObjectReplication`;
+  - **D:** v3's `encryption-keys`;
+  - **E:** a Glue Data Catalog.
+- **For the owner:** which item is M51.
