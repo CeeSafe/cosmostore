@@ -417,3 +417,89 @@ fn askedRunsAreKeptUntilRun() -> Result<void, TestFailure> {
     removeTree(dir.view());
     return Ok();
 }
+
+/// Table ns/t of table bucket `hidden` (its id `id`) given an encryption key in a new metadata file (version 9), as
+/// an engine that encrypts it commits one (ADR-0167).
+fn withEncryptionKey(dir: Slice<u8>, hidden: Slice<u8>, id: Slice<u8>) {
+    var s = ObjectStore.open(StringView.fromUtf8(dir) ?? "", storeConfig())!;
+    var rec = readRecord(borrow s, hidden, ".s3tables/tables/ns/t".bytes())!!;
+    var m = readMetadata(borrow s, hidden, jsonMemberText(borrow rec.json, "metadataLocation")!)!;
+    jsonSet(mut m, "format-version", jsonInteger(3)!)!;
+    if (jsonMemberI64(borrow m, "next-row-id").isNull()) { jsonSet(mut m, "next-row-id", jsonInteger(0)!)!; }
+    var keys = jsonArray();
+    jsonPush(mut keys, parseJson("{\"key-id\":\"k1\",\"encrypted-key-metadata\":\"AAECAw==\"}".bytes())!!)!;
+    jsonSet(mut m, "encryption-keys", keys)!;
+    let location = writeMetadata(mut s, hidden, id, 9, borrow m)!;
+    var updated = cloneJson(borrow rec.json)!;
+    jsonSet(mut updated, "metadataLocation", Json.Text(location))!;
+    let _ = writeRecord(mut s, hidden, ".s3tables/tables/ns/t".bytes(), borrow updated, PutCondition.None)!;
+    let _ = rec;
+}
+
+fn statusIsEngineEncrypted(
+    s: borrow ObjectStore,
+    hidden: Slice<u8>,
+    id: Slice<u8>,
+    kind: StringView,
+) -> Result<void, TestFailure> {
+    let status = maintenanceDocument(s, hidden, jobStatusKey(id, kind)!.view())!;
+    Check.equalBytes("Failed".bytes(), jsonMemberText(borrow status, "status")!)?;
+    let message = jsonMemberText(borrow status, "failureMessage") ?? "".bytes();
+    Check.isTrue(findBytes(message, "encrypted by its engine".bytes(), 0).isSome(), "the status says why")?;
+    return Ok();
+}
+
+/// Which tables count as encrypted by their engine (ADR-0167 §2): any encryption key, or a snapshot's `key-id`.
+@test
+fn engineEncryptedTables() -> Result<void, TestFailure> {
+    Check.isFalse(
+        engineEncrypted(borrow parseJson("{\"format-version\":3,\"snapshots\":[{\"snapshot-id\":1}]}".bytes())!!),
+        "none",
+    )?;
+    Check.isFalse(
+        engineEncrypted(borrow parseJson("{\"encryption-keys\":[],\"snapshots\":[{\"key-id\":null}]}".bytes())!!),
+        "empty",
+    )?;
+    Check.isTrue(engineEncrypted(borrow parseJson("{\"encryption-keys\":[{\"key-id\":\"k\"}]}".bytes())!!), "a key")?;
+    Check.isTrue(
+        engineEncrypted(borrow parseJson("{\"snapshots\":[{\"snapshot-id\":1,\"key-id\":\"k\"}]}".bytes())!!),
+        "a snapshot's",
+    )?;
+    return Ok();
+}
+
+/// Snapshot management and unreferenced file removal leave a table its engine encrypts (ADR-0167 §2): no snapshot
+/// expired, the removal's run refused, each status saying why.
+@test
+fn maintenanceLeavesEngineEncryptedTables() -> Result<void, TestFailure> {
+    let dir = maintainedStore("maint-engine-encrypted")?;
+    let hidden = "maint--table-s3".bytes();
+    withEncryptionKey(dir.bytes(), hidden, MAINT_ID.bytes());
+    var s = ObjectStore.open(dir.view(), storeConfig())!;
+    Check.isTrue(
+        manageSnapshots(mut s, "maint".bytes(), "ns".bytes(), "t".bytes(), 1000000, 1000, borrow noTableKeys()!)!,
+        "it ran",
+    )?;
+    let rec = tableRecord(borrow s, "maint".bytes(), "ns".bytes(), "t".bytes())!;
+    let m = readMetadata(borrow s, hidden, jsonMemberText(borrow rec.json, "metadataLocation")!)!;
+    Check.equalU64(3, arrayLength(borrow m, "snapshots") as u64)?;
+    statusIsEngineEncrypted(borrow s, hidden, MAINT_ID.bytes(), SNAPSHOT_MANAGEMENT)?;
+    let t = maintTable();
+    let run = unreferencedRun(borrow s, borrow t, borrow noTableKeys()!)!!;
+    Check.isTrue(
+        refusedRunMetadata(
+            borrow run,
+            "{\"format-version\":3,\"encryption-keys\":[{\"key-id\":\"k\"}],\"snapshots\":[]}",
+        ),
+        "a key",
+    )?;
+    Check.isTrue(
+        refusedRunMetadata(
+            borrow run,
+            "{\"format-version\":3,\"snapshots\":[{\"snapshot-id\":1,\"key-id\":\"k\",\"manifest-list\":\"s3://maint--table-s3/x\"}]}",
+        ),
+        "a snapshot's key",
+    )?;
+    removeTree(dir.view());
+    return Ok();
+}
