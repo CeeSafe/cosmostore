@@ -1,6 +1,8 @@
 # ADR-0167: Iceberg v3's encryption keys (M51)
 
-**Status:** proposed, 4 Dec 2026. M51 is ADR-0166's item D (the owner: "D.").
+**Status:** accepted, 4 Dec 2026 (the owner: "I accept ADR-0167. Close M51."), as built below and after the M51 exit
+review (`docs/m51-exit-review.md`). Proposed the same day; its defaults taken by the owner ("go with these
+defaults"). M51 is ADR-0166's item D (the owner: "D.").
 
 ## Context
 

@@ -8067,3 +8067,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **For the owner:**
   - `v0.5.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository.
   - Then ADR-0167's acceptance.
+
+### 4 Dec 2026: M51 closed (ADR-0167 accepted)
+
+- **The owner:** "I accept ADR-0167. Close M51."
+- **Delivered:**
+  - **The catalog keeps a v3 table's own encryption keys.** Keys are added and removed by the REST updates, a key in
+    use cannot be removed, and a snapshot's `key-id` is checked against the keys the whole commit leaves.
+  - **No maintenance job reads a table its engine encrypts:** one with keys, a snapshot's `key-id`, or files with
+    `key_metadata`. Compaction, snapshot management, unreferenced file removal and replication each say why.
+  - **The check:** in CI, Iceberg Java commits keys and a keyed snapshot through the REST catalog.
+- **Release:** `v0.5.0` (`611cb2b`), tagged once CI is green. The boxes run 0.4.0; 0.5.0 goes there only by the
+  owner's choice, through the deployment repository.
+- **Still not done:** compaction of an engine-encrypted table, which would need the table's KMS.
+- **Next:** the owner's choice of M52.

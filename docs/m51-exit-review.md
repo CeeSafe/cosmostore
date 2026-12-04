@@ -36,7 +36,5 @@ found no bug that loses data or durability: 2 important findings, 3 minor and 2 
 - The tests pass, and so do the S3, backup and stop smokes.
 - `iceberg_java_check.sh` passes, in the clear and with `ENCRYPTED=1`.
 
-**For the owner:**
-- `v0.5.0` is tagged after CI.
-- Its deploy to the boxes is the owner's call, through the deployment repository, since they hold no tables.
-- Then ADR-0167's acceptance.
+**Accepted** (4 Dec 2026, the owner: "I accept ADR-0167. Close M51."). `v0.5.0` is tagged after CI. Its deploy to the
+boxes is the owner's call, through the deployment repository, since they hold no tables.
