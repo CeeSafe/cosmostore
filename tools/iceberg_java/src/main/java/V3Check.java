@@ -14,6 +14,10 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.KeyedSnapshots;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.encryption.BaseEncryptedKey;
+import java.nio.ByteBuffer;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.catalog.Namespace;
@@ -470,6 +474,36 @@ public class V3Check {
             printRefs(table);
         } else if (args[2].equals("branches-read")) {
             printRefs(c.loadTable(TableIdentifier.of(Namespace.of("javans"), "branched")));
+        } else if (args[2].equals("enckeys")) {
+            // Iceberg's own encryption keys (ADR-0167): a v3 table given a key and a key it wraps, by Java's own
+            // metadata builder and REST commit, then a snapshot naming one; a removal of a key in use refused.
+            TableIdentifier t = TableIdentifier.of(Namespace.of("javans"), "enc");
+            Table table = c.buildTable(t, SCHEMA).withProperty("format-version", "3").create();
+            table.newAppend().appendFile(writeFile(table, 0, 5)).commit();
+            TableOperations ops = ((HasTableOperations) table).operations();
+            TableMetadata base = ops.refresh();
+            ops.commit(base, TableMetadata.buildFrom(base)
+                .addEncryptionKey(new BaseEncryptedKey("k1", ByteBuffer.wrap(new byte[] {0, 1, 2, 3}), null,
+                    Map.of("kms", "test")))
+                .addEncryptionKey(new BaseEncryptedKey("k2", ByteBuffer.wrap(new byte[] {4, 5, 6}), "k1", Map.of()))
+                .build());
+            base = ops.refresh();
+            ops.commit(base, TableMetadata.buildFrom(base)
+                .setBranchSnapshot(KeyedSnapshots.keyed(base, "k2"), "main").build());
+            Table loaded = c.loadTable(t);
+            TableMetadata m = ((HasTableOperations) loaded).operations().current();
+            List<String> ids = new ArrayList<>();
+            for (var k : m.encryptionKeys()) ids.add(k.keyId() + ":" + (k.encryptedById() == null ? "-" : k.encryptedById()));
+            System.out.println("keys " + String.join(",", ids));
+            System.out.println("snapshot-key " + loaded.currentSnapshot().keyId());
+            base = ops.refresh();
+            try {
+                ops.commit(base, TableMetadata.buildFrom(base).removeEncryptionKey("k2").build());
+                System.out.println("remove-in-use taken");
+            } catch (RuntimeException e) {
+                System.out.println("remove-in-use refused");
+            }
+            System.out.println("rows " + count(loaded));
         } else if (args[2].equals("read-v2pos")) {
             Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "v2pos"));
             try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {

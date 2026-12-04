@@ -92,3 +92,28 @@
 - **No job here reads or rewrites an engine-encrypted table.** Its compaction, expiry and replication are the
   engine's.
 - **Not done:** compaction of an engine-encrypted table, which would need the table's KMS.
+
+## As built
+
+- **Slice 1** (`src/s3/iceberg.cee`):
+  - `add-encryption-key` and `remove-encryption-key`, and `add-snapshot`'s `key-id` check, as §1 says;
+  - a key's `properties` must map strings to strings;
+  - test: `icebergEncryptionKeys`.
+- **Slice 2:**
+  - `engineEncrypted` (`src/s3/table_maintenance.cee`) is checked where each job has read the table's metadata, and
+    before it reads any manifest:
+    - compaction, and snapshot management: a `Failed` status with the reason;
+    - unreferenced file removal: its run refused, so nothing is deleted, with the reason;
+    - replication: the copy's failure.
+  - Tests: `engineEncryptedTables`, `maintenanceLeavesEngineEncryptedTables`, `compactionLeavesEngineEncryptedTables`
+    and `replicationLeavesEngineEncryptedTables`.
+- **Slice 3** (`iceberg_java_check.py`, and `V3Check`'s `enckeys` with `org.apache.iceberg.KeyedSnapshots`):
+  - **What Java commits:** two keys, the second wrapped by the first, through its own `TableMetadata` builder and REST
+    commit; then a snapshot naming one by `key-id`. The snapshot's constructor is not public, hence the helper.
+  - **What is checked:**
+    - the table loads back with the keys and the snapshot's `key-id`;
+    - removing a key in use is refused;
+    - its rows read;
+    - compaction's status is `Failed`, saying the table is encrypted by its engine.
+  - **PyIceberg 0.12** loads such a table; the check prints whether it does.
+  - **The counts:** 91 checks, and 94 with `ENCRYPTED=1`.

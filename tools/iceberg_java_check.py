@@ -378,6 +378,31 @@ check("its spec's field read back as given", [(f.get("source-ids"), f.get("trans
 check("its order's field read back as given", [(f.get("source-ids"), f.get("transform")) for f in order_fields],
       [([1, 2], "zorder")])
 
+# Iceberg v3's encryption keys (ADR-0167): kept by the catalog, a key in use not removed, and the table left alone by
+# compaction, whose status says why. Iceberg Java 1.10's REST catalog encrypts no file itself, so the keys and the
+# snapshot naming one are committed by its own metadata builder.
+keyed, _, _ = java("enckeys")
+check("Java's keys kept, k2 wrapped by k1", keyed.get("keys"), "k1:-,k2:k1")
+check("the snapshot's key-id kept", keyed.get("snapshot-key"), "k2")
+check("a key in use not removed", keyed.get("remove-in-use"), "refused")
+check("its rows read", keyed.get("rows"), "5")
+end = time.time() + 4 * day
+enc_status = {}
+while time.time() < end:
+    enc_status = tables.get_table_maintenance_job_status(tableBucketARN=arn, namespace="javans", name="enc")["status"]
+    if enc_status.get("icebergCompaction", {}).get("status") == "Failed":
+        break
+    time.sleep(0.5)
+compaction_status = enc_status.get("icebergCompaction", {})
+check("compaction leaves it, saying why", (compaction_status.get("status"),
+      "encrypted by its engine" in compaction_status.get("failureMessage", "")), ("Failed", True))
+try:
+    catalog.load_table("javans.enc")
+    py_enc = "loads"
+except Exception as e:
+    py_enc = "cannot load: " + type(e).__name__
+print("note PyIceberg 0.12 and a table with encryption keys: " + py_enc)
+
 if encrypted:
     # Every file of the warehouse sealed under the table's KMS key: data, deletes, manifests, lists and metadata,
     # whoever wrote them; and the stored bytes are not the plaintext (a GET opens them).
