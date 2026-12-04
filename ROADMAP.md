@@ -7934,3 +7934,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **D:** Iceberg v3's remaining parts.
   - **E:** a Glue Data Catalog.
 - **For the owner:** which item is M50.
+
+### 4 Dec 2026: M50 started (the owner's choice, D): ADR-0165 proposed, Iceberg v3's remaining parts
+
+- **The owner:** "D."
+- **ADR-0165's defaults:**
+  - compaction writes deletion vectors in v3 tables where M27 would write position deletes: one per kept data file,
+    in a Puffin file per partition, merging its old position deletes and vector;
+  - the catalog takes `source-ids` fields in v3 specs and sort orders;
+  - compaction leaves alone a table whose sort order it cannot evaluate;
+  - lineage on branches proved by Iceberg Java's check, with no new code unless the check finds a gap;
+  - version 0.4.0.
+- **For the owner:** go with these defaults, or change them.

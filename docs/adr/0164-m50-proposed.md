@@ -1,6 +1,7 @@
 # ADR-0164: M50 proposed
 
-**Status:** proposed, 4 Dec 2026, after M49 was closed (the owner: "Go ahead with M50").
+**Status:** decided, 4 Dec 2026: M50 is D, Iceberg v3's remaining parts (the owner: "D."), designed in ADR-0165.
+Proposed the same day, after M49 was closed (the owner: "Go ahead with M50").
 
 ## Context
 
