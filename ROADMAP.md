@@ -7946,3 +7946,26 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - lineage on branches proved by Iceberg Java's check, with no new code unless the check finds a gap;
   - version 0.4.0.
 - **For the owner:** go with these defaults, or change them.
+
+### 4 Dec 2026: M50 slices 1 to 4: Iceberg v3's remaining parts (ADR-0165)
+
+- **The owner:** "Go ahead with these defaults."
+- **Slice 1** (`55d8054`): deletion vectors, roaring bitmaps and Puffin files written. The fixtures are Iceberg Java
+  1.10's own bytes, which cosmostore's match where Java writes no run.
+- **Slice 2:** in a v3 table, compaction replaces a partition's position delete files with deletion vectors, one per
+  data file it leaves, in one Puffin file.
+  - A file with a vector keeps only its vector's deletes, as v3's readers apply them; a bin's merge now does the same.
+  - The vectors are counted as `added-dvs`.
+- **Slice 3:** the catalog takes `source-ids` (multi-argument transforms) in a v3 table's specs and sort orders, and
+  refuses them before v3. Compaction needed nothing, since it never evaluates a transform nor sorts.
+- **Slice 4:** Iceberg Java's check, in CI:
+  - **vectors:** an upgraded table's position deletes and a vector merged by compaction, Java and PyIceberg reading
+    the same rows;
+  - **branches:** `main` and a branch appended to in turns, no two files' row ids overlapping;
+  - **multi-argument fields:** read back through the REST catalog, since Java 1.10 and PyIceberg 0.12 read only
+    `source-id`.
+- **The checks:**
+  - 627 tests;
+  - the S3, backup and stop smokes;
+  - `iceberg_java_check.sh`: 84 checks, and 87 with `ENCRYPTED=1`.
+- **Next:** slice 5, the exit review, its fixes and `v0.4.0`.

@@ -139,3 +139,47 @@
     not 2^32 positions' worth of empty ones.
   - **Iceberg's `_pos`:** its field id is 2147483645. M28's pyroaring fixture named 2147483545, `_pos` of a position
     delete file. Readers ignore `fields`, so it changed nothing.
+- **Slice 2** (compaction writes deletion vectors, `src/s3/table_delete_rewrite.cee`):
+  - **Which partitions:** in a v3 table, a partition with a Parquet position delete file is read whatever its
+    number of files (M27's triggers were for v2). Its vectors are read with it, and a vector alone in its partition
+    is left.
+  - **Which rows:** a data file with a vector that applies keeps only its vector's positions, and its Parquet
+    position deletes are dropped.
+    - **Why:** v3's readers apply only a file's vector, which must hold all of its deleted positions. Iceberg Java
+      1.10 reads a file with both by its vector alone, as the Java check showed.
+    - **So does a bin's merge:** a merged file has only its vector's rows dropped (`v3BinAppliesOnlyTheVector`).
+      Before, both kinds were applied, unlike Java.
+  - **The commit:**
+    - the vectors go in one `compacted-deletes-<uuid>.puffin`, one ADDED entry each, at the largest sequence
+      number of the files they replace;
+    - the delete manifest takes v3's fields 142 to 145 when the template manifest lacks them (an upgraded table's,
+      `withDeletionVectorSchema`);
+    - the summary counts them as `added-dvs`, and not in `added-position-delete-files`.
+  - **Where this matters:** compaction rewrites any file it can take that has deletes, applying them. So vectors are
+    written only for files it leaves: those at 75 % of the target size or above, or not readable here.
+  - **Tests:** `v3PositionDeletesBecomeVectors` (manifests v3's and still v2's), `v3VectorsMergedWithPositionDeletes`
+    and `v3BinAppliesOnlyTheVector`.
+- **Slice 3** (multi-argument fields, `src/s3/iceberg.cee`):
+  - **The catalog:**
+    - a create takes `source-ids` in a v3 table's spec and write order;
+    - `add-spec` and `add-sort-order` take them once the table is v3, and refuse them before;
+    - an empty array, or one naming a column the schema has not, is refused (`icebergMultiArgumentFields`).
+  - **Compaction needed nothing.** It groups by the entries' partition values and never sorts: a merged file's
+    `sort_order_id` is null. So §2's rule, a sorted table left alone, has nothing to act on.
+  - **Iceberg Java 1.10 and PyIceberg 0.12 read only `source-id`.** Neither can load a table with such a field, so
+    the check reads it as the REST catalog returns it (§4's fallback).
+- **Slice 4** (`tools/iceberg_java_check.py`, `V3Check`'s `dvmerge-*` and `branches` phases):
+  - **Vectors:**
+    - a v2 table's position deletes are written by Java's own position writer, and the table upgraded;
+    - Java adds a vector for a 2 MB file that already has a position delete file;
+    - compaction merges the small files and makes the large one's two delete files one vector;
+    - Java and PyIceberg read the same rows before and after;
+    - every data file then has one delete at most, and the snapshot counts `added-dvs` 1.
+  - **Branches:**
+    - `main` and branch `b` are appended to in turns;
+    - their rows are read by ref, and no two data files' row ids overlap;
+    - after `main`'s compaction, `b` reads as before.
+    - **Not checked:** a replica's ids on a branch. Replication copies `next-row-id` with the metadata, and the
+      existing replication checks read a replica's rows.
+  - **Multi-argument fields:** a v3 create with `source-ids` is taken and read back as given, and a v2 one refused,
+    through the REST catalog.

@@ -121,6 +121,34 @@ check("Java's view renamed", views.get("view-renamed"), "true")
 check("Java's view dropped", views.get("view-dropped"), "true")
 check("Java's table in a nested namespace, its rows", views.get("nested-rows"), "3")
 check("Java's nested namespace listed under its parent", views.get("nested-listed"), "1")
+# Lineage on branches (ADR-0165 §3): main and branch b appended in turns; no two data files' row ids overlap.
+def refs(phase):
+    run = subprocess.run(["java", "--enable-native-access=ALL-UNNAMED", "-cp", classpath, "V3Check", endpoint, arn,
+                          phase], capture_output=True, text=True, timeout=300)
+    if run.returncode != 0:
+        print(run.stdout[-3000:])
+        print(run.stderr[-3000:])
+        check("Iceberg Java's %s" % phase, run.returncode, 0)
+        sys.stdout.flush()
+        os._exit(1)
+    ids = {"main": [], "b": []}
+    files = {"main": [], "b": []}
+    for line in run.stdout.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "ref-id":
+            ids[parts[1]].append(int(parts[2]))
+        elif parts and parts[0] == "ref-file":
+            files[parts[1]].append((int(parts[2]), int(parts[3])))
+    return ids, files
+
+
+branch_ids, branch_files = refs("branches")
+check("main's rows", sorted(branch_ids["main"]), list(range(0, 5)) + list(range(10, 13)))
+check("branch b's rows", sorted(branch_ids["b"]), list(range(0, 5)) + list(range(100, 107)) + [110, 111])
+spans = sorted(set(branch_files["main"]) | set(branch_files["b"]))
+check("every data file has a first row id", all(first >= 0 for first, _ in spans), True)
+check("no two files' row ids overlap, across refs",
+      all(spans[i][0] + spans[i][1] <= spans[i + 1][0] for i in range(len(spans) - 1)), True)
 before, rows, _ = java("write")
 check("still v3 after its appends", before.get("format"), "3")
 check("its deletion vector committed", before.get("deletes"), "1")
@@ -246,6 +274,102 @@ check("still v3", after.get("format"), "3")
 check("a replace", after.get("operation"), "replace")
 check("its first row id the table's next before", after.get("first-row-id"), str(next_before))
 check("the next row id advanced", int(after["next-row-id"]) > next_before, True)
+# Lineage on branches after main's compaction: b reads as before, main's rows the same.
+after_ids, after_files = refs("branches-read")
+check("after compaction, main's rows the same", sorted(after_ids["main"]), sorted(branch_ids["main"]))
+check("after compaction, branch b's rows the same", sorted(after_ids["b"]), sorted(branch_ids["b"]))
+check("branch b's files as they were", sorted(after_files["b"]), sorted(branch_files["b"]))
+
+# Deletion vectors written by compaction (ADR-0165 §1, §4): a v2 table's position deletes upgraded to v3, with a vector
+# added for c, which already had a position delete file. v3's readers apply only c's vector (its 3; its position
+# delete of 1 not). c is too large for compaction to take; compaction merges a and b, and replaces c's two delete
+# files with one vector of its own positions.
+made_dv, _, _ = java("dvmerge-create")
+check("the table to upgrade made as v2", made_dv.get("format"), "2")
+tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="dvmerge",
+                                           type="icebergCompaction", value={"status": "disabled"})
+written, _, written_ids = java("dvmerge-write")
+want_ids = sorted(list(range(1, 10)) + list(range(100, 110)) + [200, 201, 202] + list(range(204, 210)))
+check("Java's rows before: a's 0 and c's 3 deleted (c's vector, not its position delete)", sorted(written_ids),
+      want_ids)
+check("before: Java plans c with its vector alone (no file with two deletes, one vector)",
+      (written.get("most-deletes-a-file"), written.get("vectors")), ("1", "1"))
+tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="dvmerge",
+    type="icebergCompaction",
+    value={"status": "enabled", "settings": {"icebergCompaction": {"targetFileSizeMB": 1, "strategy": "binpack"}}})
+
+
+def dv_state():
+    t = catalog.load_table("javans.dvmerge")
+    s = t.current_snapshot()
+    kinds = []
+    for m in s.manifests(t.io):
+        for e in m.fetch_manifest_entry(t.io, discard_deleted=True):
+            kinds.append((m.content, str(e.data_file.file_format)))
+    return kinds
+
+
+end = time.time() + 4 * day
+while time.time() < end and any(c == 1 and "PARQUET" in f for c, f in dv_state()):
+    time.sleep(0.5)
+merged_dv, _, merged_ids = java("dvmerge-read")
+check("after: Java reads the same rows", sorted(merged_ids), want_ids)
+check("after: one vector, no position delete file", (merged_dv.get("vectors"), merged_dv.get("parquet-deletes")),
+      ("1", "0"))
+check("after: at most one delete a data file", merged_dv.get("most-deletes-a-file"), "1")
+check("after: a replace, its vector counted as added-dvs",
+      (merged_dv.get("operation"), merged_dv.get("added-dvs")), ("replace", "1"))
+check("after: still v3", merged_dv.get("format"), "3")
+check("PyIceberg reads the same rows", sorted(catalog.load_table("javans.dvmerge").scan().to_arrow().column("id")
+                                              .to_pylist()), want_ids)
+
+# Multi-argument transforms' fields (ADR-0165 §2): `source-ids` taken in a v3 table's spec and sort order, returned as
+# given, and refused in a v2 table. Iceberg Java 1.10 and PyIceberg 0.12 read only `source-id`, so the table is read
+# as the REST catalog returns it.
+import json
+import urllib.request
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+
+creds = Credentials(os.environ["AWS_ACCESS_KEY_ID"], os.environ["AWS_SECRET_ACCESS_KEY"])
+
+
+def rest(method, path, body=None):
+    url = endpoint + "/iceberg" + path
+    data = json.dumps(body).encode() if body is not None else None
+    req = AWSRequest(method=method, url=url, data=data, headers={"Content-Type": "application/json"} if data else {})
+    SigV4Auth(creds, "s3tables", region).add_auth(req)
+    r = urllib.request.Request(url, data=data, method=method, headers=dict(req.headers))
+    try:
+        with urllib.request.urlopen(r, timeout=30) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+import urllib.parse
+config_status, config = rest("GET", "/v1/config?warehouse=" + urllib.parse.quote(arn, safe=""))
+prefix = (config or {}).get("overrides", {}).get("prefix", "")
+multi_schema = {"type": "struct", "schema-id": 0, "fields": [
+    {"id": 1, "name": "a", "required": True, "type": "long"}, {"id": 2, "name": "b", "required": True, "type": "string"}]}
+for version, want in (("3", 200), ("2", 400)):
+    status, made_multi = rest("POST", "/v1/%s/namespaces/javans/tables" % prefix, {
+        "name": "multi" + version, "schema": multi_schema,
+        "partition-spec": {"spec-id": 0, "fields": [{"source-ids": [1, 2], "transform": "zorder", "name": "ab"}]},
+        "write-order": {"order-id": 1, "fields": [{"source-ids": [1, 2], "transform": "zorder", "direction": "asc",
+                                                    "null-order": "nulls-first"}]},
+        "properties": {"format-version": version}})
+    check("a v%s table's create with source-ids" % version, status, want)
+status, loaded = rest("GET", "/v1/%s/namespaces/javans/tables/multi3" % prefix)
+meta = (loaded or {}).get("metadata", {})
+spec_fields = [f for s in meta.get("partition-specs", []) for f in s.get("fields", [])]
+order_fields = [f for o in meta.get("sort-orders", []) for f in o.get("fields", [])]
+check("its spec's field read back as given", [(f.get("source-ids"), f.get("transform")) for f in spec_fields],
+      [([1, 2], "zorder")])
+check("its order's field read back as given", [(f.get("source-ids"), f.get("transform")) for f in order_fields],
+      [([1, 2], "zorder")])
+
 if encrypted:
     # Every file of the warehouse sealed under the table's KMS key: data, deletes, manifests, lists and metadata,
     # whoever wrote them; and the stored bytes are not the plaintext (a GET opens them).

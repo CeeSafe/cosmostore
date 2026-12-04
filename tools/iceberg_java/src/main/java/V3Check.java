@@ -14,6 +14,8 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.PartitionKey;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
@@ -45,7 +47,14 @@ import org.apache.iceberg.types.Types;
  * <p>{@code read}: the table read back by Iceberg's generic reader; prints {@code id <id>} per row, the table's
  * format version, next row id, and the current snapshot's operation and first row id.
  *
- * <p>usage: java V3Check ENDPOINT WAREHOUSE_ARN create|upgrade|ctas|rtas|calls|write|read (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY set)
+ * <p>{@code dvmerge-create}, {@code dvmerge-write}, {@code dvmerge-read} (ADR-0165 §4): a v2 table of two
+ * partitions, its position deletes written by Java's position writer, upgraded to v3, and a deletion vector added for
+ * a file that already has a position delete file, so that compaction here merges the two into one vector.
+ *
+ * <p>{@code branches} (ADR-0165 §3): a v3 table appended to on {@code main} and on a branch in turns; each data file's
+ * first row id and rows printed by ref, so that the check sees that no two files' ids overlap.
+ *
+ * <p>usage: java V3Check ENDPOINT WAREHOUSE_ARN create|upgrade|ctas|rtas|calls|write|dvmerge-*|branches|read (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY set)
  */
 public class V3Check {
     static final Schema SCHEMA = new Schema(
@@ -135,6 +144,81 @@ public class V3Check {
             }
         }
         return w.toDataFile();
+    }
+
+    static final Schema PARTED = new Schema(
+        Types.NestedField.required(1, "id", Types.LongType.get()),
+        Types.NestedField.optional(2, "data", Types.StringType.get()),
+        Types.NestedField.required(3, "part", Types.IntegerType.get()));
+
+    /**
+     * A file of `rows` rows of PARTED, all of partition `part`, in `table`'s spec (identity of `part`); each row's
+     * `data` of `pad` random hex characters, so that a file can be made too large for compaction to take.
+     */
+    static DataFile writeParted(Table table, long first, int rows, int part, int pad) throws Exception {
+        java.security.SecureRandom random = new java.security.SecureRandom();
+        OutputFile out = table.io().newOutputFile(table.locationProvider().newDataLocation(UUID.randomUUID() + ".parquet"));
+        PartitionKey key = new PartitionKey(table.spec(), table.schema());
+        GenericRecord probe = GenericRecord.create(table.schema());
+        probe.setField("id", first);
+        probe.setField("part", part);
+        key.partition(probe);
+        DataWriter<Record> w = Parquet.writeData(out)
+            .schema(table.schema())
+            .createWriterFunc(GenericParquetWriter::create)
+            .overwrite()
+            .withSpec(table.spec())
+            .withPartition(key)
+            .build();
+        try (w) {
+            for (int i = 0; i < rows; i++) {
+                GenericRecord r = GenericRecord.create(table.schema());
+                r.setField("id", first + i);
+                StringBuilder data = new StringBuilder("row " + (first + i));
+                byte[] noise = new byte[pad / 2];
+                random.nextBytes(noise);
+                for (byte x : noise) data.append(String.format("%02x", x & 0xFF));
+                r.setField("data", data.toString());
+                r.setField("part", part);
+                w.write(r);
+            }
+        }
+        return w.toDataFile();
+    }
+
+    /** Position deletes of `positions` in `file`, by Java's position writer, in `file`'s partition. */
+    static DeleteFile positionDeletes(Table table, DataFile file, long... positions) throws Exception {
+        OutputFile out = table.io().newOutputFile(
+            table.locationProvider().newDataLocation(UUID.randomUUID() + "-deletes.parquet"));
+        PositionDeleteWriter<Record> w = Parquet.writeDeletes(out).withSpec(table.spec()).withPartition(file.partition())
+            .overwrite().buildPositionWriter();
+        try (w) {
+            PositionDelete<Record> pd = PositionDelete.create();
+            for (long p : positions) w.write(pd.set(file.location(), p, null));
+        }
+        return w.toDeleteFile();
+    }
+
+    /** Each live row's id, then the table and how its scan plans its files' deletes. */
+    static void printDeletes(Table table) throws Exception {
+        try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
+            for (Record r : rows) System.out.println("id " + r.getField("id"));
+        }
+        int most = 0;
+        int vectors = 0;
+        int parquet = 0;
+        for (FileScanTask t : table.newScan().planFiles()) {
+            most = Math.max(most, t.deletes().size());
+            for (DeleteFile d : t.deletes()) {
+                if (d.format() == FileFormat.PUFFIN) vectors++; else parquet++;
+            }
+        }
+        System.out.println("most-deletes-a-file " + most);
+        System.out.println("vectors " + vectors);
+        System.out.println("parquet-deletes " + parquet);
+        String added = table.currentSnapshot().summary().get("added-dvs");
+        System.out.println("added-dvs " + (added == null ? "none" : added));
+        print(table);
     }
 
     public static void main(String[] args) throws Exception {
@@ -340,6 +424,52 @@ public class V3Check {
                 for (Record r : rows) System.out.println("id " + r.getField("id"));
             }
             print(table);
+        } else if (args[2].equals("dvmerge-create")) {
+            // Its compaction disabled by the check next, before anything is written.
+            TableIdentifier t = TableIdentifier.of(Namespace.of("javans"), "dvmerge");
+            Table table = c.buildTable(t, PARTED)
+                .withPartitionSpec(PartitionSpec.builderFor(PARTED).identity("part").build())
+                .withProperty("format-version", "2").withProperty("write.delete.mode", "merge-on-read").create();
+            System.out.println("format " + ((HasTableOperations) table).operations().current().formatVersion());
+        } else if (args[2].equals("dvmerge-write")) {
+            // a and b in partition 1, c in partition 2, ten rows each, c of about 2 MB (too large for compaction
+            // at 1 MB, so it stays with its deletes); Java's position deletes of a's 0 and c's 1, then the table
+            // upgraded to v3 and a deletion vector of c's 3 added, as a writer that did not merge c's older deletes
+            // into it would. c then has both kinds, and v3's readers apply only its vector.
+            Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "dvmerge"));
+            DataFile a = writeParted(table, 0, 10, 1, 0);
+            DataFile b = writeParted(table, 100, 10, 1, 0);
+            DataFile cf = writeParted(table, 200, 10, 2, 400000);
+            table.newAppend().appendFile(a).appendFile(b).appendFile(cf).commit();
+            table.newRowDelta().addDeletes(positionDeletes(table, a, 0L)).addDeletes(positionDeletes(table, cf, 1L))
+                .commit();
+            table.updateProperties().set("format-version", "3").commit();
+            table.refresh();
+            OutputFileFactory factory = OutputFileFactory.builderFor(table, 1, 2).format(FileFormat.PUFFIN).build();
+            BaseDVFileWriter dv = new BaseDVFileWriter(factory, path -> null);
+            dv.delete(cf.location(), 3L, table.spec(), cf.partition());
+            dv.close();
+            var delta = table.newRowDelta();
+            for (DeleteFile d : dv.result().deleteFiles()) delta.addDeletes(d);
+            delta.commit();
+            table.refresh();
+            printDeletes(table);
+        } else if (args[2].equals("dvmerge-read")) {
+            printDeletes(c.loadTable(TableIdentifier.of(Namespace.of("javans"), "dvmerge")));
+        } else if (args[2].equals("branches")) {
+            // main, then a branch from it, then each in turn: every snapshot takes its row ids from the table's one
+            // counter, whatever its ref.
+            TableIdentifier t = TableIdentifier.of(Namespace.of("javans"), "branched");
+            Table table = c.buildTable(t, SCHEMA).withProperty("format-version", "3").create();
+            table.newAppend().appendFile(writeFile(table, 0, 5)).commit();
+            table.manageSnapshots().createBranch("b").commit();
+            table.newAppend().appendFile(writeFile(table, 100, 7)).toBranch("b").commit();
+            table.newAppend().appendFile(writeFile(table, 10, 3)).commit();
+            table.newAppend().appendFile(writeFile(table, 110, 2)).toBranch("b").commit();
+            table.refresh();
+            printRefs(table);
+        } else if (args[2].equals("branches-read")) {
+            printRefs(c.loadTable(TableIdentifier.of(Namespace.of("javans"), "branched")));
         } else if (args[2].equals("read-v2pos")) {
             Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "v2pos"));
             try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
@@ -353,6 +483,20 @@ public class V3Check {
             }
             print(table);
         }
+    }
+
+    /** For `main` and branch `b`: each live row's id, and each data file's first row id and rows. */
+    static void printRefs(Table table) throws Exception {
+        for (String ref : new String[] {"main", "b"}) {
+            SnapshotRef r = table.refs().get(ref);
+            try (CloseableIterable<Record> rows = IcebergGenerics.read(table).useSnapshot(r.snapshotId()).build()) {
+                for (Record rec : rows) System.out.println("ref-id " + ref + " " + rec.getField("id"));
+            }
+            for (FileScanTask f : table.newScan().useRef(ref).planFiles()) {
+                System.out.println("ref-file " + ref + " " + f.file().firstRowId() + " " + f.file().recordCount());
+            }
+        }
+        print(table);
     }
 
     static void print(Table table) {
