@@ -111,7 +111,7 @@
   - AES_GCM_CTR_V1;
   - a KMS other than this server's.
 
-## Revision proposed (4 Dec 2026, from slice 1's reading of Iceberg 1.10's sources)
+## Revision, taken (4 Dec 2026, from slice 1's reading of Iceberg 1.10's sources; the owner: "Drop the KMS")
 
 - **Iceberg Java 1.10 never calls its KMS when writing or reading a table.**
   - `StandardEncryptionManager.wrapKey` and `unwrapKey` are called from nowhere in Iceberg core.
@@ -127,7 +127,7 @@
   API and key material to no use.
   - A KMS matters only for a later Iceberg that wraps the manifest list's key (a snapshot's `key-id`,
     `encryption-keys`). That is M51's case, which stays left alone.
-- **The revision, for the owner to decide:**
+- **The revision (the owner's choice):**
   - drop §1;
   - compaction reads and writes Iceberg 1.10's scheme: `AGS1` manifests, Parquet AES_GCM_V1 files, and keys in
     `key_metadata`;
@@ -140,3 +140,23 @@
     5. compaction;
     6. the Iceberg Java check;
     7. the review and `v0.6.0`.
+
+## As built
+
+- **Slice 1** (`src/s3/table_encryption.cee`):
+  - **Java's formats, as read in its 1.10 sources:**
+    - `StandardKeyMetadata`: version 1, then Avro: the key, and a union of null and bytes for the AAD prefix;
+    - `AGS1`: an 8-byte header (the magic, then the block size of 1 MiB, little-endian), then blocks each of a
+      12-byte nonce, the ciphertext and a 16-byte tag. A block's AAD is the prefix, then the block's index as 4
+      bytes little-endian. An empty stream is one empty block, and a stream ends after a full block without an
+      empty one.
+    - **Keys:** 16 bytes by default (`encryption.data-key-length`), with a 16-byte AAD prefix.
+  - **Code:** `parseKeyMetadata`, `keyMetadataOf`, `newFileKey`, `openGcmStream` and `sealGcmStream`, with AES-256
+    for now. 16-byte keys wait for CeeSafe's `Aes128Gcm` (ADR 0305, G47).
+  - **Fixtures:** made by Iceberg Java 1.10 (`tools/enc_java_fixture.sh`, `src/s3/enc_java_fixtures.cee`):
+    - key metadata, and `AGS1` streams under 16- and 32-byte keys;
+    - Parquet AES_GCM_V1 files of five rows, for slice 3.
+  - **Tests** (`src/s3/table_encryption_tests.cee`):
+    - Java's key metadata read, and written back byte for byte;
+    - Java's streams opened, and every changed byte, cut, wrong key or prefix refused;
+    - streams of 0 bytes to 3.5 blocks round-trip, and reordered blocks are refused.

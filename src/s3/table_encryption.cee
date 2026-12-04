@@ -1,0 +1,191 @@
+// Iceberg Java 1.10's own encryption of a table's files (ADR-0169), as its `StandardEncryptionManager` writes them:
+// - a file's key is in the entry that names it (`key_metadata`): a `StandardKeyMetadata`, a version byte (1) then an
+//   Avro record of the key (bytes) and the AAD prefix (an optional bytes);
+// - a manifest is an AES-GCM stream (`AGS1`): an 8-byte header (the magic, then the plaintext block size, 1 MiB,
+//   little-endian), then blocks of at most 1 MiB, each its 12-byte nonce, its ciphertext and its 16-byte tag, sealed
+//   with the AAD prefix and the block's index (4 bytes, little-endian). A stream ends with a block shorter than 1 MiB,
+//   or with a full one; an empty stream is one empty block.
+// The keys are 16, 24 or 32 bytes (`encryption.data-key-length`, 16 by default). AES-256 (32 bytes) is lib/std's; a
+// key of another length is not read here (G47).
+import web_core;
+
+const GCM_STREAM_MAGIC: StringView = "AGS1";
+const GCM_PLAIN_BLOCK: usize = 1048576;
+const GCM_NONCE: usize = 12;
+const GCM_TAG: usize = 16;
+const GCM_HEADER: usize = 8;
+const KEY_METADATA_V1: u8 = 1;
+
+/// A file's key and the AAD prefix its blocks or modules are sealed with. Wiped when dropped.
+struct FileKey {
+    key: Vector<u8>;
+    aadPrefix: Vector<u8>;
+
+    drop {
+        for (i in 0..this.key.length) { Secret.wipe(mut this.key[i]); }
+    }
+}
+
+/// An Avro long's zigzag varint at `at` of `b`: its value and where it ends; null when it runs past `b` or is longer
+/// than 10 bytes.
+fn avroLongAt(b: Slice<u8>, at: usize) -> AvroLongRead? {
+    var shift: u64 = 0;
+    var raw: u64 = 0;
+    var p = at;
+    while (p < b.length && shift < 70) {
+        let byte = b[p] as u64;
+        raw = raw | ((byte & 0x7F) << shift);
+        p += 1;
+        if (byte & 0x80 == 0) {
+            let value = truncate<i64>((raw >> 1) ^ (0xFFFFFFFFFFFFFFFF * (raw & 1)));
+            return AvroLongRead { value: value, end: p };
+        }
+        shift += 7;
+    }
+    return null;
+}
+
+struct AvroLongRead {
+    value: i64;
+    end: usize;
+}
+
+fn pushAvroLong(out: borrow mut Vector<u8>, v: i64) -> Result<void, AllocError> {
+    var z = (truncate<u64>(v) << 1) ^ (if (v < 0) 0xFFFFFFFFFFFFFFFF else 0u64);
+    while (z >= 0x80) {
+        out.push(truncate<u8>(z & 0x7F) | 0x80)?;
+        z = z >> 7;
+    }
+    return out.push(truncate<u8>(z));
+}
+
+/// The bytes of an Avro `bytes` at `at`: where they are, and where they end; null when malformed.
+fn avroBytesAt(b: Slice<u8>, at: usize) -> AvroBytesRead? {
+    let n = avroLongAt(b, at) ?? { return null; };
+    if (n.value < 0 || truncate<u64>(n.value) > (b.length - n.end) as u64) { return null; }
+    let length = truncate<usize>(n.value);
+    return AvroBytesRead { start: n.end, end: n.end + length };
+}
+
+struct AvroBytesRead {
+    start: usize;
+    end: usize;
+}
+
+/// A `StandardKeyMetadata`'s key and AAD prefix; null when it is not one read here (another version, a key not 16,
+/// 24 or 32 bytes, bytes left over).
+fn parseKeyMetadata(b: Slice<u8>) -> Result<FileKey?, AllocError> {
+    if (b.length < 2 || b[0] != KEY_METADATA_V1) { return Ok(null); }
+    let key = avroBytesAt(b, 1) ?? { return Ok(null); };
+    let keyLength = key.end - key.start;
+    if (keyLength != 16 && keyLength != 24 && keyLength != 32) { return Ok(null); }
+    // The AAD prefix: a union of null (index 0) and bytes (index 1).
+    let branch = avroLongAt(b, key.end) ?? { return Ok(null); };
+    var aad = Vector<u8>.create();
+    var end = branch.end;
+    if (branch.value == 1) {
+        let prefix = avroBytesAt(b, branch.end) ?? { return Ok(null); };
+        aad.extend(b[prefix.start..prefix.end])?;
+        end = prefix.end;
+    } else if (branch.value != 0) {
+        return Ok(null);
+    }
+    if (end != b.length) { return Ok(null); }
+    var k = Vector<u8>.create();
+    k.extend(b[key.start..key.end])?;
+    return Ok(Some(FileKey { key: k, aadPrefix: aad }));
+}
+
+/// A `StandardKeyMetadata` of `key` and `aadPrefix`, as Iceberg Java encodes it.
+fn keyMetadataOf(key: Slice<u8>, aadPrefix: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.push(KEY_METADATA_V1)?;
+    pushAvroLong(mut out, truncate<i64>(key.length))?;
+    out.extend(key)?;
+    pushAvroLong(mut out, 1)?;
+    pushAvroLong(mut out, truncate<i64>(aadPrefix.length))?;
+    out.extend(aadPrefix)?;
+    return Ok(out);
+}
+
+/// A new file key of `keyLength` bytes and a 16-byte AAD prefix, from the system's random source, as Iceberg Java
+/// makes one for each file it writes; null when the random source fails.
+fn newFileKey(keyLength: usize) -> Result<FileKey?, AllocError> {
+    var key = Vector<u8>.create();
+    key.resize(keyLength, 0)?;
+    if (Random.fill(mut key.viewMut()[..]).isErr()) { return Ok(null); }
+    var aad = Vector<u8>.create();
+    aad.resize(16, 0)?;
+    if (Random.fill(mut aad.viewMut()[..]).isErr()) { return Ok(null); }
+    return Ok(Some(FileKey { key: key, aadPrefix: aad }));
+}
+
+/// The block AAD of block `index`: the file's prefix, then the index, 4 bytes little-endian.
+fn blockAad(prefix: Slice<u8>, index: u32) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend(prefix)?;
+    out.pushLE(index)?;
+    return Ok(out);
+}
+
+/// An AES-GCM stream's plaintext; null when it does not open under `key` (a key of a length not read here, the
+/// magic or block size not Java's, a block short or its tag wrong), or would pass `most` bytes.
+fn openGcmStream(bytes: Slice<u8>, key: borrow FileKey, most: usize) -> Result<Vector<u8>?, AllocError> {
+    let cipher = Aes256Gcm.create(key.key.view()) ?? { return Ok(null); };
+    if (bytes.length < GCM_HEADER + GCM_NONCE + GCM_TAG) { return Ok(null); }
+    if (bytes[0..4] != GCM_STREAM_MAGIC.bytes()) { return Ok(null); }
+    if (bytes.readLE<u32>(4) as usize != GCM_PLAIN_BLOCK) { return Ok(null); }
+    let full = GCM_PLAIN_BLOCK + GCM_NONCE + GCM_TAG;
+    var out = Vector<u8>.create();
+    var at = GCM_HEADER;
+    var index: u32 = 0;
+    while (at < bytes.length) {
+        let n = if (bytes.length - at < full) bytes.length - at else full;
+        if (n < GCM_NONCE + GCM_TAG) { return Ok(null); }
+        let plainLength = n - GCM_NONCE - GCM_TAG;
+        // Only the last block may be shorter than a full one.
+        if (plainLength < GCM_PLAIN_BLOCK && at + n != bytes.length) { return Ok(null); }
+        if (out.length + plainLength > most) { return Ok(null); }
+        var nonce = [0u8; 12];
+        for (i in 0..12) { nonce[i] = bytes[at + i]; }
+        var tag = [0u8; 16];
+        for (i in 0..16) { tag[i] = bytes[at + n - GCM_TAG + i]; }
+        let start = out.length;
+        out.extend(bytes[at + GCM_NONCE..at + n - GCM_TAG])?;
+        let aad = blockAad(key.aadPrefix.view(), index)?;
+        if (!cipher.open(nonce, aad.view(), mut out.viewMut()[start..], tag)) { return Ok(null); }
+        at += n;
+        if (index == 4294967295) { return Ok(null); }
+        index += 1;
+    }
+    return Ok(Some(out));
+}
+
+/// `plain` as an AES-GCM stream under `key`, each block with a nonce from the system's random source; null when the
+/// key is of a length not written here.
+fn sealGcmStream(plain: Slice<u8>, key: borrow FileKey) -> Result<Vector<u8>?, AllocError> {
+    let cipher = Aes256Gcm.create(key.key.view()) ?? { return Ok(null); };
+    var out = Vector<u8>.create();
+    out.extend(GCM_STREAM_MAGIC.bytes())?;
+    out.pushLE(truncate<u32>(GCM_PLAIN_BLOCK))?;
+    var at: usize = 0;
+    var index: u32 = 0;
+    while (true) {
+        let n = if (plain.length - at < GCM_PLAIN_BLOCK) plain.length - at else GCM_PLAIN_BLOCK;
+        // A stream whose length is a whole number of blocks ends with its last full block; an empty one is one empty
+        // block (as Java's writer does).
+        if (n == 0 && index > 0) { break; }
+        var nonce = [0u8; 12];
+        if (Random.fill(mut nonce[..]).isErr()) { return Ok(null); }
+        out.extend(nonce[..])?;
+        let start = out.length;
+        out.extend(plain[at..at + n])?;
+        let aad = blockAad(key.aadPrefix.view(), index)?;
+        let tag = cipher.seal(nonce, aad.view(), mut out.viewMut()[start..]);
+        out.extend(tag[..])?;
+        at += n;
+        index += 1;
+        if (n < GCM_PLAIN_BLOCK) { break; }
+    }
+    return Ok(Some(out));
+}

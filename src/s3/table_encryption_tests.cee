@@ -1,0 +1,106 @@
+// Iceberg Java's encryption read and written (ADR-0169): its key metadata and AES-GCM streams, against Java's own
+// bytes (enc_java_fixtures.cee), and streams written here read back, of every block shape.
+import web_core;
+
+fn counting(n: usize, from: u8) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    for (i in 0..n) { out.push(from + truncate<u8>(i))!; }
+    return out;
+}
+
+/// Java's `StandardKeyMetadata` read: its key and AAD prefix; and written here, the same bytes.
+@test
+fn keyMetadataAsJavaWrites() -> Result<void, TestFailure> {
+    for (length in [16usize, 32]) {
+        let java = if (length == 16) fixtureBytes(
+            ENC_JAVA_KEY_METADATA16[..],
+        ) else fixtureBytes(ENC_JAVA_KEY_METADATA32[..]);
+        let k = parseKeyMetadata(java.view())! ?? { return Err(TestFailure.create("Java's key metadata reads")); };
+        Check.equalBytes(counting(length, 0).view(), k.key.view())?;
+        Check.equalBytes(counting(16, 0xA0).view(), k.aadPrefix.view())?;
+        let ours = keyMetadataOf(k.key.view(), k.aadPrefix.view())!;
+        Check.equalBytes(java.view(), ours.view())?;
+    }
+    // Another version, a key of another length, bytes left over, a cut: not read.
+    var other = fixtureBytes(ENC_JAVA_KEY_METADATA16[..]);
+    other[0] = 2;
+    Check.isTrue(parseKeyMetadata(other.view())!.isNull(), "version 2")?;
+    let short = keyMetadataOf(counting(15, 0).view(), counting(16, 0).view())!;
+    Check.isTrue(parseKeyMetadata(short.view())!.isNull(), "a 15-byte key")?;
+    var longer = fixtureBytes(ENC_JAVA_KEY_METADATA16[..]);
+    longer.push(0)!;
+    Check.isTrue(parseKeyMetadata(longer.view())!.isNull(), "a byte over")?;
+    let java = fixtureBytes(ENC_JAVA_KEY_METADATA32[..]);
+    for (cut in 0..java.length) { Check.isTrue(parseKeyMetadata(java.view()[0..cut])!.isNull(), "a cut")?; }
+    return Ok();
+}
+
+fn javaKey(length: usize) -> FileKey => FileKey { key: counting(length, 0), aadPrefix: counting(16, 0xA0) };
+
+/// Java's AES-GCM streams under a 32-byte key opened: its text, and its empty stream. Under a 16-byte key, not yet
+/// (G47: lib/std's AES-256 only).
+@test
+fn gcmStreamsAsJavaWrites() -> Result<void, TestFailure> {
+    let plain = fixtureBytes(ENC_JAVA_PLAIN[..]);
+    let stream = fixtureBytes(ENC_JAVA_STREAM32[..]);
+    let opened = openGcmStream(stream.view(), borrow javaKey(32), 1 << 20)! ?? {
+        return Err(TestFailure.create("Java's stream opens"));
+    };
+    Check.equalBytes(plain.view(), opened.view())?;
+    let empty = fixtureBytes(ENC_JAVA_STREAM32_EMPTY[..]);
+    let none = openGcmStream(empty.view(), borrow javaKey(32), 1 << 20)! ?? {
+        return Err(TestFailure.create("Java's empty stream opens"));
+    };
+    Check.equalU64(0, none.length as u64)?;
+    // Every byte changed is refused (the header's, a nonce's, the text's, the tag's); so are a cut, the wrong key and
+    // the wrong AAD prefix, and a limit below the text.
+    for (i in 0..stream.length) {
+        var broken = copyBytes(stream.view())!;
+        broken[i] = broken[i] ^ 0x01;
+        Check.isTrue(openGcmStream(broken.view(), borrow javaKey(32), 1 << 20)!.isNull(), "a byte changed")?;
+    }
+    for (cut in 0..stream.length) {
+        Check.isTrue(openGcmStream(stream.view()[0..cut], borrow javaKey(32), 1 << 20)!.isNull(), "a cut")?;
+    }
+    var wrong = javaKey(32);
+    wrong.key[0] = 0xFF;
+    Check.isTrue(openGcmStream(stream.view(), borrow wrong, 1 << 20)!.isNull(), "the wrong key")?;
+    var otherAad = javaKey(32);
+    otherAad.aadPrefix[0] = 0;
+    Check.isTrue(openGcmStream(stream.view(), borrow otherAad, 1 << 20)!.isNull(), "the wrong prefix")?;
+    Check.isTrue(openGcmStream(stream.view(), borrow javaKey(32), plain.length - 1)!.isNull(), "past the limit")?;
+    return Ok();
+}
+
+/// Streams written here, of no bytes, one, a block less one, a block, a block and one, and three blocks and a half,
+/// open back to their text; each block is a whole cipher block but the last.
+@test
+fn gcmStreamsRoundTrip() -> Result<void, TestFailure> {
+    let key = newFileKey(32)!!;
+    let block = GCM_PLAIN_BLOCK;
+    for (length in [0usize, 1, block - 1, block, block + 1, 3 * block + block / 2]) {
+        var plain = Vector<u8>.create();
+        for (i in 0..length) { plain.push(truncate<u8>(i * 7 + 3))!; }
+        let sealed = sealGcmStream(plain.view(), borrow key)! ?? { return Err(TestFailure.create("sealed")); };
+        let blocks = if (length == 0) 1 else (length + block - 1) / block;
+        Check.equalU64((GCM_HEADER + length + blocks * (GCM_NONCE + GCM_TAG)) as u64, sealed.length as u64)?;
+        let opened = openGcmStream(sealed.view(), borrow key, 4 * block)! ?? {
+            return Err(TestFailure.create("opened"));
+        };
+        Check.equalBytes(plain.view(), opened.view())?;
+    }
+    // Blocks reordered: refused, each block's AAD naming its index.
+    var two = Vector<u8>.create();
+    for (i in 0..(2 * block)) { two.push(truncate<u8>(i))!; }
+    let sealed = sealGcmStream(two.view(), borrow key)!!;
+    let full = block + GCM_NONCE + GCM_TAG;
+    var swapped = Vector<u8>.create();
+    swapped.extend(sealed.view()[0..GCM_HEADER])!;
+    swapped.extend(sealed.view()[GCM_HEADER + full..GCM_HEADER + 2 * full])!;
+    swapped.extend(sealed.view()[GCM_HEADER..GCM_HEADER + full])!;
+    Check.isTrue(openGcmStream(swapped.view(), borrow key, 4 * block)!.isNull(), "blocks reordered")?;
+    // A last full block dropped: the stream then ends with a full block and opens shorter, as GCM streams do; a
+    // block's tail cut: refused.
+    Check.isTrue(openGcmStream(sealed.view()[0..sealed.length - 10], borrow key, 4 * block)!.isNull(), "a tail cut")?;
+    return Ok();
+}
