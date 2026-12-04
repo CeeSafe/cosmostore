@@ -1,0 +1,205 @@
+// Iceberg v3's deletion vectors written (ADR-0165 §1): the same bytes as Iceberg Java's where Java writes no run and
+// no empty bitmap, Java's own read back, any position set read back as written, and the Puffin file's framing and
+// footer as Java's.
+import web_core;
+
+/// The positions `readDeletionVector` reads from `blob`, or a failure.
+fn dvPositionsOf(blob: Slice<u8>) -> Result<Vector<i64>, TestFailure> {
+    let read = readDeletionVector(blob, "f".bytes(), DELETE_FILE_MAX_ROWS)! ?? {
+        return Err(TestFailure.create("the blob reads"));
+    };
+    var out = Vector<i64>.create();
+    if (read.positions.length > 0) { out.extend(read.positions[0].view())!; }
+    return Ok(out);
+}
+
+fn written(positions: Slice<i64>) -> Result<Vector<u8>, TestFailure> =>
+    Ok(deletionVectorBlob(positions)! ?? { return Err(TestFailure.create("the positions are written")); });
+
+fn checkSame(want: Slice<i64>, got: Slice<i64>) -> Result<void, TestFailure> {
+    Check.equalU64(want.length as u64, got.length as u64)?;
+    for (i in 0..want.length) { Check.equalI64(want[i], got[i])?; }
+    return Ok();
+}
+
+/// Where Java writes one key's bitmap without runs (an array, a bitmap), its bytes are cosmostore's, byte for byte.
+@test
+fn deletionVectorsAsJavaWrites() -> Result<void, TestFailure> {
+    var dense = Vector<i64>.create();
+    for (i in 0..5000) { dense.push(2 * truncate<i64>(i))!; }
+    let java = fixtureBytes(DV_JAVA_DENSE[..]);
+    let ours = written(dense.view())?;
+    Check.equalBytes(java.view(), ours.view())?;
+    let puffin = fixtureBytes(DV_JAVA_PUFFIN[..]);
+    let b =
+        puffin.view()[DV_JAVA_PUFFIN_B_OFFSET as usize..(DV_JAVA_PUFFIN_B_OFFSET + DV_JAVA_PUFFIN_B_LENGTH) as usize];
+    let oursB = written(DV_JAVA_PUFFIN_B_POSITIONS[..])?;
+    Check.equalBytes(b, oursB.view())?;
+    return Ok();
+}
+
+/// Java's vectors read here: its empty bitmaps between keys, and its run containers.
+@test
+fn javaDeletionVectorsRead() -> Result<void, TestFailure> {
+    let scattered = fixtureBytes(DV_JAVA_SCATTERED[..]);
+    checkSame(DV_JAVA_SCATTERED_POSITIONS[..], dvPositionsOf(scattered.view())?.view())?;
+    // cosmostore's own writes no empty bitmap, and reads the same positions.
+    let ours = written(DV_JAVA_SCATTERED_POSITIONS[..])?;
+    Check.isTrue(ours.length < scattered.length, "no empty bitmap written")?;
+    checkSame(DV_JAVA_SCATTERED_POSITIONS[..], dvPositionsOf(ours.view())?.view())?;
+    var ranged = Vector<i64>.create();
+    for (p in 100..20100) { ranged.push(truncate<i64>(p))!; }
+    let java = fixtureBytes(DV_JAVA_RANGED[..]);
+    checkSame(ranged.view(), dvPositionsOf(java.view())?.view())?;
+    checkSame(ranged.view(), dvPositionsOf(written(ranged.view())?.view())?.view())?;
+    return Ok();
+}
+
+/// Positions not ascending, repeated or negative are not written; none is a vector of no bitmap.
+@test
+fn deletionVectorsRefused() -> Result<void, TestFailure> {
+    Check.isTrue(deletionVectorBlob([3i64, 1][..])!.isNull(), "descending")?;
+    Check.isTrue(deletionVectorBlob([1i64, 1][..])!.isNull(), "repeated")?;
+    Check.isTrue(deletionVectorBlob([-1i64, 1][..])!.isNull(), "negative")?;
+    let empty = Vector<i64>.create();
+    let none = written(empty.view())?;
+    Check.equalU64(0, dvPositionsOf(none.view())?.length as u64)?;
+    return Ok();
+}
+
+/// Random position sets, of every shape a container takes (few values, over 4096 in one chunk, a full chunk, values
+/// at a chunk's ends, several keys with gaps), written and read back the same. COSMO_DV_ROUNDS sets (400).
+@test
+fn deletionVectorsRoundTrip() -> Result<void, TestFailure> {
+    let rounds = pageFuzzSetting("COSMO_DV_ROUNDS", 400);
+    var rng = PageRng { s: 0x2545F4914F6CDD1D };
+    for (round in 0..rounds) {
+        var positions = Vector<i64>.create();
+        let keys = 1 + rng.below(3);
+        for (k in 0..keys) {
+            let high = truncate<i64>(k) * 4294967296 * truncate<i64>(rng.below(3) + 1);
+            let chunks = 1 + rng.below(3);
+            for (c in 0..chunks) {
+                let base = high + truncate<i64>(c * 3 + rng.below(3)) * 65536;
+                match (rng.below(5)) {
+                    0 => {
+                        for (n in 0..1 + rng.below(20)) { positions.push(base + truncate<i64>(rng.below(65536)))!; }
+                    }
+                    1 => {
+                        for (n in 0..4097 + rng.below(30000)) {
+                            positions.push(base + truncate<i64>(rng.below(65536)))!;
+                        }
+                    }
+                    2 => {
+                        for (v in 0..65536) { positions.push(base + truncate<i64>(v))!; }
+                    }
+                    3 => {
+                        positions.push(base)!;
+                        positions.push(base + 65535)!;
+                    }
+                    _ => {
+                        let start = rng.below(60000);
+                        for (v in start..start + rng.below(5000) + 1) { positions.push(base + truncate<i64>(v))!; }
+                    }
+                }
+            }
+        }
+        positions.sortBy((a, b) => if (a < b) -1 else if (a > b) 1 else 0);
+        var unique = Vector<i64>.create();
+        for (p in positions.view()) {
+            if (unique.length == 0 || unique[unique.length - 1] != p) { unique.push(p)!; }
+        }
+        let blob = written(unique.view())?;
+        let back = readDeletionVector(blob.view(), "f".bytes(), unique.length)! ?? {
+            return Err(TestFailure.create("a written vector reads within its own count"));
+        };
+        checkSame(unique.view(), back.positions[0].view())?;
+        let _ = round;
+    }
+    return Ok();
+}
+
+/// A Puffin file's footer: the JSON between the footer's magic and its length, flags and closing magic.
+fn puffinFooter(file: Slice<u8>) -> Result<Json, TestFailure> {
+    Check.isTrue(file.length >= 16, "a Puffin file")?;
+    Check.equalBytes("PFA1".bytes(), file[0..4])?;
+    Check.equalBytes("PFA1".bytes(), file[file.length - 4..])?;
+    Check.equalU64(0, file.readLE<u32>(file.length - 8) as u64)?;
+    let length = file.readLE<u32>(file.length - 12) as usize;
+    let start = file.length - 12 - length;
+    Check.equalBytes("PFA1".bytes(), file[start - 4..start])?;
+    return Ok(parseJson(file[start..file.length - 12])! ?? { return Err(TestFailure.create("the footer is JSON")); });
+}
+
+/// A member's names, sorted.
+fn memberNames(j: borrow Json) -> Vector<Vector<u8>> {
+    var out = Vector<Vector<u8>>.create();
+    match (j) {
+        Json.Object(ms) => {
+            for (m in ms.view()) { out.push(copyBytes(m.key.view())!)!; }
+        }
+        _ => {}
+    }
+    out.sortBy((a, b) => compareBytes(a.view(), b.view()));
+    return out;
+}
+
+fn blobAt<region a>(footer: borrow(a) Json, i: usize) -> Result<borrow(a) Json, TestFailure> {
+    match (jsonMember(footer, "blobs")) {
+        Some(bs) => {
+            match (bs) {
+                Json.Array(items) => {
+                    if (i < items.length) { return Ok(borrow items[i]); }
+                }
+                _ => {}
+            }
+        }
+        null => {}
+    }
+    return Err(TestFailure.create("the footer's blob"));
+}
+
+/// Two vectors in a Puffin file: each read back at its place, and the footer's blobs as Java's, member for member,
+/// their field `_pos`'s.
+@test
+fn deletionVectorsInPuffinWritten() -> Result<void, TestFailure> {
+    var paths = Vector<Vector<u8>>.create();
+    paths.push(copyBytes("s3://bucket/data/a.parquet".bytes())!)!;
+    paths.push(copyBytes("s3://bucket/data/b.parquet".bytes())!)!;
+    var blobs = Vector<Vector<u8>>.create();
+    blobs.push(written(DV_JAVA_SCATTERED_POSITIONS[..])?)!;
+    blobs.push(written(DV_JAVA_PUFFIN_B_POSITIONS[..])?)!;
+    let counts = [DV_JAVA_SCATTERED_POSITIONS.length as u64, DV_JAVA_PUFFIN_B_POSITIONS.length as u64];
+    let file = puffinOfVectors(paths.view(), blobs.view(), counts[..], "cosmostore test".bytes())!;
+    Check.equalU64(2, file.placed.length as u64)?;
+    Check.equalU64(4, file.placed[0].offset)?;
+    for (i in 0usize..2) {
+        let p = borrow file.placed[i];
+        let at = file.bytes.view()[p.offset as usize..(p.offset + p.length) as usize];
+        Check.equalBytes(blobs[i].view(), at)?;
+        Check.equalBytes(paths[i].view(), p.path.view())?;
+    }
+    checkSame(
+        DV_JAVA_PUFFIN_B_POSITIONS[..],
+        dvPositionsOf(
+            file.bytes.view()[file.placed[1].offset as usize..(file.placed[1].offset + file.placed[1].length) as usize],
+        )?.view(),
+    )?;
+    let ours = puffinFooter(file.bytes.view())?;
+    let javaFile = fixtureBytes(DV_JAVA_PUFFIN[..]);
+    let java = puffinFooter(javaFile.view())?;
+    for (i in 0usize..2) {
+        let o = blobAt(borrow ours, i)?;
+        let j = blobAt(borrow java, i)?;
+        let on = memberNames(o);
+        let jn = memberNames(j);
+        Check.equalU64(jn.length as u64, on.length as u64)?;
+        for (k in 0..jn.length) { Check.equalBytes(jn[k].view(), on[k].view())?; }
+        Check.isTrue(jsonSame(jsonMember(o, "fields")!, jsonMember(j, "fields")!), "the field is _pos")?;
+        Check.isTrue(jsonSame(jsonMember(o, "properties")!, jsonMember(j, "properties")!), "the properties")?;
+        Check.equalI64(truncate<i64>(file.placed[i].offset), jsonMemberI64(o, "offset") ?? -1)?;
+        Check.equalI64(truncate<i64>(file.placed[i].length), jsonMemberI64(o, "length") ?? -1)?;
+    }
+    Check.isTrue(jsonMember(borrow ours, "properties").isSome(), "the file's properties")?;
+    return Ok();
+}

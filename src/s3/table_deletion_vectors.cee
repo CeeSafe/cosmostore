@@ -146,3 +146,166 @@ fn readPortableBitmap(
     }
     return Ok(Some(p));
 }
+
+// The writers (ADR-0165 §1): the inverse of the readers above, for the deletion vectors compaction writes in a v3
+// table. A bitmap is written without run containers (cookie 12346), which every reader reads.
+
+/// The field a deletion vector covers: `_pos` (Iceberg's `MetadataColumns.ROW_POSITION`, `Integer.MAX_VALUE - 2`).
+const DV_FIELD_ROW_POSITION: i64 = 2147483645;
+/// The most values an array container holds; one with more is a bitmap.
+const DV_ARRAY_MAX: usize = 4096;
+
+fn pushBe32(out: borrow mut Vector<u8>, v: u32) -> Result<void, AllocError> {
+    out.push(truncate<u8>(v >> 24))?;
+    out.push(truncate<u8>(v >> 16))?;
+    out.push(truncate<u8>(v >> 8))?;
+    out.push(truncate<u8>(v))?;
+    return Ok();
+}
+
+/// The 32-bit values `lows` (ascending, distinct) as a portable roaring bitmap without runs, appended to `out`: the
+/// cookie and count, each container's key and cardinality less one, each container's offset from the bitmap's start,
+/// then the containers, arrays of up to 4096 values and bitmaps of 1024 words above that.
+fn writePortableBitmap(lows: Slice<u32>, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    // The containers: where each starts in `lows`, by its high 16 bits.
+    var starts = Vector<usize>.create();
+    for (i in 0..lows.length) {
+        if (i == 0 || (lows[i] >> 16) != (lows[i - 1] >> 16)) { starts.push(i)?; }
+    }
+    let n = starts.length;
+    let begin = out.length;
+    out.pushLE(DV_COOKIE_NO_RUNS)?;
+    out.pushLE(truncate<u32>(n))?;
+    for (c in 0..n) {
+        let end = if (c + 1 < n) starts[c + 1] else lows.length;
+        out.pushLE(truncate<u16>(lows[starts[c]] >> 16))?;
+        out.pushLE(truncate<u16>(end - starts[c] - 1))?;
+    }
+    // The offsets: the headers' end, then each container's size in turn.
+    var at = out.length - begin + n * 4;
+    for (c in 0..n) {
+        let end = if (c + 1 < n) starts[c + 1] else lows.length;
+        out.pushLE(truncate<u32>(at))?;
+        at += if (end - starts[c] <= DV_ARRAY_MAX) (end - starts[c]) * 2 else 8192;
+    }
+    for (c in 0..n) {
+        let end = if (c + 1 < n) starts[c + 1] else lows.length;
+        if (end - starts[c] <= DV_ARRAY_MAX) {
+            for (i in starts[c]..end) { out.pushLE(truncate<u16>(lows[i]))?; }
+        } else {
+            var words = Vector<u64>.create();
+            words.resize(1024, 0)?;
+            for (i in starts[c]..end) {
+                let low = (lows[i] & 0xFFFF) as usize;
+                words[low / 64] = words[low / 64] | (1u64 << (low % 64) as u64);
+            }
+            for (w in words.view()) { out.pushLE(w)?; }
+        }
+    }
+    return Ok();
+}
+
+/// A position's high 32 bits (its bitmap's key); `positions` are never negative.
+fn highOf(position: i64) -> u64 => truncate<u64>(position) >> 32;
+
+/// The `deletion-vector-v1` blob of `positions` (ascending, distinct, from 0 to `Long.MAX_VALUE` as Java's): its
+/// framed length (4 bytes, big-endian), the magic, the vector (an 8-byte little-endian count of 32-bit bitmaps, each
+/// a 4-byte little-endian key, the positions' high 32 bits, and the bitmap of their low 32 bits), and the CRC-32 of
+/// magic and vector (big-endian). Null when `positions` is not so.
+fn deletionVectorBlob(positions: Slice<i64>) -> Result<Vector<u8>?, AllocError> {
+    for (i in 0..positions.length) {
+        if (positions[i] < 0 || (i > 0 && positions[i] <= positions[i - 1])) { return Ok(null); }
+    }
+    var keys: u64 = 0;
+    for (i in 0..positions.length) {
+        if (i == 0 || highOf(positions[i]) != highOf(positions[i - 1])) { keys += 1; }
+    }
+    var body = Vector<u8>.create();
+    for (b in [0xD1u8, 0xD3, 0x39, 0x64]) { body.push(b)?; }
+    body.pushLE(keys)?;
+    var i: usize = 0;
+    var lows = Vector<u32>.create();
+    while (i < positions.length) {
+        let key = highOf(positions[i]);
+        lows.clear();
+        while (i < positions.length && highOf(positions[i]) == key) {
+            lows.push(truncate<u32>(positions[i]))?;
+            i += 1;
+        }
+        body.pushLE(truncate<u32>(key))?;
+        writePortableBitmap(lows.view(), mut body)?;
+    }
+    var out = Vector<u8>.create();
+    pushBe32(mut out, truncate<u32>(body.length))?;
+    out.extend(body.view())?;
+    pushBe32(mut out, Crc32.of(body.view()))?;
+    return Ok(Some(out));
+}
+
+/// One deletion vector of a Puffin file: the data file it names, its positions' count, and its blob's place.
+struct PlacedVector {
+    path: Vector<u8>;
+    cardinality: u64;
+    offset: u64;
+    length: u64;
+}
+
+/// A Puffin file of deletion vectors, and each one's place in it, in the order given.
+struct PuffinOfVectors {
+    bytes: Vector<u8>;
+    placed: Vector<PlacedVector>;
+}
+
+/// A Puffin file of `blobs` (each `deletionVectorBlob`'s), the one at `i` of `paths[i]`'s `cardinalities[i]`
+/// positions: the magic, the blobs, and the footer (the magic, the uncompressed JSON `FileMetadata`, its length as a
+/// 4-byte little-endian integer, 4 bytes of flags, 0, and the magic), as Iceberg's `BaseDVFileWriter` writes it.
+fn puffinOfVectors(
+    paths: Slice<Vector<u8>>,
+    blobs: Slice<Vector<u8>>,
+    cardinalities: Slice<u64>,
+    createdBy: Slice<u8>,
+) -> Result<PuffinOfVectors, AllocError> {
+    var bytes = Vector<u8>.create();
+    bytes.extend(PUFFIN_MAGIC.bytes())?;
+    var placed = Vector<PlacedVector>.create();
+    var metas = jsonArray();
+    for (i in 0..blobs.length) {
+        let offset = bytes.length as u64;
+        bytes.extend(blobs[i].view())?;
+        placed.push(PlacedVector {
+            path: copyBytes(paths[i].view())?,
+            cardinality: cardinalities[i],
+            offset: offset,
+            length: blobs[i].length as u64,
+        })?;
+        var meta = jsonObject();
+        jsonSet(mut meta, "type", jsonString("deletion-vector-v1".bytes())?)?;
+        var fields = jsonArray();
+        jsonPush(mut fields, jsonInteger(DV_FIELD_ROW_POSITION)?)?;
+        jsonSet(mut meta, "fields", fields)?;
+        jsonSet(mut meta, "snapshot-id", jsonInteger(-1)?)?;
+        jsonSet(mut meta, "sequence-number", jsonInteger(-1)?)?;
+        jsonSet(mut meta, "offset", jsonInteger(truncate<i64>(offset))?)?;
+        jsonSet(mut meta, "length", jsonInteger(truncate<i64>(blobs[i].length))?)?;
+        var properties = jsonObject();
+        jsonSet(mut properties, "referenced-data-file", jsonString(paths[i].view())?)?;
+        var count = Vector<u8>.create();
+        appendDecimal(mut count, cardinalities[i])?;
+        jsonSet(mut properties, "cardinality", jsonString(count.view())?)?;
+        jsonSet(mut meta, "properties", properties)?;
+        jsonPush(mut metas, meta)?;
+    }
+    var footer = jsonObject();
+    jsonSet(mut footer, "blobs", metas)?;
+    var fileProperties = jsonObject();
+    jsonSet(mut fileProperties, "created-by", jsonString(createdBy)?)?;
+    jsonSet(mut footer, "properties", fileProperties)?;
+    var payload = Vector<u8>.create();
+    writeJson(mut payload, borrow footer)?;
+    bytes.extend(PUFFIN_MAGIC.bytes())?;
+    bytes.extend(payload.view())?;
+    bytes.pushLE(truncate<u32>(payload.length))?;
+    bytes.pushLE(0u32)?;
+    bytes.extend(PUFFIN_MAGIC.bytes())?;
+    return Ok(PuffinOfVectors { bytes: bytes, placed: placed });
+}

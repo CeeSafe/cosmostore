@@ -122,3 +122,20 @@
 - **The catalog takes every v3 partition and sort field the spec defines.**
 - **Lineage holds across branches,** checked with Iceberg Java.
 - **Still not done:** v3's `encryption-keys`.
+
+## As built
+
+- **Slice 1** (the writers, `src/s3/table_deletion_vectors.cee`):
+  - `deletionVectorBlob`, `writePortableBitmap` and `puffinOfVectors`;
+  - Java's fixtures, made by `tools/dv_java_fixture.sh` from Iceberg 1.10's own `BitmapPositionDeleteIndex` and
+    `PuffinWriter` (`src/s3/dv_java_fixtures.cee`);
+  - the tests (`src/s3/table_dv_writer_tests.cee`):
+    - a bitmap container and an array are Java's bytes, byte for byte;
+    - Java's run containers and its empty bitmaps between keys are read;
+    - 400 random position sets of every container's shape round-trip;
+    - the Puffin footer's blob metadata is Java's, member for member.
+  - **Not Java's:** Java writes an empty bitmap for every key below the highest. cosmostore writes only the keys it
+    holds, which Java reads too (the count of bitmaps is the keys written). A huge stray position then costs one bitmap,
+    not 2^32 positions' worth of empty ones.
+  - **Iceberg's `_pos`:** its field id is 2147483645. M28's pyroaring fixture named 2147483545, `_pos` of a position
+    delete file. Readers ignore `fields`, so it changed nothing.
