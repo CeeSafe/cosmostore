@@ -439,8 +439,9 @@ fn collectFieldIds(t: borrow Json, out: borrow mut Vector<i64>) -> Result<bool, 
     return Ok(true);
 }
 
-/// Whether every element of an array member names, by `source-id`, one of `columns`.
-fn sourcesKnown(j: borrow Json, columns: Slice<i64>) -> bool {
+/// Whether every element of an array member names one of `columns`: by `source-id`, or in a v3 table (`v3`) by
+/// `source-ids`, a multi-argument transform's non-empty array of them (ADR-0165 §2).
+fn sourcesKnown(j: borrow Json, columns: Slice<i64>, v3: bool) -> bool {
     match (jsonMember(j, "fields")) {
         Some(fs) => {
             match (fs) {
@@ -450,7 +451,16 @@ fn sourcesKnown(j: borrow Json, columns: Slice<i64>) -> bool {
                             Some(s) => {
                                 if (!holdsId(columns, s)) { return false; }
                             }
-                            null => { return false; }
+                            null => {
+                                if (!v3) { return false; }
+                                let ids = memberItems(borrow items[i], "source-ids") ?? { return false; };
+                                if (ids.length == 0) { return false; }
+                                for (k in 0..ids.length) {
+                                    if (!holdsId(columns, jsonI64(borrow ids[k]) ?? { return false; })) {
+                                        return false;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -460,6 +470,15 @@ fn sourcesKnown(j: borrow Json, columns: Slice<i64>) -> bool {
         null => {}
     }
     return true;
+}
+
+/// Whether a spec's or order's field names its sources by `source-ids` (a multi-argument transform's, v3 only).
+fn hasMultiArgumentField(j: borrow Json) -> bool {
+    let items = memberItems(j, "fields") ?? { return false; };
+    for (i in 0..items.length) {
+        if (jsonMember(borrow items[i], "source-ids").isSome()) { return true; }
+    }
+    return false;
 }
 
 /// A new spec's field ids: each given one at least 1000 and unique, a missing one assigned after the highest, as
@@ -557,7 +576,8 @@ fn newTableMetadata(request: borrow Json, location: Slice<u8>) -> Result<Json?, 
         }
     };
     jsonSet(mut spec, "spec-id", jsonInteger(0)?)?;
-    if (!assignPartitionFieldIds(mut spec)? || !sourcesKnown(borrow spec, columns.view())) { return Ok(null); }
+    let v3 = createdAsV3(request);
+    if (!assignPartitionFieldIds(mut spec)? || !sourcesKnown(borrow spec, columns.view(), v3)) { return Ok(null); }
     let lastPartition = highestPartitionFieldId(borrow spec, 999);
     var order = match (presentMember(request, "write-order")) {
         Some(o) => cloneJson(o)?,
@@ -568,7 +588,7 @@ fn newTableMetadata(request: borrow Json, location: Slice<u8>) -> Result<Json?, 
             o
         }
     };
-    if (!sourcesKnown(borrow order, columns.view())) { return Ok(null); }
+    if (!sourcesKnown(borrow order, columns.view(), v3)) { return Ok(null); }
     // Order 0 is the unsorted order, so a sorted one is order 1 (as Iceberg's catalogs assign a new table's).
     let orderId: i64 = if (arrayLength(borrow order, "fields") == 0) 0 else 1;
     jsonSet(mut order, "order-id", jsonInteger(orderId)?)?;
@@ -737,6 +757,10 @@ fn applyUpdates(m: borrow mut Json, updates: borrow Json, warehouse: Slice<u8>) 
             };
             let id = jsonMemberI64(borrow spec, "spec-id") ?? -1;
             if (id < 0 || hasId(m, "partition-specs", "spec-id", id)) { return Ok(Some(CommitRefusal.Update)); }
+            // A multi-argument transform's field only in a v3 table (ADR-0165 §2).
+            if (hasMultiArgumentField(borrow spec) && (jsonMemberI64(m, "format-version") ?? 1) < 3) {
+                return Ok(Some(CommitRefusal.Update));
+            }
             let last = highestPartitionFieldId(borrow spec, jsonMemberI64(m, "last-partition-id") ?? 999);
             appendTo(m, "partition-specs", spec)?;
             jsonSet(m, "last-partition-id", jsonInteger(last)?)?;
@@ -753,6 +777,9 @@ fn applyUpdates(m: borrow mut Json, updates: borrow Json, warehouse: Slice<u8>) 
             };
             let id = jsonMemberI64(borrow order, "order-id") ?? -1;
             if (id < 0 || hasId(m, "sort-orders", "order-id", id)) { return Ok(Some(CommitRefusal.Update)); }
+            if (hasMultiArgumentField(borrow order) && (jsonMemberI64(m, "format-version") ?? 1) < 3) {
+                return Ok(Some(CommitRefusal.Update));
+            }
             appendTo(m, "sort-orders", order)?;
             addedOrder = Some(id);
         } else if (action == "set-default-sort-order".bytes()) {
@@ -1532,10 +1559,10 @@ fn completeCreatedMetadata(m: borrow mut Json, warehouse: Slice<u8>) -> Result<b
         if (jsonMemberI64(schema, "schema-id") == Some(current)) { columns = ids; }
     }
     for (spec in (memberItems(m, "partition-specs") ?? { return Ok(false); }).view()) {
-        if (!sourcesKnown(spec, columns.view())) { return Ok(false); }
+        if (!sourcesKnown(spec, columns.view(), version >= 3)) { return Ok(false); }
     }
     for (order in (memberItems(m, "sort-orders") ?? { return Ok(false); }).view()) {
-        if (!sourcesKnown(order, columns.view())) { return Ok(false); }
+        if (!sourcesKnown(order, columns.view(), version >= 3)) { return Ok(false); }
     }
     // Its properties not the create's own `format-version`, which a create does not store (the review's L4).
     match (jsonMember(m, "properties")) {
@@ -1840,4 +1867,11 @@ fn icebergRoute(
     }
     if (rest.length == 4) { return icebergTable(store, req, b, ns, rest[3].view(), body, caller, sealing); }
     return icebergUnsupported();
+}
+
+/// Whether a create asks for a v3 table: its `format-version` property "3" (ADR-0122 §2).
+fn createdAsV3(request: borrow Json) -> bool {
+    let properties = presentMember(request, "properties") ?? { return false; };
+    let v = jsonMemberText(properties, "format-version") ?? { return false; };
+    return parseDecimal(v) == Some(3);
 }
