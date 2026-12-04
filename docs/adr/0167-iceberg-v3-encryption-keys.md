@@ -117,3 +117,5 @@
     - compaction's status is `Failed`, saying the table is encrypted by its engine.
   - **PyIceberg 0.12** loads such a table; the check prints whether it does.
   - **The counts:** 91 checks, and 94 with `ENCRYPTED=1`.
+- **Not as §3 said:** compaction's case is in `iceberg_java_check.py`, through Iceberg Java, not in
+  `compaction_check.py`.

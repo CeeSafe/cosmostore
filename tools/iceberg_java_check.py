@@ -384,7 +384,9 @@ check("its order's field read back as given", [(f.get("source-ids"), f.get("tran
 keyed, _, _ = java("enckeys")
 check("Java's keys kept, k2 wrapped by k1", keyed.get("keys"), "k1:-,k2:k1")
 check("the snapshot's key-id kept", keyed.get("snapshot-key"), "k2")
-check("a key in use not removed", keyed.get("remove-in-use"), "refused")
+check("a key a snapshot uses not removed: a 400", keyed.get("remove-k2"), "refused")
+check("a key that wraps another not removed: a 400", keyed.get("remove-k1"), "refused")
+check("both keys still there", keyed.get("keys-after"), "k1,k2")
 check("its rows read", keyed.get("rows"), "5")
 end = time.time() + 4 * day
 enc_status = {}

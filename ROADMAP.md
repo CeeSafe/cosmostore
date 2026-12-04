@@ -8043,3 +8043,27 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - all six health checks ok;
   - no storage errors in zatca's log.
 - **Rollback:** 0.3.1's digest, `sha256:f595fc42…`, through the deployment repository.
+
+### 4 Dec 2026: M51 slices 1 to 4: Iceberg v3's encryption keys (ADR-0167)
+
+- **The owner:** "go with these defaults".
+- **Slice 1** (`cc43d55`): the catalog keeps a v3 table's encryption keys.
+  - It takes `add-encryption-key` and `remove-encryption-key`; a key in use cannot be removed.
+  - A snapshot's `key-id` must be one of the table's keys.
+- **Slice 2** (`40158f1`): compaction, snapshot management, unreferenced file removal and replication leave a table
+  its engine encrypts, saying why.
+- **Slice 3** (`030ef87`): Iceberg Java commits keys and a keyed snapshot through the REST catalog, in CI.
+- **Slice 4** (`docs/m51-exit-review.md`): no bug that loses data. 2 important findings, 3 minor and 2 nits.
+  - **Fixed:**
+    - a snapshot's key is checked against the whole commit;
+    - compaction also leaves files with `key_metadata`;
+    - the Java check takes only a 400 as a refusal, and removes a wrapping key too;
+    - empty key metadata is taken.
+  - Version 0.5.0.
+- **The checks:**
+  - 634 tests;
+  - the S3, backup and stop smokes;
+  - `iceberg_java_check.sh`: 93 checks, and 96 with `ENCRYPTED=1`.
+- **For the owner:**
+  - `v0.5.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository.
+  - Then ADR-0167's acceptance.

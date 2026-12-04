@@ -496,13 +496,24 @@ public class V3Check {
             for (var k : m.encryptionKeys()) ids.add(k.keyId() + ":" + (k.encryptedById() == null ? "-" : k.encryptedById()));
             System.out.println("keys " + String.join(",", ids));
             System.out.println("snapshot-key " + loaded.currentSnapshot().keyId());
-            base = ops.refresh();
-            try {
-                ops.commit(base, TableMetadata.buildFrom(base).removeEncryptionKey("k2").build());
-                System.out.println("remove-in-use taken");
-            } catch (RuntimeException e) {
-                System.out.println("remove-in-use refused");
+            // Removing k2 (the snapshot's) or k1 (which wraps k2): each refused as a bad request, and both still there
+            // after (the M51 exit review's 3 and 4).
+            for (String id : new String[] {"k2", "k1"}) {
+                base = ops.refresh();
+                String outcome;
+                try {
+                    ops.commit(base, TableMetadata.buildFrom(base).removeEncryptionKey(id).build());
+                    outcome = "taken";
+                } catch (org.apache.iceberg.exceptions.BadRequestException e) {
+                    outcome = "refused";
+                } catch (RuntimeException e) {
+                    outcome = e.getClass().getSimpleName();
+                }
+                System.out.println("remove-" + id + " " + outcome);
             }
+            List<String> after = new ArrayList<>();
+            for (var k : ops.refresh().encryptionKeys()) after.add(k.keyId());
+            System.out.println("keys-after " + String.join(",", after));
             System.out.println("rows " + count(loaded));
         } else if (args[2].equals("read-v2pos")) {
             Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "v2pos"));
