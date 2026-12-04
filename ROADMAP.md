@@ -8020,3 +8020,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **D:** v3's `encryption-keys`;
   - **E:** a Glue Data Catalog.
 - **For the owner:** which item is M51.
+
+### 4 Dec 2026: M51 started (the owner's choice, D): ADR-0167 proposed, Iceberg v3's encryption keys
+
+- **The owner:** "D."
+- **ADR-0167's defaults:**
+  - the catalog takes `add-encryption-key` and `remove-encryption-key` in v3 tables, and a snapshot's `key-id`;
+  - a key a snapshot or another key uses cannot be removed;
+  - every maintenance job leaves a table with keys alone, and its status says why;
+  - Iceberg Java's builder commits keys through the REST catalog in CI;
+  - version 0.5.0.
+- **For the owner:** go with these defaults, or change them.

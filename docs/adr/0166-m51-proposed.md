@@ -1,6 +1,7 @@
 # ADR-0166: M51 proposed
 
-**Status:** proposed, 4 Dec 2026, after M50 was closed (the owner: "Go ahead with M51").
+**Status:** decided, 4 Dec 2026: M51 is D, v3's encryption keys (the owner: "D."), designed in ADR-0167. Proposed
+the same day, after M50 was closed (the owner: "Go ahead with M51").
 
 ## Context
 
