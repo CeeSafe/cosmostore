@@ -831,6 +831,22 @@ files) once.
 
 ## Not gaps (checked)
 
+### G47: lib/std has AES-256-GCM only, and Iceberg encrypts with 128-bit keys by default (P2, lib/std)
+
+**Found:** CosmoStore's M52 (ADR-0169), 4 Dec 2026, reading Iceberg Java 1.10's encryption to compact tables it
+encrypts.
+
+**What happens.**
+- `StandardEncryptionManager` makes each file's key `encryption.data-key-length` bytes long: 16 by default (AES-128),
+  24 or 32.
+  - Its manifests are AES-GCM streams (`AGS1`).
+  - Its data files use Parquet's AES_GCM_V1 under the same key.
+- lib/std's one cipher is `Aes256Gcm` (CeeSafe ADR 0135), so a default table's files cannot be read here.
+- CosmoStore calls no C, and a cipher of its own would lack lib/std's CPU path and constant-time review.
+
+**Suggested.** `Aes128Gcm` beside `Aes256Gcm`, the same surface, sharing GHASH and the counter mode. It is proposed as
+CeeSafe ADR 0305, on branch `adr/0305-aes-128-gcm` (worktree `~/dev/CeeSafe-wt-aes128`).
+
 Things that worked well and are worth keeping:
 - `extern "C"` with `@effects()` and the `Safety:` rule.
 - `drop` blocks for file descriptors.
