@@ -110,3 +110,33 @@
   - the other maintenance jobs on such tables;
   - AES_GCM_CTR_V1;
   - a KMS other than this server's.
+
+## Revision proposed (4 Dec 2026, from slice 1's reading of Iceberg 1.10's sources)
+
+- **Iceberg Java 1.10 never calls its KMS when writing or reading a table.**
+  - `StandardEncryptionManager.wrapKey` and `unwrapKey` are called from nowhere in Iceberg core.
+  - `SnapshotProducer` writes the manifest list with the plain `FileIO`, and each snapshot's `key-id` is null.
+- **How a table Java 1.10 encrypts holds its keys:**
+  - each manifest is an `AGS1` stream, its own key and AAD prefix (`StandardKeyMetadata`) in its manifest list
+    entry's `key_metadata`, unwrapped;
+  - each data or delete file is Parquet AES_GCM_V1, its key and AAD prefix in its manifest entry's `key_metadata`;
+  - the manifest list itself is plain Avro.
+  - So whoever reads the manifest list has every key. The table property `encryption.key-id` names a KMS key that
+    1.10 does not use.
+- **So §1, cosmostore serving a KMS, is not needed to compact what an engine writes today.** It would add a network
+  API and key material to no use.
+  - A KMS matters only for a later Iceberg that wraps the manifest list's key (a snapshot's `key-id`,
+    `encryption-keys`). That is M51's case, which stays left alone.
+- **The revision, for the owner to decide:**
+  - drop §1;
+  - compaction reads and writes Iceberg 1.10's scheme: `AGS1` manifests, Parquet AES_GCM_V1 files, and keys in
+    `key_metadata`;
+  - a table with `encryption-keys` or a snapshot `key-id` stays as M51 leaves it.
+  - **The slices** become:
+    1. formats pinned with Java fixtures;
+    2. `AGS1` read and write;
+    3. Parquet's modular encryption read;
+    4. its write;
+    5. compaction;
+    6. the Iceberg Java check;
+    7. the review and `v0.6.0`.
