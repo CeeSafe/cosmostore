@@ -224,3 +224,9 @@
       keys in entries), is compacted to one file. Decrypted, that file is byte for byte the one the same table in the
       clear is compacted into, and every manifest is encrypted with its key in its list entry.
     - A table with 16-byte keys is left with its status saying why.
+- **AES-128** (CeeSafe 0.95.50, ADR 0305, G47 closed): cosmostore requires 0.95.50, and pins it in CI and
+  `deploy/pins.env`. `FileCipher` takes `Aes128Gcm` for a 16-byte key and `Aes256Gcm` for a 32-byte one. A 24-byte
+  key is not read here, since lib/std has no AES-192, and a table with such keys is left with its status saying so.
+  - Java's 16-byte fixtures now read: its `AGS1` stream and its Parquet file.
+  - Compaction's test runs under 16- and 32-byte keys.
+  - A file whose `key_metadata` does not open is left as it is, and the run succeeds without it.

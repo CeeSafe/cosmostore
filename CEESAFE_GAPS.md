@@ -55,6 +55,7 @@ boilerplate; **P2** ergonomics.
 | G44 | P3 | lib/std/compress | `Deflate.decompress` refuses bytes after the stream's end, as ADR 0196 decides, with no whole-buffer form that says how much input it used: Python's Avro writer leaves 3 bytes of zlib's Adler-32 after each block, so CosmoStore steps an `Inflater` to read PyIceberg's files |
 | G45 | P3 | CeeSafe.Web | A server's drain keeps its listener open, so new connections hang in the backlog rather than being refused **Fixed in CeeSafe 0.95.46** (ADR 0297: `AsyncTcpListener.stopAccepting`) **and CeeSafe.Web `b14efab`** (Web ADR 0028: `Incoming.stop()`, called when the drain starts); CosmoStore requires both since 2 Dec 2026 (ADR-0155 slice 1) |
 | G46 | P1 | lib/std | `Directory.list` sorts its names with an insertion sort, quadratic: 158 s for 277k names, the open's orphan sweep **Fixed in CeeSafe 0.95.40** (an O(n log n) sort); CosmoStore requires it since 1 Dec 2026 (ADR-0151 slice 3) |
+| G47 | P2 | lib/std | lib/std has AES-256-GCM only, and Iceberg Java encrypts a table's files with 16-byte keys by default **Fixed in CeeSafe 0.95.50** (ADR 0305: `Aes128Gcm` beside `Aes256Gcm`); CosmoStore requires it since 4 Dec 2026 (ADR-0169) |
 
 ## Status (2026-11-06)
 
@@ -829,8 +830,6 @@ files) once.
   caller that wants neither the sort nor the whole vector.
 - CosmoStore's sweep needs no order.
 
-## Not gaps (checked)
-
 ### G47: lib/std has AES-256-GCM only, and Iceberg encrypts with 128-bit keys by default (P2, lib/std)
 
 **Found:** CosmoStore's M52 (ADR-0169), 4 Dec 2026, reading Iceberg Java 1.10's encryption to compact tables it
@@ -844,8 +843,13 @@ encrypts.
 - lib/std's one cipher is `Aes256Gcm` (CeeSafe ADR 0135), so a default table's files cannot be read here.
 - CosmoStore calls no C, and a cipher of its own would lack lib/std's CPU path and constant-time review.
 
-**Suggested.** `Aes128Gcm` beside `Aes256Gcm`, the same surface, sharing GHASH and the counter mode. It is proposed as
-CeeSafe ADR 0305, on branch `adr/0305-aes-128-gcm` (worktree `~/dev/CeeSafe-wt-aes128`).
+**Suggested.** `Aes128Gcm` beside `Aes256Gcm`, the same surface, sharing GHASH and the counter mode.
+
+**Fixed in CeeSafe 0.95.50** (ADR 0305, 4 Dec 2026): `Aes128Gcm`, on the CPU's AES instructions where it has them and
+in constant-time CeeSafe elsewhere. CosmoStore requires 0.95.50 since then, and reads and writes Iceberg's 16-byte
+keys (ADR-0169).
+
+## Not gaps (checked)
 
 Things that worked well and are worth keeping:
 - `extern "C"` with `@effects()` and the `Safety:` rule.
