@@ -403,17 +403,20 @@ smokes ran against; and every box names it by its version.
     since the C is the host platform's.
 - **What an image is:** `docker run --rm ghcr.io/ceesafe/cosmostore:<version>` prints its version, and
   `/usr/share/cosmostore/BUILD` in it names the commit, ceesafec's version, CeeSafe.Web's commit and the C's SHA-256.
-- **Deploying to a box** (hanan, binfadel: cosmostore is a service of `/data/cee-proxy/docker-compose.yml`):
-  1. save the running container's logs (`docker logs -t cosmostore > …`); recreating it throws them away;
-  2. back up the compose file beside it (`docker-compose.yml.bak-<date>-cosmostore-<old>`);
-  3. set the service's `image:` to `ghcr.io/ceesafe/cosmostore:<version>`, and its `cosmostore.release` label;
-  4. `docker compose config -q`, then `docker compose up -d cosmostore`: only cosmostore restarts. It drains on
-     SIGTERM and writes a checkpoint, so the next start replays no journal;
-  5. check: healthy, the open's lines (`opened in`), `docker exec cosmostore cosmostore version`, anonymous HEAD and
-     GET of public invoice PDFs (`/root/cosmostore-release/s3lat.py`), an invoice link through the box's public S3
-     host, and no storage errors in zatca's log.
-- **Rolling back:** restore the backed-up compose file and `docker compose up -d cosmostore`; the older image stays on
-  the box. A store written by a newer build may not be readable by an older one (see "Upgrades").
+- **Deploying to the production boxes** (hanan, binfadel): since 4 Dec 2026 their services run from the owner's
+  deployment repository, which pins each image by digest. This repository's part ends at the published image:
+  - hand over the release's image digest (`docker buildx imagetools inspect ghcr.io/ceesafe/cosmostore:<version>`)
+    to the owner, who deploys it there;
+  - a change to `deploy/health.py`, `deploy/backup.sh` or their units is said to the owner, since the boxes run
+    copies of them kept with the deployment;
+  - the checks after a deploy stay the same:
+    - healthy, and the open's lines (`opened in`);
+    - `cosmostore version` in the container;
+    - anonymous HEAD and GET of public invoice PDFs;
+    - an invoice link through the box's public S3 host;
+    - no storage errors in zatca's log.
+- **Rolling back:** the deployment's previous digest. A store written by a newer build may not be readable by an
+  older one (see "Upgrades").
 
 ## Backups and restores
 
@@ -466,7 +469,7 @@ on both boxes.
 ## Alerts
 
 Each box checks itself every 15 minutes and mails the owner when a check changes (ADR-0163): `deploy/health.py`, run
-by `cosmostore-health.timer`, its config in `/root/cosmostore-health/health.conf` (root's, mode 600: it holds the mail
+by `cosmostore-health.timer`, its config a `health.conf` beside it on the box (root's, mode 600: it holds the mail
 server's token).
 
 - **The checks:**
@@ -493,7 +496,7 @@ server's token).
   choose (ADR-0163, the M49 exit review's I1).
 - **Bad log lines** are mailed once a day per kind, with a count. A client's own cut-off (a write or the last flush
   to the client failed) is not one. A check that cannot be told for a day is mailed as failing.
-- **By hand:** `python3 -I /root/cosmostore-health/health.py /root/cosmostore-health/health.conf` prints each check
+- **By hand:** `python3 -I <dir>/health.py <dir>/health.conf`, in the directory the box's copy is installed in, prints each check
   as a JSON line, under the subject `cosmostore.<box>.health.<check>` a NATS publisher would use later.
 - **A drill without harm:** a copy of the config with its own `STATE_DIR`, and a check made to fail by a setting
   (`ENDPOINT=http://127.0.0.1:1`, `MIN_FREE_PERCENT=100`, `COPY_MAX_HOURS=0`, `BACKUP_MAX_HOURS=0`), then run once
