@@ -419,7 +419,7 @@ fn planCompaction(
     let pageCodec = pageCodecOf(borrow m);
     let pageLevel = codecLevelOf(borrow m, "write.parquet.compression-level");
     let avroCodec = avroCodecOf(borrow m);
-    let deleteRewrites = deleteRewritesOf(deletes.view(), manifests.view(), blocked.view())?;
+    let deleteRewrites = deleteRewritesOf(deletes.view(), manifests.view(), blocked.view(), lineage)?;
     var objectMetadata = Vector<u8>.create();
     let storageClass = tableStorageClass(store, hidden.view(), id.view())?;
     if (storageClass.view() != "STANDARD".bytes()) {
@@ -1184,8 +1184,16 @@ fn mergeBin(c: borrow mut BinCopy) -> Result<FinishedObject?, StoreError> {
         if (c.binDeletes.length > 0) {
             if (i >= c.inputPaths.length || i >= c.inputSequences.length) { return Ok(null); }
             let sequence = c.inputSequences[i];
+            // A deletion vector that applies to the file holds all its deleted positions: its position delete files
+            // are then not applied, as v3's readers do not apply them (ADR-0165 §1).
+            var hasVector = false;
+            for (q in 0..positionSets.length) {
+                let d = borrow c.binDeletes[positionAt[q]];
+                if (sequence <= d.sequence && d.referenced.view() == c.inputPaths[i].view()) { hasVector = true; }
+            }
             for (q in 0..positionSets.length) {
                 if (sequence > c.binDeletes[positionAt[q]].sequence) { continue; }
+                if (hasVector && c.binDeletes[positionAt[q]].referenced.length == 0) { continue; }
                 match (positionsOf(borrow positionSets[q], c.inputPaths[i].view())?) {
                     Some(ps) => { drops.extend(ps)?; }
                     null => {}
@@ -1906,6 +1914,7 @@ fn commitWritten(
     // The position delete files of each partition rewritten (ADR-0120 §5): each replaced, DELETED.
     var rewritten = Vector<usize>.create();
     var addedDeleteFiles: i64 = 0;
+    var addedVectors: i64 = 0;
     var addedPositions: i64 = 0;
     for (r in 0..plan.deleteRewrites.length) {
         if (!plan.deleteRewrites[r].done) { continue; }
@@ -1915,7 +1924,11 @@ fn commitWritten(
         }
         match (plan.deleteRewrites[r].output.asBorrow()) {
             Some(o) => {
-                addedDeleteFiles += 1;
+                // A v3 rewrite's Puffin file is an entry per deletion vector, each a delete file of its own
+                // (ADR-0165 §1).
+                let vectors = truncate<i64>(plan.deleteRewrites[r].vectors.length);
+                addedVectors += vectors;
+                addedDeleteFiles += if (vectors > 0) vectors else 1;
                 addedPositions = addChecked(addedPositions, outputRowsOf(o)) ?? { return Ok(false); };
             }
             null => {}
@@ -2096,6 +2109,7 @@ fn commitWritten(
         var entries = Vector<Json>.create();
         var leastSequence: i64 = sequence;
         var specRows: i64 = 0;
+        var holdsVectors = false;
         for (r in 0..plan.deleteRewrites.length) {
             let rw = borrow plan.deleteRewrites[r];
             if (!rw.done) { continue; }
@@ -2105,6 +2119,20 @@ fn commitWritten(
             if (template.isNull()) { template = Some(first.manifest); }
             let rows = outputRowsOf(o);
             specRows = addChecked(specRows, rows) ?? { return Ok(false); };
+            if (rw.vectors.length > 0) {
+                holdsVectors = true;
+                if (rw.sequence < leastSequence) { leastSequence = rw.sequence; }
+                for (v in rw.vectors.view()) {
+                    entries.push(vectorEntry(
+                        borrow plan.manifests[first.manifest].records[first.entry],
+                        o,
+                        v,
+                        snapshot,
+                        rw.sequence,
+                    )? ?? { return Ok(false); })?;
+                }
+                continue;
+            }
             var entry = cloneJson(borrow plan.manifests[first.manifest].records[first.entry])?;
             var file = cloneJson(jsonMember(borrow entry, "data_file") ?? { return Ok(false); })?;
             jsonSet(mut file, "file_path", Json.Text(copyBytes(o.path.view())?))?;
@@ -2141,8 +2169,15 @@ fn commitWritten(
             entries.push(entry)?;
         }
         let t = template ?? { continue; };
+        // A manifest of deletion vectors needs v3's fields, which an upgraded table's v2 manifest lacks (ADR-0165 §1).
+        let vectorMetadata = if (holdsVectors) {
+            withDeletionVectorSchema(plan.manifests[t].metadata.view())? ?? { return Ok(false); }
+        } else {
+            Vector<JsonMember>.create()
+        };
+        let metadata = if (holdsVectors) vectorMetadata.view() else plan.manifests[t].metadata.view();
         let added = match (writeAvroIn(
-            plan.manifests[t].metadata.view(),
+            metadata,
             entries.view(),
             AvroCodec { kind: plan.avroCodec.kind, level: plan.avroCodec.level },
         )?) {
@@ -2380,7 +2415,9 @@ fn commitWritten(
     }
     if (addedDeleteFiles > 0) {
         summaryCount(mut summary, "added-delete-files", addedDeleteFiles)?;
-        summaryCount(mut summary, "added-position-delete-files", addedDeleteFiles)?;
+        // Deletion vectors counted apart, as Iceberg's summary does (`added-dvs`, ADR-0165 §1).
+        summaryCount(mut summary, "added-position-delete-files", addedDeleteFiles - addedVectors)?;
+        if (addedVectors > 0) { summaryCount(mut summary, "added-dvs", addedVectors)?; }
         summaryCount(mut summary, "added-position-deletes", addedPositions)?;
     }
     if (removedDeletes.length > 0) {
@@ -2740,4 +2777,46 @@ fn finishCompaction(
             );
         }
     }
+}
+
+/// A deletion vector's manifest entry (ADR-0165 §1), ADDED at the rewrite's data sequence number: `template`'s (a
+/// replaced position delete file's) with the Puffin file's path and size, format `PUFFIN`, the vector's
+/// cardinality as its rows, the data file it names and its blob's place; no metrics, as Iceberg's writer gives none.
+fn vectorEntry(
+    template: borrow Json,
+    o: borrow CompactionOutput,
+    v: borrow PlacedVector,
+    snapshot: i64,
+    sequence: i64,
+) -> Result<Json?, AllocError> {
+    var entry = cloneJson(template)?;
+    var file = cloneJson(jsonMember(borrow entry, "data_file") ?? { return Ok(null); })?;
+    jsonSet(mut file, "file_path", Json.Text(copyBytes(o.path.view())?))?;
+    jsonSet(mut file, "file_format", jsonString("PUFFIN".bytes())?)?;
+    jsonSet(mut file, "file_size_in_bytes", jsonInteger(truncate<i64>(o.length))?)?;
+    jsonSet(mut file, "record_count", jsonInteger(truncate<i64>(v.cardinality))?)?;
+    jsonSet(mut file, "referenced_data_file", Json.Text(copyBytes(v.path.view())?))?;
+    jsonSet(mut file, "content_offset", jsonInteger(truncate<i64>(v.offset))?)?;
+    jsonSet(mut file, "content_size_in_bytes", jsonInteger(truncate<i64>(v.length))?)?;
+    for (name in [
+        "column_sizes",
+        "value_counts",
+        "null_value_counts",
+        "nan_value_counts",
+        "lower_bounds",
+        "upper_bounds",
+        "split_offsets",
+        "key_metadata",
+        "sort_order_id",
+        "equality_ids",
+        "first_row_id",
+    ]) {
+        jsonSet(mut file, name, Json.Null)?;
+    }
+    jsonSet(mut entry, "data_file", file)?;
+    jsonSet(mut entry, "status", jsonInteger(1)?)?;
+    jsonSet(mut entry, "snapshot_id", jsonInteger(snapshot)?)?;
+    jsonSet(mut entry, "sequence_number", jsonInteger(sequence)?)?;
+    jsonSet(mut entry, "file_sequence_number", Json.Null)?;
+    return Ok(Some(entry));
 }

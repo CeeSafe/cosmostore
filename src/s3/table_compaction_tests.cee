@@ -1808,3 +1808,249 @@ fn levelsReachTheCodec() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// A table's live deletion vectors (ADR-0165 §1): each entry of format PUFFIN in its current snapshot's delete
+/// manifests, its blob read back, as (data file, positions); and the snapshot's summary member `name`.
+struct LiveVectors {
+    named: Vector<Vector<u8>>;
+    positions: Vector<Vector<i64>>;
+    sequences: Vector<i64>;
+    /// Parquet position delete files still live.
+    parquet: usize;
+}
+
+fn liveVectors(s: borrow ObjectStore) -> Result<LiveVectors, TestFailure> {
+    let rec = tableRecord(s, "compact".bytes(), "ns".bytes(), "t".bytes())!;
+    let m = readMetadata(s, COMPACT_HIDDEN.bytes(), jsonMemberText(borrow rec.json, "metadataLocation")!)!;
+    let current = jsonMemberI64(borrow m, "current-snapshot-id")!;
+    let listPath = snapshotListPath(borrow m, current)!;
+    let list = readWarehouseAvro(s, COMPACT_HIDDEN.bytes(), listPath)!!;
+    var out = LiveVectors {
+        named: Vector<Vector<u8>>.create(),
+        positions: Vector<Vector<i64>>.create(),
+        sequences: Vector<i64>.create(),
+        parquet: 0,
+    };
+    let prefix = "s3://compact--table-s3/".bytes();
+    for (i in 0..list.records.length) {
+        if (recordInt(borrow list.records[i], "content", 0) != 1) { continue; }
+        let manifest = readWarehouseAvro(
+            s,
+            COMPACT_HIDDEN.bytes(),
+            jsonMemberText(borrow list.records[i], "manifest_path")!,
+        )!!;
+        for (e in 0..manifest.records.length) {
+            let entry = borrow manifest.records[e];
+            if (recordInt(entry, "status", 0) == 2) { continue; }
+            let file = jsonMember(entry, "data_file")!;
+            if (recordInt(file, "content", 0) != 1) { continue; }
+            if (jsonMemberText(file, "file_format") != Some("PUFFIN".bytes())) {
+                out.parquet += 1;
+                continue;
+            }
+            let path = jsonMemberText(file, "file_path")!;
+            let bytes = s.getObject(COMPACT_HIDDEN, StringView.fromUtf8(path[prefix.length..]) ?? "")!;
+            let at = truncate<usize>(recordInt(file, "content_offset", -1));
+            let n = truncate<usize>(recordInt(file, "content_size_in_bytes", -1));
+            let referenced = jsonMemberText(file, "referenced_data_file")!;
+            let read = readDeletionVector(bytes.view()[at..at + n], referenced, DELETE_FILE_MAX_ROWS)! ?? {
+                return Err(TestFailure.create("a written vector reads"));
+            };
+            Check.equalI64(truncate<i64>(read.rows), recordInt(file, "record_count", -1))?;
+            out.named.push(copyBytes(referenced)!)!;
+            out.positions.push(copyI64s(read.positions[0].view()))!;
+            out.sequences.push(jsonMemberI64(entry, "sequence_number") ?? -1)!;
+        }
+    }
+    return Ok(out);
+}
+
+fn copyI64s(v: Slice<i64>) -> Vector<i64> {
+    var out = Vector<i64>.create();
+    out.extend(v)!;
+    return out;
+}
+
+fn currentSummary(s: borrow ObjectStore, name: StringView) -> Vector<u8> {
+    let rec = tableRecord(s, "compact".bytes(), "ns".bytes(), "t".bytes())!;
+    let m = readMetadata(s, COMPACT_HIDDEN.bytes(), jsonMemberText(borrow rec.json, "metadataLocation")!)!;
+    let current = jsonMemberI64(borrow m, "current-snapshot-id")!;
+    for (snap in memberItems(borrow m, "snapshots")!.view()) {
+        if (jsonMemberI64(snap, "snapshot-id") == Some(current)) {
+            return copyBytes(jsonMemberText(jsonMember(snap, "summary")!, name) ?? "-".bytes())!;
+        }
+    }
+    return copyBytes("-".bytes())!;
+}
+
+/// A v3 table's position delete files become deletion vectors (ADR-0165 §1): M27's table (`positionDeletesRewritten`)
+/// upgraded, with its manifests v3's or still v2's. a and b merged, c's kept positions 0 and 2 are one vector, in a
+/// Puffin file, at the largest sequence number of the files it replaces (2); no Parquet position delete file is left,
+/// and the summary counts the vector apart (`added-dvs`).
+@test
+fn v3PositionDeletesBecomeVectors() -> Result<void, TestFailure> {
+    for (v2Manifests in [false, true]) {
+        let dir = scratchDirectory(if (v2Manifests) "compact-v3-dv-rewrite-v2m" else "compact-v3-dv-rewrite");
+        rewriteStore(dir.bytes(), storeConfig());
+        makeV3As(dir.bytes(), v2Manifests);
+        compactionWorkload(dir.bytes(), storeConfig());
+        let s = ObjectStore.open(dir.view(), storeConfig())!;
+        let c = tableCounts(borrow s)?;
+        Check.equalU64(2, c.dataFiles as u64)?;
+        Check.equalI64(38 + 23, c.dataRows)?;
+        let v = liveVectors(borrow s)?;
+        Check.equalU64(0, v.parquet as u64)?;
+        Check.equalU64(1, v.named.length as u64)?;
+        let named = v.named[0].view();
+        Check.isTrue(named.length > 9 && named[named.length - 9..] == "c.parquet".bytes(), "c named")?;
+        Check.equalU64(2, v.positions[0].length as u64)?;
+        Check.equalI64(0, v.positions[0][0])?;
+        Check.equalI64(2, v.positions[0][1])?;
+        Check.equalI64(2, v.sequences[0])?;
+        Check.equalBytes("1".bytes(), currentSummary(borrow s, "added-dvs").view())?;
+        Check.equalBytes("0".bytes(), currentSummary(borrow s, "added-position-delete-files").view())?;
+        removeTree(dir.view());
+    }
+    return Ok();
+}
+
+/// A data file with both a Parquet position delete file and a deletion vector (an upgraded table's) ends with one
+/// vector, its own (ADR-0165 §1): v3's readers apply only a file's vector, which holds all its deleted positions, so
+/// c's position deletes (0 and 2) are dropped and its vector's 1 kept, at the vector's sequence number.
+@test
+fn v3VectorsMergedWithPositionDeletes() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("compact-v3-dv-merge");
+    rewriteStore(dir.bytes(), storeConfig());
+    makeV3(dir.bytes());
+    addVectorFor(dir.bytes(), "data/kind=a/c.parquet", [1i64][..]);
+    compactionWorkload(dir.bytes(), storeConfig());
+    let s = ObjectStore.open(dir.view(), storeConfig())!;
+    let v = liveVectors(borrow s)?;
+    Check.equalU64(0, v.parquet as u64)?;
+    Check.equalU64(1, v.named.length as u64)?;
+    Check.equalU64(1, v.positions[0].length as u64)?;
+    Check.equalI64(1, v.positions[0][0])?;
+    Check.equalI64(3, v.sequences[0])?;
+    Check.equalBytes("1".bytes(), currentSummary(borrow s, "removed-dvs").view())?;
+    removeTree(dir.view());
+    return Ok();
+}
+
+/// A bin's file with a deletion vector and older position deletes (ADR-0165 §1): merged with only its vector's rows
+/// dropped, as v3's readers read it. a's vector names its row 7 (an id the equality delete drops too), so a keeps its
+/// rows 0, 3 and 5 that its position delete files name: 41 rows merged where M27's table gives 38, and c's 23.
+@test
+fn v3BinAppliesOnlyTheVector() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("compact-v3-dv-bin");
+    rewriteStore(dir.bytes(), storeConfig());
+    makeV3(dir.bytes());
+    addVectorFor(dir.bytes(), "data/kind=a/a.parquet", [7i64][..]);
+    compactionWorkload(dir.bytes(), storeConfig());
+    let s = ObjectStore.open(dir.view(), storeConfig())!;
+    let c = tableCounts(borrow s)?;
+    Check.equalU64(2, c.dataFiles as u64)?;
+    Check.equalI64(41 + 23, c.dataRows)?;
+    removeTree(dir.view());
+    return Ok();
+}
+
+/// A deletion vector for data file `name` (of the compact table's partition a) of `positions`, written by the
+/// writer, added in a delete manifest of its own at the next sequence number, as an engine's row delta.
+fn addVectorFor(dir: Slice<u8>, name: StringView, positions: Slice<i64>) {
+    var s = ObjectStore.open(StringView.fromUtf8(dir) ?? "", storeConfig())!;
+    let referenced = compactPath(name);
+    let blob = deletionVectorBlob(positions)!!;
+    var paths = Vector<Vector<u8>>.create();
+    paths.push(copyBytes(referenced.view())!)!;
+    var blobs = Vector<Vector<u8>>.create();
+    blobs.push(blob)!;
+    let puffin = puffinOfVectors(paths.view(), blobs.view(), [positions.length as u64][..], "test".bytes())!;
+    let puffinKey = compactKey("data/kind=a/added.puffin");
+    let _ = s.putObject(
+        COMPACT_HIDDEN,
+        StringView.fromUtf8(puffinKey.view()) ?? "",
+        "",
+        puffin.bytes.view(),
+        PutCondition.None,
+    )!;
+    let rec = tableRecord(borrow s, "compact".bytes(), "ns".bytes(), "t".bytes())!;
+    var m = readMetadata(borrow s, COMPACT_HIDDEN.bytes(), jsonMemberText(borrow rec.json, "metadataLocation")!)!;
+    let sequence = (jsonMemberI64(borrow m, "last-sequence-number") ?? 0) + 1;
+    let current = jsonMemberI64(borrow m, "current-snapshot-id")!;
+    let listPath = copyBytes(snapshotListPath(borrow m, current)!)!;
+    let list = readWarehouseAvro(borrow s, COMPACT_HIDDEN.bytes(), listPath.view())!!;
+    // The template: the data manifest's first entry, made a vector's.
+    var template: usize = 0;
+    for (i in 0..list.records.length) {
+        if (recordInt(borrow list.records[i], "content", 0) == 0) { template = i; }
+    }
+    let dataPath = copyBytes(jsonMemberText(borrow list.records[template], "manifest_path")!)!;
+    let data = readWarehouseAvro(borrow s, COMPACT_HIDDEN.bytes(), dataPath.view())!!;
+    var entry = cloneJson(borrow data.records[0])!;
+    var file = cloneJson(jsonMember(borrow entry, "data_file")!)!;
+    jsonSet(mut file, "content", jsonInteger(1)!)!;
+    jsonSet(mut file, "file_path", Json.Text(compactPath("data/kind=a/added.puffin")))!;
+    jsonSet(mut file, "file_format", jsonString("PUFFIN".bytes())!)!;
+    jsonSet(mut file, "file_size_in_bytes", jsonInteger(truncate<i64>(puffin.bytes.length))!)!;
+    jsonSet(mut file, "record_count", jsonInteger(truncate<i64>(positions.length))!)!;
+    jsonSet(mut file, "referenced_data_file", Json.Text(copyBytes(referenced.view())!))!;
+    jsonSet(mut file, "content_offset", jsonInteger(truncate<i64>(puffin.placed[0].offset))!)!;
+    jsonSet(mut file, "content_size_in_bytes", jsonInteger(truncate<i64>(puffin.placed[0].length))!)!;
+    for (metric in [
+        "column_sizes",
+        "value_counts",
+        "null_value_counts",
+        "nan_value_counts",
+        "lower_bounds",
+        "upper_bounds",
+        "first_row_id",
+    ]) {
+        jsonSet(mut file, metric, Json.Null)!;
+    }
+    jsonSet(mut entry, "data_file", file)!;
+    jsonSet(mut entry, "status", jsonInteger(1)!)!;
+    jsonSet(mut entry, "sequence_number", jsonInteger(sequence)!)!;
+    var entries = Vector<Json>.create();
+    entries.push(entry)!;
+    let metadata = withDeletionVectorSchema(data.metadata.view())!!;
+    let manifest = writeAvro(metadata.view(), entries.view())!!;
+    let mKey = compactKey("metadata/added-dv-m.avro");
+    let _ = s.putObject(
+        COMPACT_HIDDEN,
+        StringView.fromUtf8(mKey.view()) ?? "",
+        "",
+        manifest.view(),
+        PutCondition.None,
+    )!;
+    var records = Vector<Json>.create();
+    for (i in 0..list.records.length) { records.push(cloneJson(borrow list.records[i])!)!; }
+    var item = cloneJson(borrow list.records[template])!;
+    jsonSet(mut item, "manifest_path", Json.Text(compactPath("metadata/added-dv-m.avro")))!;
+    jsonSet(mut item, "manifest_length", jsonInteger(truncate<i64>(manifest.length))!)!;
+    jsonSet(mut item, "content", jsonInteger(1)!)!;
+    jsonSet(mut item, "sequence_number", jsonInteger(sequence)!)!;
+    jsonSet(mut item, "min_sequence_number", jsonInteger(sequence)!)!;
+    jsonSet(mut item, "first_row_id", Json.Null)!;
+    jsonSet(mut item, "added_rows_count", jsonInteger(truncate<i64>(positions.length))!)!;
+    records.push(item)!;
+    let listBytes = writeAvro(list.metadata.view(), records.view())!!;
+    let prefix = "s3://compact--table-s3/".bytes();
+    let _ = s.putObject(
+        COMPACT_HIDDEN,
+        StringView.fromUtf8(listPath.view()[prefix.length..]) ?? "",
+        "",
+        listBytes.view(),
+        PutCondition.None,
+    )!;
+    jsonSet(mut m, "last-sequence-number", jsonInteger(sequence)!)!;
+    let location = writeMetadata(mut s, COMPACT_HIDDEN.bytes(), COMPACT_ID.bytes(), 3, borrow m)!;
+    var updated = cloneJson(borrow rec.json)!;
+    jsonSet(mut updated, "metadataLocation", Json.Text(location))!;
+    let _ = writeRecord(
+        mut s,
+        COMPACT_HIDDEN.bytes(),
+        ".s3tables/tables/ns/t".bytes(),
+        borrow updated,
+        PutCondition.None,
+    )!;
+}

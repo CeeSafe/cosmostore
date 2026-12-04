@@ -25,6 +25,8 @@ struct DeleteRewrite {
     sequence: i64;
     /// When it has one file whose `file_path` bounds are equal: the one path it names (ADR-0122 §1).
     onlyPath: Vector<u8>?;
+    /// In a v3 table (ADR-0165 §1): the deletion vectors its Puffin file holds, one entry each in the commit.
+    vectors: Vector<PlacedVector>;
 }
 
 /// The one path a position delete file's manifest entry says it names: its `file_path` bounds, when both are given
@@ -46,8 +48,10 @@ fn boundOf<region a>(file: borrow(a) Json, name: StringView, id: i64) -> Slice<a
 }
 
 /// Whether rewrite `r`'s files must be read (ADR-0122 §1, M27's B1): not when its one file names one path, live in
-/// its partition at or below its sequence number, since then no row dangles and there is nothing to merge.
+/// its partition at or below its sequence number, since then no row dangles and there is nothing to merge. In a v3
+/// table always: its position delete files become deletion vectors (ADR-0165 §1).
 fn rewriteNeedsRead(plan: borrow CompactionPlan, r: usize, live: borrow HashMap<Vector<u8>, LiveFile>) -> bool {
+    if (plan.formatVersion >= 3) { return true; }
     let rw = borrow plan.deleteRewrites[r];
     if (rw.files.length != 1) { return true; }
     let path = rw.onlyPath.asBorrow() ?? { return true; };
@@ -60,49 +64,63 @@ fn rewriteNeedsRead(plan: borrow CompactionPlan, r: usize, live: borrow HashMap<
 
 /// The partitions whose position delete files a run reads (ADR-0120 §2): every partition with one, not blocked,
 /// within DELETE_REWRITE_MAX_ROWS and, together, DELETE_REWRITE_RUN_ROWS. Whether one is rewritten is decided
-/// once its files are read (`writeDeleteRewrite`).
+/// once its files are read (`writeDeleteRewrite`). In a v3 table (`vectors`, ADR-0165 §1), a partition with a
+/// position delete file also takes its deletion vectors, merged with them; its Parquet files come first, so that the
+/// first is the commit's template.
 fn deleteRewritesOf(
     deletes: Slice<DeleteFile>,
     manifests: Slice<AvroFile>,
     blocked: Slice<Vector<u8>>,
+    vectors: bool,
 ) -> Result<Vector<DeleteRewrite>, AllocError> {
     var out = Vector<DeleteRewrite>.create();
     var rows = Vector<i64>.create();
-    for (x in 0..deletes.length) {
-        if (deletes[x].content != DELETE_CONTENT_POSITION) { continue; }
-        // Deletion vectors are removed with their files, never rewritten (ADR-0122 §4).
-        if (deletes[x].referenced.length > 0) { continue; }
-        var isBlocked = false;
-        for (b in 0..blocked.length) {
-            if (blocked[b].view() == deletes[x].partitionKey.view()) { isBlocked = true; }
-        }
-        if (isBlocked) { continue; }
-        let stated = match (jsonMember(borrow manifests[deletes[x].manifest].records[deletes[x].entry], "data_file")) {
-            Some(f) => recordInt(f, "record_count", -1),
-            null => -1,
-        };
-        if (stated < 0) { continue; }
-        var at: usize? = null;
-        for (r in 0..out.length) {
-            if (out[r].partitionKey.view() == deletes[x].partitionKey.view()) { at = Some(r); }
-        }
-        match (at) {
-            Some(r) => {
-                out[r].files.push(x)?;
-                rows[r] = rows[r] + stated;
+    for (pass in 0..2) {
+        for (x in 0..deletes.length) {
+            if (deletes[x].content != DELETE_CONTENT_POSITION) { continue; }
+            // Deletion vectors are removed with their files, never rewritten in a v2 table (ADR-0122 §4); in a v3 one,
+            // merged with its partition's position delete files, in the second pass.
+            let isVector = deletes[x].referenced.length > 0;
+            if (isVector != (pass == 1)) { continue; }
+            if (isVector && !vectors) { continue; }
+            var isBlocked = false;
+            for (b in 0..blocked.length) {
+                if (blocked[b].view() == deletes[x].partitionKey.view()) { isBlocked = true; }
             }
-            null => {
-                var files = Vector<usize>.create();
-                files.push(x)?;
-                out.push(DeleteRewrite {
-                    partitionKey: copyBytes(deletes[x].partitionKey.view())?,
-                    files: files,
-                    done: false,
-                    output: null,
-                    sequence: 0,
-                    onlyPath: null,
-                })?;
-                rows.push(stated)?;
+            if (isBlocked) { continue; }
+            let stated = match (jsonMember(
+                borrow manifests[deletes[x].manifest].records[deletes[x].entry],
+                "data_file",
+            )) {
+                Some(f) => recordInt(f, "record_count", -1),
+                null => -1,
+            };
+            if (stated < 0) { continue; }
+            var at: usize? = null;
+            for (r in 0..out.length) {
+                if (out[r].partitionKey.view() == deletes[x].partitionKey.view()) { at = Some(r); }
+            }
+            match (at) {
+                Some(r) => {
+                    out[r].files.push(x)?;
+                    rows[r] = rows[r] + stated;
+                }
+                null => {
+                    // A vector alone in its partition has nothing to merge.
+                    if (isVector) { continue; }
+                    var files = Vector<usize>.create();
+                    files.push(x)?;
+                    out.push(DeleteRewrite {
+                        partitionKey: copyBytes(deletes[x].partitionKey.view())?,
+                        files: files,
+                        done: false,
+                        output: null,
+                        sequence: 0,
+                        onlyPath: null,
+                        vectors: Vector<PlacedVector>.create(),
+                    })?;
+                    rows.push(stated)?;
+                }
             }
         }
     }
@@ -126,6 +144,7 @@ fn deleteRewritesOf(
             output: null,
             sequence: 0,
             onlyPath: onlyPath,
+            vectors: Vector<PlacedVector>.create(),
         })?;
     }
     return Ok(chosen);
@@ -174,9 +193,12 @@ fn liveDataFiles(
 /// A partition's delete files pinned, under the store, and a writer for what replaces them.
 struct DeleteRewriteCopy {
     partitionKey: Vector<u8>;
-    /// Whether a position delete file may be written: not in a v3 table, which takes none new (ADR-0122 §3).
+    /// Whether a position delete file may be written: not in a v3 table, which takes none new (ADR-0122 §3), and
+    /// whose rows kept are written as deletion vectors instead (ADR-0165 §1).
     writes: bool;
     readers: Vector<PlainReader>;
+    /// Each reader's deletion vector's data file; empty for a position delete file.
+    referenced: Vector<Vector<u8>>;
     sizes: Vector<u64>;
     sequences: Vector<i64>;
     /// Sealed with the table's encryption, when it has one (ADR-0126 §4).
@@ -199,6 +221,7 @@ fn prepareDeleteRewrite(
     var readers = Vector<PlainReader>.create();
     var sizes = Vector<u64>.create();
     var sequences = Vector<i64>.create();
+    var referenced = Vector<Vector<u8>>.create();
     for (x in plan.deleteRewrites[r].files.view()) {
         let d = borrow plan.deletes[x];
         match (store.headObject(bucket, catalogText(d.key.view()))) {
@@ -207,17 +230,23 @@ fn prepareDeleteRewrite(
             }
             Err(_) => { return Ok(null); }
         }
-        match (preparePlain(store, bucket, catalogText(d.key.view()), 0, d.size, borrow sealing)) {
+        // A deletion vector: its blob only (its `offset` and `length` in its Puffin file); a Parquet file whole.
+        let isVector = d.referenced.length > 0;
+        let from: u64 = if (isVector) d.offset else 0;
+        let to: u64 = if (isVector) d.offset + d.length else d.size;
+        match (preparePlain(store, bucket, catalogText(d.key.view()), from, to, borrow sealing)) {
             Ok(Some(p)) => { readers.push(p)?; }
             _ => { return Ok(null); }
         }
-        sizes.push(d.size)?;
+        sizes.push(to - from)?;
         sequences.push(d.sequence)?;
+        referenced.push(copyBytes(d.referenced.view())?)?;
     }
     return Ok(Some(DeleteRewriteCopy {
         partitionKey: copyBytes(plan.deleteRewrites[r].partitionKey.view())?,
         writes: plan.formatVersion < 3,
         readers: readers,
+        referenced: referenced,
         sizes: sizes,
         sequences: sequences,
         writer: writer,
@@ -233,6 +262,8 @@ struct DeleteRewriteWritten {
     sequence: i64;
     /// Its file's envelope when it was sealed: empty in the clear.
     seal: Vector<u8>;
+    /// In a v3 table: the deletion vectors its Puffin file holds (ADR-0165 §1).
+    vectors: Vector<PlacedVector>;
 }
 
 /// The rows kept, by path: each path's positions, sorted and without duplicates once `finish`ed.
@@ -258,13 +289,37 @@ fn writeDeleteRewrite(
     var read: usize = 0;
     var dropped = false;
     var most: i64 = 0;
+    // The data files a deletion vector applies to (v3): their position delete files' rows are not kept, since v3's
+    // readers apply only the vector, which holds all of a file's deleted positions (ADR-0165 §1).
+    var vectorPaths = HashMap<Vector<u8>, u8>.create();
+    for (f in 0..c.referenced.length) {
+        if (c.referenced[f].length == 0) { continue; }
+        match (live.get(borrow c.referenced[f])) {
+            Some(found) => {
+                if (found.partitionKey.view() == c.partitionKey.view() && found.sequence <= c.sequences[f]) {
+                    let _ = vectorPaths.put(copyBytes(c.referenced[f].view())?, 1)?;
+                }
+            }
+            null => {}
+        }
+    }
     for (f in 0..c.readers.length) {
+        let isVector = c.referenced[f].length > 0;
         let bytes = readPlainPrepared(mut c.readers[f])? ?? { return Ok(null); };
         if (bytes.length as u64 != c.sizes[f]) { return Ok(null); }
-        let footer = deleteFooterOf(bytes.view())? ?? { return Ok(null); };
-        // Only `file_path` and `pos` (the optional `row` column's values are not kept here).
-        if (footer.leaves.length != 2) { return Ok(null); }
-        let deletes = readPositionDeletesWithin(bytes.view(), DELETE_REWRITE_MAX_ROWS - read)? ?? { return Ok(null); };
+        var footer: DeleteFooter? = null;
+        let deletes = if (c.referenced[f].length > 0) {
+            // A deletion vector (v3): the positions of the one file it names.
+            readDeletionVector(bytes.view(), c.referenced[f].view(), DELETE_REWRITE_MAX_ROWS - read)? ?? {
+                return Ok(null);
+            }
+        } else {
+            let read_ = deleteFooterOf(bytes.view())? ?? { return Ok(null); };
+            // Only `file_path` and `pos` (the optional `row` column's values are not kept here).
+            if (read_.leaves.length != 2) { return Ok(null); }
+            footer = Some(read_);
+            readPositionDeletesWithin(bytes.view(), DELETE_REWRITE_MAX_ROWS - read)? ?? { return Ok(null); }
+        };
         read += deletes.rows;
         let sequence = c.sequences[f];
         if (sequence > most) { most = sequence; }
@@ -280,7 +335,7 @@ fn writeDeleteRewrite(
                 }
                 null => false,
             };
-            if (!applies) {
+            if (!applies || (!isVector && vectorPaths.get(borrow deletes.paths[p]).isSome())) {
                 dropped = true;
                 continue;
             }
@@ -296,11 +351,11 @@ fn writeDeleteRewrite(
             };
             kept.positions[at].extend(deletes.positions[p].view())?;
         }
-        if (f == 0) { template = Some(footer); }
+        if (template.isNull()) { template = footer; }
     }
+    // A v3 table's position delete files become deletion vectors whatever their number (ADR-0165 §1).
+    if (!c.writes) { return writeVectors(c, mut kept, most); }
     if (c.readers.length < 2 && !dropped) { return Ok(null); }
-    // A v3 table: its position delete files only removed, when no row is kept (ADR-0122 §3).
-    if (!c.writes && kept.paths.length > 0) { return Ok(null); }
     let t = template ?? { return Ok(null); };
     let pathAt = leafOfId(t.leaves.view(), ICEBERG_DELETE_FILE_PATH) ?? { return Ok(null); };
     let posAt = leafOfId(t.leaves.view(), ICEBERG_DELETE_POS) ?? { return Ok(null); };
@@ -410,6 +465,63 @@ fn writeDeleteRewrite(
         },
         sequence: most,
         seal: replace(mut c.writer.field, Vector<u8>.create()),
+        vectors: Vector<PlacedVector>.create(),
+    }));
+}
+
+/// A v3 table's rows kept, as deletion vectors (ADR-0165 §1): one for each data file named, in path order, as the
+/// blobs of one Puffin file; none when no row is kept, so the files replaced are only removed.
+fn writeVectors(
+    c: borrow mut DeleteRewriteCopy,
+    kept: borrow mut KeptPositions,
+    most: i64,
+) -> Result<DeleteRewriteWritten?, StoreError> {
+    var order = Vector<usize>.create();
+    for (p in 0..kept.paths.length) { order.push(p)?; }
+    let paths = kept.paths.view();
+    order.sortBy((a, b) => compareBytes(paths[a].view(), paths[b].view()));
+    var ordered = Vector<Vector<u8>>.create();
+    var blobs = Vector<Vector<u8>>.create();
+    var counts = Vector<u64>.create();
+    var rows: i64 = 0;
+    for (o in 0..order.length) {
+        let p = order[o];
+        kept.positions[p].sortBy((a, b) => if (a < b) -1 else if (a > b) 1 else 0);
+        var unique = Vector<i64>.create();
+        for (pos in kept.positions[p].view()) {
+            if (unique.length == 0 || unique[unique.length - 1] != pos) { unique.push(pos)?; }
+        }
+        if (unique.length == 0) { continue; }
+        blobs.push(deletionVectorBlob(unique.view())? ?? { return Ok(null); })?;
+        counts.push(unique.length as u64)?;
+        ordered.push(copyBytes(kept.paths[p].view())?)?;
+        rows += truncate<i64>(unique.length);
+    }
+    var obj: FinishedObject? = null;
+    var vectors = Vector<PlacedVector>.create();
+    if (blobs.length > 0) {
+        let file = puffinOfVectors(ordered.view(), blobs.view(), counts.view(), "cosmostore".bytes())?;
+        if (c.writer.write(file.bytes.view()).isErr()) { return Ok(null); }
+        obj = match (c.writer.finish()) {
+            Ok(o) => Some(o),
+            Err(_) => { return Ok(null); }
+        };
+        vectors = file.placed;
+    }
+    return Ok(Some(DeleteRewriteWritten {
+        obj: obj,
+        metrics: FileMetrics {
+            rows: rows,
+            valueCounts: Vector<Json>.create(),
+            nullCounts: Vector<Json>.create(),
+            nanCounts: Vector<Json>.create(),
+            sizes: Vector<Json>.create(),
+            lower: Vector<Json>.create(),
+            upper: Vector<Json>.create(),
+        },
+        sequence: most,
+        seal: replace(mut c.writer.field, Vector<u8>.create()),
+        vectors: vectors,
     }));
 }
 
@@ -459,7 +571,7 @@ fn putDeleteRewrite(
             var key = copyBytes(firstKey.view()[0..slash])?;
             key.extend("compacted-deletes-".bytes())?;
             if (!newUuid(mut key)?) { return Ok(false); }
-            key.extend(".parquet".bytes())?;
+            key.extend((if (w.vectors.length > 0) ".puffin" else ".parquet").bytes())?;
             var metadata = copyBytes(plan.objectMetadata.view())?;
             if (w.seal.length > 0) { metadataAdd(mut metadata, SSE_FIELD.bytes(), w.seal.view())?; }
             match (store.putFinishedWith(
@@ -487,6 +599,14 @@ fn putDeleteRewrite(
         null => {}
     }
     plan.deleteRewrites[r].sequence = w.sequence;
+    for (v in w.vectors.view()) {
+        plan.deleteRewrites[r].vectors.push(PlacedVector {
+            path: copyBytes(v.path.view())?,
+            cardinality: v.cardinality,
+            offset: v.offset,
+            length: v.length,
+        })?;
+    }
     plan.deleteRewrites[r].done = true;
     return Ok(true);
 }
