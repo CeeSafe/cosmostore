@@ -426,54 +426,75 @@ def table_objects(table_name):
 
 
 def heads(table_name):
-    """Each data file's and manifest's first 4 bytes, as stored, by kind."""
-    out = {"data": [], "manifest": []}
+    """Each data file's and manifest's first 4 bytes, as stored, by kind; and any other object but the metadata."""
+    out = {"data": [], "manifest": [], "other": []}
     for k in table_objects(table_name):
         name = k.rsplit("/", 1)[1]
+        if name.endswith(".metadata.json") or (name.startswith("snap-") and name.endswith(".avro")):
+            continue
         first = s3.get_object(Bucket="java-check--table-s3", Key=k, Range="bytes=0-3")["Body"].read()
         if name.endswith(".parquet"):
             out["data"].append(first)
-        elif name.endswith(".avro") and not name.startswith("snap-"):
+        elif name.endswith(".avro"):
             out["manifest"].append(first)
+        else:
+            out["other"].append(name)
     return out
 
 
-made_engenc, _, _ = java("engenc-create")
-check("the encrypted table made as v3", made_engenc.get("format"), "3")
-tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="engenc",
-                                           type="icebergCompaction", value={"status": "disabled"})
-wrote_enc, wrote_rows, wrote_ids = java("engenc-write")
-check("Java's engine wrote three files, every manifest with a key", (wrote_enc.get("files"),
-      wrote_enc.get("manifests-keyed")), ("3", "true"))
-check("Java reads its 30 rows", sorted(wrote_ids), sorted(list(range(0, 10)) + list(range(100, 110)) +
-                                                          list(range(200, 210))))
-before = heads("engenc")
-check("before: every data file Parquet's modular encryption (PARE)", sorted(set(before["data"])), [b"PARE"])
-check("before: every manifest an AES-GCM stream (AGS1)", sorted(set(before["manifest"])), [b"AGS1"])
-tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="engenc",
-    type="icebergCompaction",
-    value={"status": "enabled", "settings": {"icebergCompaction": {"targetFileSizeMB": 1, "strategy": "binpack"}}})
-end = time.time() + 4 * day
-engenc_status = {}
-while time.time() < end:
-    engenc_status = tables.get_table_maintenance_job_status(tableBucketARN=arn, namespace="javans",
-                                                            name="engenc")["status"].get("icebergCompaction", {})
-    if engenc_status.get("status") in ("Successful", "Failed"):
-        break
-    time.sleep(0.5)
-check("the encrypted table's compaction succeeded", (engenc_status.get("status"),
-      engenc_status.get("failureMessage", "")), ("Successful", ""))
-read_enc, read_rows, read_ids = java("engenc-read")
-check("after: one file, its key in its entry, every manifest with a key",
-      (read_enc.get("files"), read_enc.get("manifests-keyed")), ("1", "true"))
-check("after: Java reads the same rows", sorted(read_ids), sorted(wrote_ids))
-check("after: each row its row id, as before (the merged file's _row_id)", sorted(read_rows), sorted(wrote_rows))
-check("after: a replace, still v3", (read_enc.get("operation"), read_enc.get("format")), ("replace", "3"))
-after = heads("engenc")
-check("after: every data file, the merged one too, encrypted (PARE)", sorted(set(after["data"])), [b"PARE"])
-check("after: every manifest, compaction's too, an AES-GCM stream", sorted(set(after["manifest"])), [b"AGS1"])
-check("after: compaction wrote files", len(after["data"]) > len(before["data"]), True)
+def encrypted_table(name, files, rows):
+    """A table Java's engine encrypts: written, checked in the store, compacted, and read back by Java."""
+    tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name=name,
+                                               type="icebergCompaction", value={"status": "disabled"})
+    wrote, wrote_rows, wrote_ids = java(name + "-write")
+    check("%s: Java's engine wrote %d files, every manifest with a key" % (name, files),
+          (wrote.get("files"), wrote.get("manifests-keyed")), (str(files), "true"))
+    want = sorted(f * 100000 + i for f in range(files) for i in range(rows))
+    check("%s: Java reads its %d rows" % (name, len(want)), sorted(wrote_ids), want)
+    before = heads(name)
+    check("%s before: every data file Parquet's modular encryption (PARE)" % name, sorted(set(before["data"])),
+          [b"PARE"])
+    check("%s before: every manifest an AES-GCM stream (AGS1)" % name, sorted(set(before["manifest"])), [b"AGS1"])
+    tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name=name,
+        type="icebergCompaction",
+        value={"status": "enabled", "settings": {"icebergCompaction": {"targetFileSizeMB": 64, "strategy": "binpack"}}})
+    end = time.time() + 4 * day
+    status = {}
+    while time.time() < end:
+        status = tables.get_table_maintenance_job_status(tableBucketARN=arn, namespace="javans",
+                                                         name=name)["status"].get("icebergCompaction", {})
+        if status.get("status") in ("Successful", "Failed"):
+            break
+        time.sleep(0.5)
+    check("%s: compaction succeeded" % name, (status.get("status"), status.get("failureMessage", "")),
+          ("Successful", ""))
+    read, read_rows, read_ids = java(name + "-read")
+    check("%s after: one file, its key in its entry, every manifest with a key" % name,
+          (read.get("files"), read.get("manifests-keyed")), ("1", "true"))
+    check("%s after: Java reads the same rows" % name, sorted(read_ids), want)
+    check("%s after: each row its row id, as before (the merged file's _row_id)" % name, sorted(read_rows),
+          sorted(wrote_rows))
+    check("%s after: a replace, still v3" % name, (read.get("operation"), read.get("format")), ("replace", "3"))
+    after = heads(name)
+    check("%s after: every data file, the merged one too, encrypted (PARE)" % name, sorted(set(after["data"])),
+          [b"PARE"])
+    check("%s after: every manifest, compaction's too, an AES-GCM stream" % name, sorted(set(after["manifest"])),
+          [b"AGS1"])
+    check("%s after: no object but data files, manifests, lists and metadata" % name, after["other"], [])
+    check("%s after: compaction wrote files" % name, len(after["data"]) > len(before["data"]), True)
+    return read
 
+
+made_engenc, _, _ = java("engenc-create")
+check("the encrypted tables made as v3", made_engenc.get("format"), "3")
+# 16-byte keys (Iceberg's default), and files enough that the merged one has several row groups of 1 MB: Java reads
+# each, by the ordinal its footer stores (the M52 exit review's I1).
+big = encrypted_table("engenc", 3, 40000)
+check("engenc after: its merged file's keys 16 bytes", big.get("key-length"), "16")
+check("engenc after: its merged file of several row groups", int(big.get("most-row-groups", "0")) > 1, True)
+# 32-byte keys: what compaction writes under them, read by Java.
+small = encrypted_table("engenc32", 3, 10)
+check("engenc32 after: its merged file's keys 32 bytes", small.get("key-length"), "32")
 
 if encrypted:
     # Every file of the warehouse sealed under the table's KMS key: data, deletes, manifests, lists and metadata,

@@ -269,11 +269,15 @@ public class V3Check {
     static void printEncrypted(Table table, boolean rowIds) throws Exception {
         Schema projection = new Schema(SCHEMA.findField("id"), MetadataColumns.ROW_ID);
         int files = 0;
+        int mostGroups = 0;
         for (FileScanTask t : table.newScan().planFiles()) {
             files++;
             DataFile f = t.file();
             System.out.println("file " + f.firstRowId() + " " + f.recordCount() + " " + (f.keyMetadata() != null));
             InputFile in = ((EncryptingFileIO) table.io()).newInputFile(f);
+            mostGroups = Math.max(mostGroups, org.apache.iceberg.parquet.RowGroupCount.of(in));
+            System.out.println("key-length " + ((org.apache.iceberg.encryption.NativeEncryptionInputFile) in)
+                .keyMetadata().encryptionKey().remaining());
             // The file's first row id as the reader's constant: it reads a row's stored `_row_id`, and one with none
             // as the first row id plus its position (a merged file's are stored; were they not, the merged file's new
             // first row id would show).
@@ -287,6 +291,7 @@ public class V3Check {
             }
         }
         System.out.println("files " + files);
+        System.out.println("most-row-groups " + mostGroups);
         boolean keyed = true;
         int manifests = 0;
         for (ManifestFile m : table.currentSnapshot().allManifests(table.io())) {
@@ -298,6 +303,12 @@ public class V3Check {
             for (Record r : rows) System.out.println("id " + r.getField("id"));
         }
         print(table);
+    }
+
+    /** `engenc` (16-byte keys) or `engenc32` (32-byte keys), as their engine sees them. */
+    static Table encryptedTable(RESTCatalog c, boolean engenc) {
+        String name = engenc ? "engenc" : "engenc32";
+        return EngineEncryptedTables.of(c.loadTable(TableIdentifier.of(Namespace.of("javans"), name)), engenc ? 16 : 32);
     }
 
     public static void main(String[] args) throws Exception {
@@ -591,15 +602,22 @@ public class V3Check {
             System.out.println("keys-after " + String.join(",", after));
             System.out.println("rows " + count(loaded));
         } else if (args[2].equals("engenc-create")) {
-            TableIdentifier t = TableIdentifier.of(Namespace.of("javans"), "engenc");
-            Table table = c.buildTable(t, SCHEMA).withProperty("format-version", "3").create();
+            // Two tables: `engenc`, Iceberg's default 16-byte keys and row groups of 1 MB, so that a merge of its
+            // files writes several (the M52 exit review's I1); and `engenc32`, 32-byte keys.
+            Table table = c.buildTable(TableIdentifier.of(Namespace.of("javans"), "engenc"), SCHEMA)
+                .withProperty("format-version", "3").withProperty("write.parquet.row-group-size-bytes", "1048576")
+                .create();
+            c.buildTable(TableIdentifier.of(Namespace.of("javans"), "engenc32"), SCHEMA)
+                .withProperty("format-version", "3").withProperty("encryption.data-key-length", "32").create();
             System.out.println("format " + ((HasTableOperations) table).operations().current().formatVersion());
-        } else if (args[2].equals("engenc-write")) {
-            // Three small files, each its own append, encrypted by the engine with Iceberg's default 16-byte keys.
-            Table table = EngineEncryptedTables.of(c.loadTable(TableIdentifier.of(Namespace.of("javans"), "engenc")), 16);
-            for (int f = 0; f < 3; f++) table.newAppend().appendFile(writeEncrypted(table, f * 100, 10)).commit();
+        } else if (args[2].equals("engenc-write") || args[2].equals("engenc32-write")) {
+            // Three files, each its own append, encrypted by the engine: `engenc`'s of 40000 rows, `engenc32`'s of 10.
+            boolean big = args[2].equals("engenc-write");
+            Table table = encryptedTable(c, big);
+            int rows = big ? 40000 : 10;
+            for (int f = 0; f < 3; f++) table.newAppend().appendFile(writeEncrypted(table, f * 100000L, rows)).commit();
             table.refresh();
-            // Each row's id: its file's first row id plus its position (files of ids 100 * f to 100 * f + 9).
+            // Each row's id: its file's first row id plus its position.
             for (FileScanTask t : table.newScan().planFiles()) {
                 long firstId = t.file().firstRowId();
                 try (CloseableIterable<Record> rs = Parquet.read(((EncryptingFileIO) table.io()).newInputFile(t.file()))
@@ -609,9 +627,8 @@ public class V3Check {
                 }
             }
             printEncrypted(table, false);
-        } else if (args[2].equals("engenc-read")) {
-            printEncrypted(EngineEncryptedTables.of(c.loadTable(TableIdentifier.of(Namespace.of("javans"), "engenc")), 16),
-                true);
+        } else if (args[2].equals("engenc-read") || args[2].equals("engenc32-read")) {
+            printEncrypted(encryptedTable(c, args[2].equals("engenc-read")), true);
         } else if (args[2].equals("read-v2pos")) {
             Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "v2pos"));
             try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {

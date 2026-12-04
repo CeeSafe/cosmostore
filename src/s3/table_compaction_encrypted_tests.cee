@@ -22,7 +22,12 @@ fn putCompactObject(s: borrow mut ObjectStore, path: Slice<u8>, bytes: Slice<u8>
 /// encrypted as an engine makes it: each data file Parquet AES_GCM_V1 under a key of its own, the data manifest an
 /// AES-GCM stream under another, each key in the entry that names the file; the table's keys `keyLength` bytes
 /// (`encryption.data-key-length`).
-fn encryptedCompactStore(dir: Slice<u8>, keyLength: usize) {
+fn encryptedCompactStore(dir: Slice<u8>, keyLength: usize) => encryptedCompactStoreWith(dir, keyLength, false, false);
+
+/// `encryptedCompactStore`, with `plainSecond` its second data file left plain (no key: an engine that encrypts only
+/// what it writes now), and with `keyedDeletes` the fixture's position and equality delete files in its partition,
+/// each with a `key_metadata` (their manifest plain).
+fn encryptedCompactStoreWith(dir: Slice<u8>, keyLength: usize, plainSecond: bool, keyedDeletes: bool) {
     fixtureCompactStoreWith(
         dir,
         storeConfig(),
@@ -30,7 +35,7 @@ fn encryptedCompactStore(dir: Slice<u8>, keyLength: usize) {
         23,
         fixtureBytes(PAGES_FLAT_IDS_RENAMED[..]),
         23,
-        false,
+        keyedDeletes,
         false,
     );
     var s = ObjectStore.open(StringView.fromUtf8(dir) ?? "", storeConfig())!;
@@ -41,6 +46,10 @@ fn encryptedCompactStore(dir: Slice<u8>, keyLength: usize) {
     var entries = Vector<Json>.create();
     for (e in 0..data.records.length) {
         var entry = cloneJson(borrow data.records[e])!;
+        if (plainSecond && e == 1) {
+            entries.push(entry)!;
+            continue;
+        }
         var file = cloneJson(jsonMember(borrow entry, "data_file")!)!;
         let path = copyBytes(jsonMemberText(borrow file, "file_path")!)!;
         let plain = compactObject(borrow s, path.view())!;
@@ -56,9 +65,31 @@ fn encryptedCompactStore(dir: Slice<u8>, keyLength: usize) {
     let manifestKey = newFileKey(32)!!;
     let sealedManifest = sealGcmStream(manifest.view(), borrow manifestKey)!!;
     putCompactObject(mut s, dataPath.view(), sealedManifest.view());
+    // The delete files' entries given keys, in their manifest (plain), as an engine that encrypts would name them.
+    if (keyedDeletes) {
+        let deletePath = copyBytes(jsonMemberText(borrow list.records[1], "manifest_path")!)!;
+        let deletes = readWarehouseAvro(borrow s, COMPACT_HIDDEN.bytes(), deletePath.view())!!;
+        var deleteEntries = Vector<Json>.create();
+        for (e in 0..deletes.records.length) {
+            var entry = cloneJson(borrow deletes.records[e])!;
+            var file = cloneJson(jsonMember(borrow entry, "data_file")!)!;
+            let key = newFileKey(16)!!;
+            jsonSet(mut file, "key_metadata", Json.Text(keyMetadataOf(key.key.view(), key.aadPrefix.view())!))!;
+            jsonSet(mut entry, "data_file", file)!;
+            deleteEntries.push(entry)!;
+        }
+        let bytes = writeAvro(deletes.metadata.view(), deleteEntries.view())!!;
+        putCompactObject(mut s, deletePath.view(), bytes.view());
+    }
     var records = Vector<Json>.create();
     for (i in 0..list.records.length) {
         var r = cloneJson(borrow list.records[i])!;
+        if (keyedDeletes && i == 1) {
+            // The delete manifest rewritten above: its length as it now is.
+            let deletePath = jsonMemberText(borrow r, "manifest_path")!;
+            let now = compactObject(borrow s, deletePath)!;
+            jsonSet(mut r, "manifest_length", jsonInteger(truncate<i64>(now.length))!)!;
+        }
         if (i == 0) {
             // Its stored length, as Iceberg Java states an encrypted manifest's.
             jsonSet(mut r, "manifest_length", jsonInteger(truncate<i64>(sealedManifest.length))!)!;
@@ -120,7 +151,8 @@ fn liveFiles(s: borrow ObjectStore) -> Result<LiveFiles, TestFailure> {
         let path = jsonMemberText(borrow list.records[i], "manifest_path")!;
         let keyMetadata = keyMetadataIn(borrow list.records[i]);
         if (keyMetadata.isNull()) { out.manifestsEncrypted = false; }
-        let manifest = readKeyedAvro(s, COMPACT_HIDDEN.bytes(), path, borrow keys, keyMetadata)!!;
+        let stated = jsonMemberI64(borrow list.records[i], "manifest_length");
+        let manifest = readKeyedAvro(s, COMPACT_HIDDEN.bytes(), path, borrow keys, keyMetadata, stated)!!;
         // Its stated length its stored file's, as Iceberg Java opens an encrypted manifest by.
         let stored = compactObject(s, path) ?? { return Err(TestFailure.create("a manifest is there")); };
         Check.equalU64(
@@ -171,10 +203,15 @@ fn compactionOfEngineEncryptedTables() -> Result<void, TestFailure> {
     compactionWorkload(plainDir.bytes(), storeConfig());
     let plainMerged = onlyLiveFile(plainDir.view())?;
     removeTree(plainDir.view());
-    // Encrypted, with keys of 16 bytes (Iceberg's default, AES-128) and of 32.
-    for (length in [16usize, 32]) {
-        let dir = scratchDirectory(if (length == 16) "compact-engine-encrypted-16" else "compact-engine-encrypted-32");
-        encryptedCompactStore(dir.bytes(), length);
+    // Encrypted, with keys of 16 bytes (Iceberg's default, AES-128) and of 32; and a bin of one encrypted file and one
+    // plain (the review's M3), merged into one encrypted file all the same.
+    for (run in 0..3) {
+        let length: usize = if (run == 1) 32 else 16;
+        let dir = scratchDirectory(
+            if (run == 0) "compact-engine-encrypted-16" else if (run == 1) "compact-engine-encrypted-32"
+                else "compact-engine-encrypted-mixed",
+        );
+        encryptedCompactStoreWith(dir.bytes(), length, run == 2, false);
         compactionWorkload(dir.bytes(), storeConfig());
         checkEncryptedCompaction(dir.view(), length, plainMerged.view())?;
         removeTree(dir.view());
@@ -221,6 +258,30 @@ fn compactionLeavesKeysNotWrittenHere() -> Result<void, TestFailure> {
     Check.equalBytes("Failed".bytes(), jsonMemberText(borrow status, "status")!)?;
     Check.equalBytes(ENGINE_KEY_LENGTH.bytes(), jsonMemberText(borrow status, "failureMessage") ?? "".bytes())?;
     Check.equalU64(2, liveFiles(borrow s)?.paths.length as u64)?;
+    removeTree(dir.view());
+    return Ok();
+}
+
+/// A partition whose delete file has a key (one its engine encrypted) stays as it is: its deletes are not read here,
+/// and its files not merged without them (the review's M3). The run succeeds.
+@test
+fn compactionLeavesPartitionsOfKeyedDeletes() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("compact-engine-keyed-deletes");
+    encryptedCompactStoreWith(dir.bytes(), 16, false, true);
+    compactionWorkload(dir.bytes(), storeConfig());
+    let s = ObjectStore.open(dir.view(), storeConfig())!;
+    let status = maintenanceDocument(
+        borrow s,
+        COMPACT_HIDDEN.bytes(),
+        jobStatusKey(COMPACT_ID.bytes(), COMPACTION)!.view(),
+    )!;
+    Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
+    let live = liveFiles(borrow s)?;
+    // Its two data files and two delete files, as they were.
+    Check.equalU64(4, live.paths.length as u64)?;
+    for (p in live.paths.view()) {
+        Check.isTrue(findBytes(p.view(), "compacted-".bytes(), 0).isNull(), "none merged")?;
+    }
     removeTree(dir.view());
     return Ok();
 }

@@ -8104,3 +8104,32 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - seven slices;
   - version 0.6.0.
 - **For the owner:** go with these defaults, or change them.
+
+### 4–5 Dec 2026: M52 slices 1 to 7: compacting tables their engine encrypts (ADR-0169)
+
+- **The owner:** "E.", "go with these defaults", then "Drop the KMS" (Iceberg 1.10 calls none) and "Add AES-128 to
+  CeeSafe".
+- **Slice 1** (`fbdb516`): Java's key metadata and `AGS1` streams, read and written against Java's own bytes.
+- **Slice 2** became part of slice 1, and the KMS API was dropped.
+- **Slice 3** (`89c377d`): Parquet's modular encryption read, against Iceberg's and parquet-java's files.
+- **Slice 4** (`3011544`): Parquet's modular encryption written, row group by row group.
+- **Slice 5** (`bbb91a4`): compaction of such a table: read with the entries' keys, written encrypted under new keys.
+- **CeeSafe 0.95.50** (ADR 0305, `Aes128Gcm`; G47 fixed): cosmostore requires it (`9aae1fd`), for Iceberg's default
+  16-byte keys.
+- **Slice 6** (`dc8d7fd`): the Iceberg Java check, Java's own engine encrypting. It found that an encrypted
+  manifest's `manifest_length` is its stored length.
+- **Slice 7** (`docs/m52-exit-review.md`): 1 important finding, 4 minor and 4 nits.
+  - **Fixed:**
+    - merged row groups store their ordinals, which Java needs to read a second group;
+    - keys copied in memory are wiped;
+    - a keyed manifest must be its stated length;
+    - a 24-byte manifest key gets its own status.
+  - **Tests and the Java check** cover several row groups, mixed bins, keyed deletes and 32-byte keys.
+  - Version 0.6.0.
+- **The checks:**
+  - 644 tests;
+  - the S3, backup and stop smokes;
+  - `iceberg_java_check.sh`: 123 checks, and 126 with `ENCRYPTED=1`.
+- **For the owner:**
+  - `v0.6.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository.
+  - Then ADR-0169's acceptance.

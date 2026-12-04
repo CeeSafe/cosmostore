@@ -248,3 +248,12 @@
     - Every manifest has its key, and the snapshot is a `replace`, still v3.
   - **Found:** an encrypted manifest's `manifest_length` is its stored length (see slice 5's note).
   - **Results:** 106 checks pass plain (93 before), and 109 with ENCRYPTED=1 (96 before).
+- **The exit review's fixes** (`docs/m52-exit-review.md`):
+  - **I1, row group ordinals:** every merged file's row groups store their ordinals, and a missing one is read as 0,
+    as parquet-java does.
+  - **M1, keys in memory:** `key_metadata` copies are wiped when dropped (`SecretBytes`).
+  - **M2, manifest lengths:** a keyed manifest must be its stated length.
+  - **N1, 24-byte keys:** a manifest under one gets the key-length status.
+  - **The Java check** compacts a merged file of several row groups, and a table of 32-byte keys.
+  - **Memory, kept:** an encrypted input is decrypted whole twice (planning, merge), so a merge holds about 2 × 128
+    MiB at most for each such input, besides its decoded values.

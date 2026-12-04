@@ -25,9 +25,13 @@ fn engineKeyLengthOf(m: borrow Json) -> usize? {
 }
 
 /// Whether keys of `length` bytes are read and written here: 16 and 32 (AES-128 and AES-256), not 24 (no AES-192).
-fn keyLengthWritten(length: usize) -> Result<bool, AllocError> {
-    let key = newFileKey(length)? ?? { return Ok(false); };
-    return Ok(fileCipher(borrow key).isSome());
+fn keyLengthWritten(length: usize) -> bool => length == 16 || length == 32;
+
+/// Whether a `key_metadata` is one with a key of a length not read here (a 24-byte key): its table is then left with
+/// ENGINE_KEY_LENGTH as its status, rather than as one whose manifests do not read (the M52 exit review's N1).
+fn keyLengthNotRead(keyMetadata: Slice<u8>) -> Result<bool, AllocError> {
+    let key = parseKeyMetadata(keyMetadata)? ?? { return Ok(false); };
+    return Ok(!keyLengthWritten(key.key.length));
 }
 
 /// A record's `key_metadata`, when it has one.
@@ -37,15 +41,18 @@ fn keyMetadataIn<region a>(record: borrow(a) Json) -> Slice<a, u8>? {
     return Some(k);
 }
 
-/// A manifest of the table's bucket read: opened with its `key_metadata` when it has one (an AES-GCM stream), and
-/// with the server's keys when it is sealed (ADR-0126 §4). Null when it is elsewhere, missing, does not open, or is
-/// not Avro.
+/// A manifest of the table's bucket read: opened with its `key_metadata` when it has one (an AES-GCM stream, which must
+/// be `stated` bytes long, its list entry's `manifest_length`: a stream cut at a block's end would otherwise open
+/// shorter, as Java's reader, which opens it by that length, would not; the M52 exit review's M2), and with the
+/// server's keys when it is sealed (ADR-0126 §4). Null when it is elsewhere, missing, of another length, does not
+/// open, or is not Avro.
 fn readKeyedAvro(
     store: borrow ObjectStore,
     hidden: Slice<u8>,
     path: Slice<u8>,
     keys: borrow WarehouseKeys,
     keyMetadata: Slice<u8>?,
+    stated: i64?,
 ) -> Result<AvroFile?, TablesError> {
     let k = match (keyMetadata) {
         Some(k) => k,
@@ -59,6 +66,7 @@ fn readKeyedAvro(
         Some(b) => b,
         null => { return Ok(null); }
     };
+    if (stated != Some(truncate<i64>(bytes.length))) { return Ok(null); }
     let key = parseKeyMetadata(k)? ?? { return Ok(null); };
     let plain = openGcmStream(bytes.view(), borrow key, bytes.length)? ?? { return Ok(null); };
     return match (readAvro(plain.view())) {
@@ -77,14 +85,14 @@ fn openKeyedParquet(bytes: Slice<u8>, keyMetadata: Slice<u8>) -> Result<Vector<u
 /// A manifest sealed for an encrypted table: its stream, and the key metadata its list entry names it by.
 struct SealedManifest {
     bytes: Vector<u8>;
-    keyMetadata: Vector<u8>;
+    keyMetadata: SecretBytes;
 }
 
 /// `avro` sealed as an AES-GCM stream under a new key of `keyLength` bytes; null when the key cannot be made.
 fn sealManifest(avro: Slice<u8>, keyLength: usize) -> Result<SealedManifest?, AllocError> {
     let key = newFileKey(keyLength)? ?? { return Ok(null); };
     let bytes = sealGcmStream(avro, borrow key)? ?? { return Ok(null); };
-    let keyMetadata = keyMetadataOf(key.key.view(), key.aadPrefix.view())?;
+    let keyMetadata = SecretBytes { bytes: keyMetadataOf(key.key.view(), key.aadPrefix.view())? };
     return Ok(Some(SealedManifest { bytes: bytes, keyMetadata: keyMetadata }));
 }
 
@@ -98,14 +106,14 @@ fn putManifestFile(
     key: Slice<u8>,
     avro: Slice<u8>,
     written: borrow mut Vector<Vector<u8>>,
-    keyMetadata: borrow mut Vector<u8>,
+    keyMetadata: borrow mut SecretBytes,
     stored: borrow mut u64,
 ) -> Result<Vector<u8>?, TablesError> {
     *stored = avro.length as u64;
     if (plan.engineKeyLength == 0) { return putWarehouseFile(store, plan, scheme, key, avro, written); }
     let sealed = sealManifest(avro, plan.engineKeyLength)? ?? { return Ok(null); };
     let path = putWarehouseFile(store, plan, scheme, key, sealed.bytes.view(), written)? ?? { return Ok(null); };
-    keyMetadata.extend(sealed.keyMetadata.view())?;
+    keyMetadata.bytes.extend(sealed.keyMetadata.view())?;
     *stored = sealed.bytes.length as u64;
     return Ok(Some(path));
 }

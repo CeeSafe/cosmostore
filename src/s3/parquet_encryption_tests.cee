@@ -150,3 +150,74 @@ fn encryptedParquetRoundTrips() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// The footer of a plain file, each row group's ordinal given by `f` (removed when it gives -1), as a plain file again.
+fn withOrdinals(plain: Slice<u8>, f: fn(usize) -> i64) -> Result<Vector<u8>, TestFailure> {
+    let n = parquetFooterLength(plain[plain.length - 8..], plain.length as u64)!;
+    let start = plain.length - 8 - n as usize;
+    var meta = readThriftStruct(plain[start..plain.length - 8], 0)!!.fields;
+    for (i in 0..meta.length) {
+        if (meta[i].id != PQ_FILE_ROW_GROUPS) { continue; }
+        match (borrow mut meta[i].value) {
+            ThriftValue.List(_, _, groups) => {
+                for (g in 0..groups.length) {
+                    match (borrow mut groups[g]) {
+                        ThriftValue.Struct(fields) => {
+                            let o = f(g);
+                            if (o < 0) {
+                                removeThriftField(fields, PQ_GROUP_ORDINAL);
+                            } else {
+                                setThriftInt(fields, PQ_GROUP_ORDINAL, THRIFT_I16, o)!;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    var out = copyBytes(plain[0..start])!;
+    writeThriftStruct(mut out, meta.view())!;
+    out.pushLE(truncate<u32>(out.length - start))!;
+    out.extend("PAR1".bytes())!;
+    return Ok(out);
+}
+
+/// Each row group's stored ordinal in a plain file; -1 where it has none.
+fn ordinalsOf(plain: Slice<u8>) -> Vector<i64> {
+    let n = parquetFooterLength(plain[plain.length - 8..], plain.length as u64)!;
+    let start = plain.length - 8 - n as usize;
+    let meta = readThriftStruct(plain[start..plain.length - 8], 0)!!.fields;
+    var out = Vector<i64>.create();
+    let groups = structItems(borrow meta, PQ_FILE_ROW_GROUPS)!;
+    for (g in 0..groups.length) {
+        match (borrow groups[g]) {
+            ThriftValue.Struct(fields) => { out.push(thriftInt(fields, PQ_GROUP_ORDINAL) ?? -1)!; }
+            _ => {}
+        }
+    }
+    return out;
+}
+
+/// A file of several row groups sealed here stores each group's ordinal, which parquet-java takes only from the footer,
+/// reading a group without one as 0 (the M52 exit review's I1): a plain file whose footer stores none is given them.
+@test
+fn encryptedParquetStoresOrdinals() -> Result<void, TestFailure> {
+    let java = fixtureBytes(ENC_JAVA_PARQUET32_V2[..]);
+    let plain = decryptParquet(java.view(), borrow javaKey(32))!!;
+    Check.equalU64(3, ordinalsOf(plain.view()).length as u64)?;
+    // No ordinals stored: sealed, each given its place.
+    let bare = withOrdinals(plain.view(), (g) => -1)?;
+    let key = newFileKey(16)!!;
+    let sealed = encryptParquet(bare.view(), borrow key)!!;
+    let opened = decryptParquet(sealed.view(), borrow key)!!;
+    let stored = ordinalsOf(opened.view());
+    Check.equalU64(3, stored.length as u64)?;
+    for (g in 0..3) { Check.equalU64(g as u64, truncate<u64>(stored[g]))?; }
+    Check.equalBytes(plain.view(), opened.view())?;
+    // A plain file whose stored ordinals are not its groups' places: not sealed (its AADs would not match them).
+    let shuffled = withOrdinals(plain.view(), (g) => if (g == 1) 2 else if (g == 2) 1 else 0)?;
+    Check.isTrue(encryptParquet(shuffled.view(), borrow key)!.isNull(), "an ordinal not its place: not sealed")?;
+    return Ok();
+}

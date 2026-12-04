@@ -41,7 +41,7 @@ struct CompactionInput {
     firstRowId: i64;
     /// Its `key_metadata` when its engine encrypted it (ADR-0169), empty when it is plain: its footer is its plain
     /// file's, and it is read whole.
-    keyMetadata: Vector<u8>;
+    keyMetadata: SecretBytes;
 }
 
 /// Files joined into one, and the join's plan.
@@ -115,7 +115,7 @@ struct CompactionOutput {
     /// A merged file's metrics from its rows (ADR-0114 §2); null for a joined file, whose are its inputs' combined.
     metrics: FileMetrics?;
     /// Its `key_metadata` when it is encrypted for the table's engine (ADR-0169): empty when plain.
-    keyMetadata: Vector<u8>;
+    keyMetadata: SecretBytes;
 }
 
 /// A bin's file written, and a merged one's metrics.
@@ -125,7 +125,7 @@ struct BinWritten {
     /// Its envelope when it was sealed (ADR-0126 §4), its own data key's: empty in the clear.
     seal: Vector<u8>;
     /// Its `key_metadata` when it was written encrypted for the table's engine (ADR-0169): empty when plain.
-    keyMetadata: Vector<u8>;
+    keyMetadata: SecretBytes;
 }
 
 // ---- The plan ----
@@ -197,7 +197,7 @@ struct PendingInput {
     footer: PlainReader?;
     /// An encrypted file's `key_metadata` (ADR-0169), empty for a plain file: then `tail` is the whole file, and
     /// `decrypted` its plain file's footer once read.
-    keyMetadata: Vector<u8>;
+    keyMetadata: SecretBytes;
     decrypted: ParquetFooter?;
 }
 
@@ -285,7 +285,17 @@ fn planCompaction(
         }
         // A manifest its engine encrypted is opened with the key its list entry holds (ADR-0169).
         let keyMetadata = keyMetadataIn(borrow list.records[i]);
-        match (readableAvro(readKeyedAvro(store, hidden.view(), path, borrow sealing, keyMetadata))?) {
+        match (keyMetadata) {
+            Some(k) => {
+                if (keyLengthNotRead(k)?) {
+                    writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", ENGINE_KEY_LENGTH, nowMs)?;
+                    return Ok(null);
+                }
+            }
+            null => {}
+        }
+        let stated = jsonMemberI64(borrow list.records[i], "manifest_length");
+        match (readableAvro(readKeyedAvro(store, hidden.view(), path, borrow sealing, keyMetadata, stated))?) {
             Some(f) => { manifests.push(f)?; }
             null => {
                 writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", failed, nowMs)?;
@@ -300,7 +310,7 @@ fn planCompaction(
     var engineKeyLength: usize = 0;
     if (holdsKeyMetadata(borrow list, manifests.view())) {
         let length = engineKeyLengthOf(borrow m) ?? 0;
-        if (length == 0 || !(keyLengthWritten(length)?)) {
+        if (length == 0 || !keyLengthWritten(length)) {
             writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", ENGINE_KEY_LENGTH, nowMs)?;
             return Ok(null);
         }
@@ -425,11 +435,11 @@ fn planCompaction(
             if (!opensSealed && metadataFind(info.metadata.view(), SSE_FIELD.bytes()).isSome()) { continue; }
             // A file its engine encrypted (ADR-0169): read whole, as its footer is sealed with its pages, and so only
             // up to ENCRYPTED_INPUT_MAX_BYTES.
-            let fileKeyMetadata = copyBytes(keyMetadataIn(file) ?? "".bytes())?;
-            if (fileKeyMetadata.length > 0 && fileSize > ENCRYPTED_INPUT_MAX_BYTES) { continue; }
+            let fileKeyMetadata = secretBytesOf(keyMetadataIn(file) ?? "".bytes())?;
+            if (!fileKeyMetadata.isEmpty() && fileSize > ENCRYPTED_INPUT_MAX_BYTES) { continue; }
             // Its last 8 bytes only (the M20 exit review): the footer's length, then the footer, as before. A sealed
             // file is opened with the server's keys; one under a key not held here is left as it is.
-            let from = if (fileKeyMetadata.length > 0) 0 else fileSize - 8;
+            let from = if (!fileKeyMetadata.isEmpty()) 0 else fileSize - 8;
             let tail = match (preparePlain(store, bucket, name, from, fileSize, borrow sealing)) {
                 Ok(Some(r)) => r,
                 _ => { continue; }
@@ -507,7 +517,7 @@ fn finishPlan(d: borrow mut CompactionDraft) -> Result<void, TablesError> {
     var inputs = Vector<CompactionInput>.create();
     for (i in 0..d.pending.length) {
         let c = borrow mut d.pending[i];
-        let footer = if (c.keyMetadata.length > 0) {
+        let footer = if (!c.keyMetadata.isEmpty()) {
             replace(mut c.decrypted, null) ?? { continue; }
         } else {
             if (c.footerLength == 0) { continue; }
@@ -555,7 +565,7 @@ fn finishPlan(d: borrow mut CompactionDraft) -> Result<void, TablesError> {
             partitionKey: copyBytes(c.partitionKey.view())?,
             group: group,
             firstRowId: c.firstRowId,
-            keyMetadata: copyBytes(c.keyMetadata.view())?,
+            keyMetadata: secretBytesOf(c.keyMetadata.view())?,
         })?;
     }
     d.plan.bins = binsOf(inputs, d.target, d.plan.deletes.view(), d.plan.formatVersion >= 3)?;
@@ -566,7 +576,7 @@ fn finishPlan(d: borrow mut CompactionDraft) -> Result<void, TablesError> {
 fn readFooterLengths(d: borrow mut CompactionDraft) -> Result<void, AllocError> {
     for (i in 0..d.pending.length) {
         let c = borrow mut d.pending[i];
-        if (c.keyMetadata.length > 0) {
+        if (!c.keyMetadata.isEmpty()) {
             // An encrypted file, read whole and decrypted (ADR-0169): its plain file's footer, when its pages all read
             // here (it is only merged, never joined).
             let bytes = readPlainPrepared(mut c.tail)? ?? { continue; };
@@ -596,7 +606,7 @@ fn pinFooters(store: borrow mut ObjectStore, d: borrow mut CompactionDraft) {
     let sealing = tableKeys.keys();
     for (i in 0..d.pending.length) {
         let c = borrow mut d.pending[i];
-        if (c.keyMetadata.length > 0) { continue; } // its footer read already, from the whole file
+        if (!c.keyMetadata.isEmpty()) { continue; } // its footer read already, from the whole file
         if (c.footerLength == 0 || c.footerLength + 8 > c.size) {
             c.footerLength = 0;
             continue;
@@ -966,12 +976,12 @@ struct BinCopy {
     /// A table its engine encrypts (ADR-0169): each encrypted input's `key_metadata` (empty for a plain one), its whole
     /// file's reader (`wholeAt`, NO_READER for a plain one) and size; and the key the merged file is written under,
     /// with its key metadata. No key: the file is written plain.
-    inputKeys: Vector<Vector<u8>>;
+    inputKeys: Vector<SecretBytes>;
     wholeReaders: Vector<PlainReader>;
     wholeAt: Vector<usize>;
     inputSizes: Vector<u64>;
     sealKey: FileKey?;
-    keyMetadata: Vector<u8>;
+    keyMetadata: SecretBytes;
 }
 
 /// A delete file applied by a merge: its content, its data sequence number, and an equality delete's field ids with
@@ -1039,11 +1049,11 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
     let writer = sealedWriter(store.newWriter()?, plan.encryption.asBorrow(), borrow sealing)? ?? { return Ok(null); };
     // A table its engine encrypts: the merged file under a new key of its length (ADR-0169); never joined.
     var sealKey: FileKey? = null;
-    var sealKeyMetadata = Vector<u8>.create();
+    var sealKeyMetadata = noSecretBytes();
     if (plan.engineKeyLength > 0) {
         if (!bin.merge) { return Ok(null); }
         let k = newFileKey(plan.engineKeyLength)? ?? { return Ok(null); };
-        sealKeyMetadata = keyMetadataOf(k.key.view(), k.aadPrefix.view())?;
+        sealKeyMetadata = SecretBytes { bytes: keyMetadataOf(k.key.view(), k.aadPrefix.view())? };
         sealKey = Some(k);
     }
     var readers = Vector<PlainReader>.create();
@@ -1052,7 +1062,7 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
         // Each input's row groups, a reader each: their pages are decoded one row group at a time (ADR-0114 §1).
         var footers = Vector<ParquetFooter>.create();
         var pieces = Vector<MergePiece>.create();
-        var inputKeys = Vector<Vector<u8>>.create();
+        var inputKeys = Vector<SecretBytes>.create();
         var wholeReaders = Vector<PlainReader>.create();
         var wholeAt = Vector<usize>.create();
         var inputSizes = Vector<u64>.create();
@@ -1060,8 +1070,8 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
             let footer = borrow bin.inputs[i].footer;
             let groups = structItems(borrow footer.meta, PQ_FILE_ROW_GROUPS) ?? { return Ok(null); };
             let key = catalogText(bin.inputs[i].key.view());
-            let encrypted = bin.inputs[i].keyMetadata.length > 0;
-            inputKeys.push(copyBytes(bin.inputs[i].keyMetadata.view())?)?;
+            let encrypted = !bin.inputs[i].keyMetadata.isEmpty();
+            inputKeys.push(secretBytesOf(bin.inputs[i].keyMetadata.view())?)?;
             inputSizes.push(bin.inputs[i].size)?;
             if (encrypted) {
                 // Its whole file: its row groups are its plain file's, once decrypted (ADR-0169).
@@ -1207,12 +1217,12 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
         inputSequences: Vector<i64>.create(),
         lineage: false,
         inputFirstRowIds: Vector<i64>.create(),
-        inputKeys: Vector<Vector<u8>>.create(),
+        inputKeys: Vector<SecretBytes>.create(),
         wholeReaders: Vector<PlainReader>.create(),
         wholeAt: Vector<usize>.create(),
         inputSizes: Vector<u64>.create(),
         sealKey: null,
-        keyMetadata: Vector<u8>.create(),
+        keyMetadata: noSecretBytes(),
     }));
 }
 
@@ -1723,7 +1733,17 @@ fn flushGroup(
             e.bytes = sealed;
             e
         }
-        null => encodeRowGroupAt(*written, leaves, columns.view(), rows, codec, level)? ?? { return Ok(false); },
+        null => {
+            var e = encodeRowGroupAt(*written, leaves, columns.view(), rows, codec, level)? ?? { return Ok(false); };
+            // Its ordinal stored, as parquet-java's writer stores every group's (and a sealed group's must be).
+            match (borrow mut e.group) {
+                ThriftValue.Struct(fields) => {
+                    setThriftInt(fields, PQ_GROUP_ORDINAL, THRIFT_I16, truncate<i64>(groups.length))?;
+                }
+                _ => { return Ok(false); }
+            }
+            e
+        }
     };
     if (writer.write(encoded.bytes.view()).isErr()) { return Ok(false); }
     *written += encoded.bytes.length as u64;
@@ -1776,7 +1796,7 @@ fn putBin(
         path: path,
         length: obj.size,
         metrics: null,
-        keyMetadata: Vector<u8>.create(),
+        keyMetadata: noSecretBytes(),
     }));
 }
 
@@ -2244,7 +2264,7 @@ fn commitWritten(
                 if (jsonMember(borrow file, name).isSome()) { jsonSet(mut file, name, Json.Null)?; }
             }
             // A file written encrypted for the table's engine: its key (ADR-0169).
-            if (outputs[o].keyMetadata.length > 0) {
+            if (!outputs[o].keyMetadata.isEmpty()) {
                 jsonSet(mut file, "key_metadata", Json.Text(copyBytes(outputs[o].keyMetadata.view())?))?;
             }
             jsonSet(mut entry, "data_file", file)?;
@@ -2269,7 +2289,7 @@ fn commitWritten(
         var addedKey = copyBytes(dir.view())?;
         if (!newUuid(mut addedKey)?) { return Ok(false); }
         addedKey.extend("-m-compaction.avro".bytes())?;
-        var addedKeyMetadata = Vector<u8>.create();
+        var addedKeyMetadata = noSecretBytes();
         var addedStored: u64 = 0;
         let addedPath = putManifestFile(
             store,
@@ -2400,7 +2420,7 @@ fn commitWritten(
         var addedKey = copyBytes(dir.view())?;
         if (!newUuid(mut addedKey)?) { return Ok(false); }
         addedKey.extend("-m-compaction-deletes.avro".bytes())?;
-        var addedKeyMetadata = Vector<u8>.create();
+        var addedKeyMetadata = noSecretBytes();
         var addedStored: u64 = 0;
         let addedPath = putManifestFile(
             store,
@@ -2532,7 +2552,7 @@ fn commitWritten(
         var key = copyBytes(dir.view())?;
         if (!newUuid(mut key)?) { return Ok(false); }
         key.extend("-m-rewritten.avro".bytes())?;
-        var manifestKeyMetadata = Vector<u8>.create();
+        var manifestKeyMetadata = noSecretBytes();
         var manifestStored: u64 = 0;
         let path = putManifestFile(
             store,
@@ -2908,7 +2928,7 @@ async fn copiedBin(
                 Ok(Some(o)) => {
                     let metrics = copy.metrics;
                     let seal = replace(mut copy.writer.field, Vector<u8>.create());
-                    let keyMetadata = replace(mut copy.keyMetadata, Vector<u8>.create());
+                    let keyMetadata = replace(mut copy.keyMetadata, noSecretBytes());
                     return Ok(Some(BinWritten { obj: o, metrics: metrics, seal: seal, keyMetadata: keyMetadata }));
                 }
                 _ => {}
