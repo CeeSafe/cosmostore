@@ -50,6 +50,5 @@ findings, 8 minor ones and 7 nits, and checked these as fine:
   `health.py.bak-pre-review`. systemd shows the 5-minute limit and the summary's restart every 15 minutes. A run by
   hand gave all six checks `ok` on each box, exit 0.
 
-**For the owner:**
-- I1's second route.
-- Then ADR-0163's acceptance.
+**Accepted** (4 Dec 2026, the owner: "I accept ADR-0163"), with I1 kept: no second route was chosen, so the missing
+Monday summary is the sign that the alerts broke.

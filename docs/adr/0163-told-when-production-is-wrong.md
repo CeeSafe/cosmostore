@@ -1,6 +1,7 @@
 # ADR-0163: being told when production is wrong (M49)
 
-**Status:** proposed, 3 Dec 2026; the owner named the address to mail, and its defaults stand as proposed (the owner
+**Status:** accepted, 4 Dec 2026 (the owner: "I accept ADR-0163"), with the M49 exit review's I1 kept (no second
+route for the mail). Proposed 3 Dec 2026; the owner named the address to mail, and its defaults stand as proposed (the owner
 changed none). The address is kept in the boxes' `health.conf` only, not in this public repository. M49 is ADR-0162's
 item A, by mail only, ready for NATS later (the owner: "A with
 mail only, ready for NATS later. Our mailserver has transactional email feature so send mail transactionally.").

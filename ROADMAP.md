@@ -7897,3 +7897,27 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   switch) is the owner's choice. Until then, no weekly mail by Monday noon is the sign.
 - **The checks:** 618 tests; the smokes; `health_test.sh` 31; `backup_test.sh` 18.
 - **For the owner:** `v0.3.1` and the new `health.py` and units on the boxes; I1; then ADR-0163's acceptance.
+
+### 4 Dec 2026: both boxes run v0.3.1 (M49's review fixes)
+
+- **The owner:** "Go ahead Deploy v0.3.1 to both boxes".
+- **`v0.3.1`** (`463f4e6`) published after its CI gate and the Linux smokes.
+- **hanan and binfadel** (08:15Z): healthy at once, opened in 2.9 s and 0.3 s, invoice HEAD and GET 200 (200 and 50
+  on each box).
+- **The reviewed `health.py` and its four units** installed on both (the old script kept as
+  `health.py.bak-pre-review`): the 5-minute limit and the summary's retry loaded; a run by hand gave all six checks ok.
+- **Backups of the compose files:** `docker-compose.yml.bak-<date>-cosmostore-0.3.0`.
+
+### 4 Dec 2026: M49 closed (ADR-0163 accepted)
+
+- **The owner:** "Commit cee-proxy PORTING_PLAN. I accept ADR-0163."
+- **Delivered:**
+  - the stats report `journalFailed`, `backupDir` and `lastBackup`, null when they cannot be told;
+  - `deploy/health.py` and its timers: six checks every 15 minutes on each box, a mail on each change through the
+    mail server's transactional API, reminders every 24 h, a weekly summary on Mondays;
+  - each result a JSON line under `cosmostore.<box>.health.<check>`, for a NATS publisher later;
+  - the exit review's 4 important and 8 minor findings: 3 important and all minor fixed; I1 kept.
+- **Production:** both boxes run `v0.3.1` with the checks on; a drill's six mails were delivered.
+- **Kept:** I1, every mail going through hanan's mail server. No second route was chosen; the missing Monday summary
+  is the sign (the runbook's Alerts).
+- **Next:** the owner's choice of M50.
