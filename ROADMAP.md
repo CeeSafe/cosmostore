@@ -7969,3 +7969,25 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the S3, backup and stop smokes;
   - `iceberg_java_check.sh`: 84 checks, and 87 with `ENCRYPTED=1`.
 - **Next:** slice 5, the exit review, its fixes and `v0.4.0`.
+
+### 4 Dec 2026: M50 slice 5: the exit review's fixes; version 0.4.0 (ADR-0165)
+
+- **The review** (`docs/m50-exit-review.md`): no important findings, 4 minor and 3 nits.
+- **Fixed:**
+  - `add-spec` and `add-sort-order` check each field's sources against the current schema, and a field with both
+    `source-id` and `source-ids` is refused;
+  - the Java check asserts that compaction ran, for the vectors and for the branch;
+  - a v3 table's rewrites start from a partition that turns each run;
+  - a new vector is counted at its blob's size;
+  - the bitmap's offsets are tested.
+- **Found by the checks:** a commit from older metadata on another ref was refused with 400. A stale sequence number
+  or first row id is now a conflict (409), which Iceberg's clients retry. ADR-0122 had said so of a stale first row
+  id, but the commit answered every refusal with 400.
+- **The checks:**
+  - 628 tests;
+  - the S3, backup and stop smokes;
+  - `iceberg_java_check.sh`: 86 checks three times, and 89 with `ENCRYPTED=1`.
+- **For the owner:**
+  - `v0.4.0` is tagged once CI is green. Deploying it is the owner's call: the boxes hold no tables, and from the
+    cutover deploys go through the deploy repo.
+  - Then ADR-0165's acceptance.

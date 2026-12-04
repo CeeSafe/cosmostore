@@ -447,6 +447,11 @@ fn sourcesKnown(j: borrow Json, columns: Slice<i64>, v3: bool) -> bool {
             match (fs) {
                 Json.Array(items) => {
                     for (i in 0..items.length) {
+                        // One way or the other, not both (the M50 exit review's 1); `source-ids` only in v3.
+                        if (jsonMember(borrow items[i], "source-ids").isSome() &&
+                            (!v3 || jsonMember(borrow items[i], "source-id").isSome())) {
+                            return false;
+                        }
                         match (jsonMemberI64(borrow items[i], "source-id")) {
                             Some(s) => {
                                 if (!holdsId(columns, s)) { return false; }
@@ -472,13 +477,13 @@ fn sourcesKnown(j: borrow Json, columns: Slice<i64>, v3: bool) -> bool {
     return true;
 }
 
-/// Whether a spec's or order's field names its sources by `source-ids` (a multi-argument transform's, v3 only).
-fn hasMultiArgumentField(j: borrow Json) -> bool {
-    let items = memberItems(j, "fields") ?? { return false; };
-    for (i in 0..items.length) {
-        if (jsonMember(borrow items[i], "source-ids").isSome()) { return true; }
+/// The column ids of a table's current schema; null when it has none that reads.
+fn currentColumns(m: borrow Json) -> Result<Vector<i64>?, AllocError> {
+    let current = jsonMemberI64(m, "current-schema-id") ?? { return Ok(null); };
+    for (schema in (memberItems(m, "schemas") ?? { return Ok(null); }).view()) {
+        if (jsonMemberI64(schema, "schema-id") == Some(current)) { return schemaColumns(schema); }
     }
-    return false;
+    return Ok(null);
 }
 
 /// A new spec's field ids: each given one at least 1000 and unique, a missing one assigned after the highest, as
@@ -757,8 +762,10 @@ fn applyUpdates(m: borrow mut Json, updates: borrow Json, warehouse: Slice<u8>) 
             };
             let id = jsonMemberI64(borrow spec, "spec-id") ?? -1;
             if (id < 0 || hasId(m, "partition-specs", "spec-id", id)) { return Ok(Some(CommitRefusal.Update)); }
-            // A multi-argument transform's field only in a v3 table (ADR-0165 §2).
-            if (hasMultiArgumentField(borrow spec) && (jsonMemberI64(m, "format-version") ?? 1) < 3) {
+            // Its sources the current schema's columns, a multi-argument transform's only in a v3 table (ADR-0165
+            // §2, the M50 exit review's 1).
+            let columns = currentColumns(m)? ?? { return Ok(Some(CommitRefusal.Update)); };
+            if (!sourcesKnown(borrow spec, columns.view(), (jsonMemberI64(m, "format-version") ?? 1) >= 3)) {
                 return Ok(Some(CommitRefusal.Update));
             }
             let last = highestPartitionFieldId(borrow spec, jsonMemberI64(m, "last-partition-id") ?? 999);
@@ -777,7 +784,8 @@ fn applyUpdates(m: borrow mut Json, updates: borrow Json, warehouse: Slice<u8>) 
             };
             let id = jsonMemberI64(borrow order, "order-id") ?? -1;
             if (id < 0 || hasId(m, "sort-orders", "order-id", id)) { return Ok(Some(CommitRefusal.Update)); }
-            if (hasMultiArgumentField(borrow order) && (jsonMemberI64(m, "format-version") ?? 1) < 3) {
+            let columns = currentColumns(m)? ?? { return Ok(Some(CommitRefusal.Update)); };
+            if (!sourcesKnown(borrow order, columns.view(), (jsonMemberI64(m, "format-version") ?? 1) >= 3)) {
                 return Ok(Some(CommitRefusal.Update));
             }
             appendTo(m, "sort-orders", order)?;
@@ -805,7 +813,10 @@ fn applyUpdates(m: borrow mut Json, updates: borrow Json, warehouse: Slice<u8>) 
             let hasParent = jsonMemberI64(borrow snapshot, "parent-snapshot-id").isSome();
             match (sequence) {
                 Some(s) => {
-                    if (s <= lastSequence && hasParent) { return Ok(Some(CommitRefusal.Update)); }
+                    // One at or below the table's last was made from older metadata (another ref's commit came
+                    // first, compaction's on `main` for one on a branch): a conflict, retried on the new, as a stale
+                    // `first-row-id` is (the M50 check of lineage on branches).
+                    if (s <= lastSequence && hasParent) { return Ok(Some(CommitRefusal.Requirement)); }
                     jsonSet(m, "last-sequence-number", jsonInteger(s)?)?;
                 }
                 null => {}
@@ -1670,7 +1681,14 @@ fn icebergCommit(
     let previousStamp = jsonMemberI64(borrow m, "last-updated-ms") ?? 0;
     let warehouse = warehouseOf(bucket, id.view())?;
     match (applyUpdates(mut m, borrow updates, warehouse.view())?) {
-        Some(_) => { return badRequest("An update is not valid here, or not one this catalog applies."); }
+        // A snapshot made from older metadata (a stale sequence number or first row id): a conflict, which Iceberg's
+        // clients retry on the new metadata (ADR-0122 §2; before the M50 check of lineage on branches, a 400).
+        Some(CommitRefusal.Requirement) => {
+            return icebergError(409, "CommitFailedException", "The commit was made from older metadata.");
+        }
+        Some(CommitRefusal.Update) => {
+            return badRequest("An update is not valid here, or not one this catalog applies.");
+        }
         null => {}
     }
     let key = catalogKey(CATALOG_TABLES, ns, name)?;

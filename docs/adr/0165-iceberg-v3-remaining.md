@@ -177,7 +177,9 @@
     - every data file then has one delete at most, and the snapshot counts `added-dvs` 1.
   - **Branches:**
     - `main` and branch `b` are appended to in turns;
-    - their rows are read by ref, and no two data files' row ids overlap;
+    - their rows are read by ref, and no two data files' row ids overlap: each file's first row id and rows, from
+      which a reader gives each row its `_row_id`. The rows' `_row_id`s are not read by Java here, as compaction's
+      merged file's are in the v3 table's check;
     - after `main`'s compaction, `b` reads as before.
     - **Not checked:** a replica's ids on a branch. Replication copies `next-row-id` with the metadata, and the
       existing replication checks read a replica's rows.

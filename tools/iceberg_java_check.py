@@ -274,7 +274,13 @@ check("still v3", after.get("format"), "3")
 check("a replace", after.get("operation"), "replace")
 check("its first row id the table's next before", after.get("first-row-id"), str(next_before))
 check("the next row id advanced", int(after["next-row-id"]) > next_before, True)
-# Lineage on branches after main's compaction: b reads as before, main's rows the same.
+# Lineage on branches after main's compaction: b reads as before, main's rows the same. main's compaction is waited
+# for, so that the check is not of a table left as it was (the M50 exit review's 3).
+end = time.time() + 4 * day
+while time.time() < end and catalog.load_table("javans.branched").current_snapshot().summary.operation.value != "replace":
+    time.sleep(0.5)
+check("branched's main compacted", catalog.load_table("javans.branched").current_snapshot().summary.operation.value,
+      "replace")
 after_ids, after_files = refs("branches-read")
 check("after compaction, main's rows the same", sorted(after_ids["main"]), sorted(branch_ids["main"]))
 check("after compaction, branch b's rows the same", sorted(after_ids["b"]), sorted(branch_ids["b"]))
@@ -312,6 +318,8 @@ def dv_state():
 end = time.time() + 4 * day
 while time.time() < end and any(c == 1 and "PARQUET" in f for c, f in dv_state()):
     time.sleep(0.5)
+check("compaction ran: no Parquet position delete file left",
+      [k for k in dv_state() if k[0] == 1 and "PARQUET" in k[1]], [])
 merged_dv, _, merged_ids = java("dvmerge-read")
 check("after: Java reads the same rows", sorted(merged_ids), want_ids)
 check("after: one vector, no position delete file", (merged_dv.get("vectors"), merged_dv.get("parquet-deletes")),
