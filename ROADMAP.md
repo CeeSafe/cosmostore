@@ -8031,3 +8031,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - Iceberg Java's builder commits keys through the REST catalog in CI;
   - version 0.5.0.
 - **For the owner:** go with these defaults, or change them.
+
+### 4 Dec 2026: both boxes run v0.4.0, deployed through the owner's deployment repository
+
+- **The owner:** "Go ahead", then "Deploy both now", to the session that runs the deployment repository.
+- **The image:** `ghcr.io/ceesafe/cosmostore:0.4.0@sha256:ee83e876…`, handed over by digest from its release run.
+- **binfadel** (13:37:50Z) and **hanan** (13:38:05Z):
+  - healthy in 6 s, opened in 0.27 s and 2.8 s;
+  - `cosmostore version` 0.4.0;
+  - a public invoice's HEAD and GET 200;
+  - all six health checks ok;
+  - no storage errors in zatca's log.
+- **Rollback:** 0.3.1's digest, `sha256:f595fc42…`, through the deployment repository.
