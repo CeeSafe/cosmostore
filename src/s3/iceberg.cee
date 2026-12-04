@@ -807,6 +807,19 @@ fn applyUpdates(m: borrow mut Json, updates: borrow Json, warehouse: Slice<u8>) 
             if (hasId(m, "snapshots", "snapshot-id", id) || jsonMemberText(borrow snapshot, "manifest-list").isNull()) {
                 return Ok(Some(CommitRefusal.Update));
             }
+            // A snapshot's `key-id` names one of the table's encryption keys (v3, ADR-0167 §1).
+            match (jsonMember(borrow snapshot, "key-id")) {
+                Some(k) => {
+                    match (k) {
+                        Json.Text(t) => {
+                            if (!hasEncryptionKey(m, t.view())) { return Ok(Some(CommitRefusal.Update)); }
+                        }
+                        Json.Null => {}
+                        _ => { return Ok(Some(CommitRefusal.Update)); }
+                    }
+                }
+                null => {}
+            }
             let sequence = jsonMemberI64(borrow snapshot, "sequence-number");
             let lastSequence = jsonMemberI64(m, "last-sequence-number") ?? 0;
             // A parent given as `null` is none.
@@ -951,6 +964,22 @@ fn applyUpdates(m: borrow mut Json, updates: borrow Json, warehouse: Slice<u8>) 
                 Some(p) => { jsonRemoveAll(p, mut removals); }
                 null => {}
             }
+        } else if (action == "add-encryption-key".bytes()) {
+            // Iceberg's own encryption (v3, ADR-0167 §1): a key with its id, its wrapped metadata, and the key that
+            // wraps it, when one does.
+            if ((jsonMemberI64(m, "format-version") ?? 1) < 3) { return Ok(Some(CommitRefusal.Update)); }
+            let key = match (jsonMember(u, "encryption-key")) {
+                Some(k) => cloneJson(k)?,
+                null => { return Ok(Some(CommitRefusal.Update)); }
+            };
+            if (!(encryptionKeyValid(m, borrow key)?)) { return Ok(Some(CommitRefusal.Update)); }
+            appendTo(m, "encryption-keys", key)?;
+        } else if (action == "remove-encryption-key".bytes()) {
+            let keyId = copyBytes(jsonMemberText(u, "key-id") ?? { return Ok(Some(CommitRefusal.Update)); })?;
+            if (!hasEncryptionKey(m, keyId.view()) || encryptionKeyInUse(m, keyId.view())) {
+                return Ok(Some(CommitRefusal.Update));
+            }
+            removeEncryptionKey(m, keyId.view());
         } else {
             return Ok(Some(CommitRefusal.Update)); // statistics, removing schemas or specs, and the rest: not done
         }
@@ -1892,4 +1921,102 @@ fn createdAsV3(request: borrow Json) -> bool {
     let properties = presentMember(request, "properties") ?? { return false; };
     let v = jsonMemberText(properties, "format-version") ?? { return false; };
     return parseDecimal(v) == Some(3);
+}
+
+/// Whether the table's `encryption-keys` hold one of id `keyId` (ADR-0167 §1).
+fn hasEncryptionKey(m: borrow Json, keyId: Slice<u8>) -> bool {
+    let keys = memberItems(m, "encryption-keys") ?? { return false; };
+    for (k in 0..keys.length) {
+        if (jsonMemberText(borrow keys[k], "key-id") == Some(keyId)) { return true; }
+    }
+    return false;
+}
+
+/// Whether a key may be added (ADR-0167 §1): an object whose `key-id` is a non-empty string not already a key's,
+/// whose `encrypted-key-metadata` is base64, whose `encrypted-by-id`, when given, is a key's, and whose
+/// `properties`, when given, map strings to strings.
+fn encryptionKeyValid(m: borrow Json, key: borrow Json) -> Result<bool, AllocError> {
+    match (key) {
+        Json.Object(_) => {}
+        _ => { return Ok(false); }
+    }
+    let keyId = jsonMemberText(key, "key-id") ?? { return Ok(false); };
+    if (keyId.length == 0 || hasEncryptionKey(m, keyId)) { return Ok(false); }
+    let wrapped = jsonMemberText(key, "encrypted-key-metadata") ?? { return Ok(false); };
+    var decoded = Vector<u8>.create();
+    if (wrapped.length == 0 || !(decodeBase64(wrapped, mut decoded)?)) { return Ok(false); }
+    match (jsonMember(key, "encrypted-by-id")) {
+        Some(by) => {
+            match (by) {
+                Json.Text(t) => {
+                    if (!hasEncryptionKey(m, t.view())) { return Ok(false); }
+                }
+                Json.Null => {}
+                _ => { return Ok(false); }
+            }
+        }
+        null => {}
+    }
+    match (jsonMember(key, "properties")) {
+        Some(p) => {
+            match (p) {
+                Json.Object(ms) => {
+                    for (k in 0..ms.length) {
+                        match (borrow ms[k].value) {
+                            Json.Text(_) => {}
+                            _ => { return Ok(false); }
+                        }
+                    }
+                }
+                Json.Null => {}
+                _ => { return Ok(false); }
+            }
+        }
+        null => {}
+    }
+    return Ok(true);
+}
+
+/// Whether a snapshot still kept names key `keyId` as its `key-id`, or another key names it as its `encrypted-by-id`:
+/// then it is not removed, since what it unwraps would not read (ADR-0167 §1).
+fn encryptionKeyInUse(m: borrow Json, keyId: Slice<u8>) -> bool {
+    match (memberItems(m, "snapshots")) {
+        Some(snapshots) => {
+            for (k in 0..snapshots.length) {
+                if (jsonMemberText(borrow snapshots[k], "key-id") == Some(keyId)) { return true; }
+            }
+        }
+        null => {}
+    }
+    match (memberItems(m, "encryption-keys")) {
+        Some(keys) => {
+            for (k in 0..keys.length) {
+                if (jsonMemberText(borrow keys[k], "encrypted-by-id") == Some(keyId)) { return true; }
+            }
+        }
+        null => {}
+    }
+    return false;
+}
+
+/// Key `keyId` taken from the table's `encryption-keys`.
+fn removeEncryptionKey(m: borrow mut Json, keyId: Slice<u8>) {
+    match (jsonMemberMut(m, "encryption-keys")) {
+        Some(keys) => {
+            match (keys) {
+                Json.Array(items) => {
+                    var k: usize = 0;
+                    while (k < items.length) {
+                        if (jsonMemberText(borrow items[k], "key-id") == Some(keyId)) {
+                            let _ = items.remove(k);
+                        } else {
+                            k += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        null => {}
+    }
 }
