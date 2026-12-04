@@ -8092,3 +8092,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **D:** a Glue Data Catalog.
   - **E:** compaction of engine-encrypted tables.
 - **For the owner:** which item is M52.
+
+### 4 Dec 2026: M52 started (the owner's choice, E): ADR-0169 proposed, compacting engine-encrypted tables
+
+- **The owner:** "E."
+- **ADR-0169's defaults:**
+  - cosmostore serves the part of AWS KMS's API that Iceberg's `AwsKeyManagementClient` uses, over its
+    `--kms-key-file` keys;
+  - compaction reads and writes Iceberg Java's encryption: `AGS1` streams, and Parquet AES_GCM_V1 modular encryption;
+  - compaction only, the other jobs as M51 left them;
+  - seven slices;
+  - version 0.6.0.
+- **For the owner:** go with these defaults, or change them.

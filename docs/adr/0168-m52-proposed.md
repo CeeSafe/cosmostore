@@ -1,6 +1,7 @@
 # ADR-0168: M52 proposed
 
-**Status:** proposed, 4 Dec 2026, after M51 was closed (the owner: "Go ahead with M52").
+**Status:** decided, 4 Dec 2026: M52 is E, compaction of engine-encrypted tables (the owner: "E."), designed in
+ADR-0169. Proposed the same day, after M51 was closed (the owner: "Go ahead with M52").
 
 ## Context
 

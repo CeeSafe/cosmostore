@@ -1,0 +1,112 @@
+# ADR-0169: compacting engine-encrypted tables (M52)
+
+**Status:** proposed, 4 Dec 2026. M52 is ADR-0168's item E (the owner: "E.").
+
+## Context
+
+- **What M51 left** (ADR-0167): the catalog keeps a v3 table's own encryption keys, and every maintenance job leaves
+  a table its engine encrypts. Such a table is never compacted, and its small files and deletes grow.
+- **How Iceberg Java 1.10 encrypts a table** (read for this ADR in its jars; the details are slice 1's to pin down):
+  - **The table's key:**
+    - its master key lives in a KMS and is named by the table property `encryption.key-id`;
+    - the engine reaches the KMS through a `KeyManagementClient`. Iceberg's own is `AwsKeyManagementClient`, AWS KMS's
+      `Encrypt`, `Decrypt` and `GenerateDataKey`.
+  - **The key hierarchy** (`StandardEncryptionManager`):
+    - key-encryption keys are wrapped by the KMS and kept in the metadata's `encryption-keys`;
+    - each file's own key is in its `key_metadata` (`StandardKeyMetadata`, an Avro record of the key, an AAD prefix
+      and, for streams, the file's length).
+    - **Manifest lists:** their key metadata is wrapped by a key-encryption key and kept in `encryption-keys` too,
+      with `encrypted-by-id`. The snapshot names it by `key-id`.
+  - **Manifests and manifest lists:** AES-GCM streams (`AGS1`: a header, then blocks each sealed with its own nonce and
+    tag).
+  - **Data and delete files:** Parquet's own modular encryption (`FileEncryptionProperties`, AES_GCM_V1). Its footer
+    is encrypted (`PARE`), each module sealed with an AAD of the file's prefix, the module's kind and its ordinals.
+  - **Its REST catalog does not wire this.** In 1.10 only the Hive catalog builds the encryption manager. An engine on
+    a REST catalog wires it itself: an `EncryptingFileIO` with `StandardEncryptionManager`, its metadata committed
+    through the REST client. The check does exactly that.
+- **What cosmostore has:**
+  - lib/std's `Aes256Gcm` (CeeSafe ADR 0135), and `--kms-key-file` keys for SSE-KMS (ADR-0126);
+  - Parquet's reader and writer (ADR-0112 to ADR-0116), the Avro reader and writer, and compaction.
+  - It has no KMS API. A table's engine and compaction must reach the same master key, and the KMS keys this server
+    holds are the ones it can reach.
+
+## Decision (proposed)
+
+1. **cosmostore serves the part of AWS KMS's API that Iceberg's `AwsKeyManagementClient` uses,** over the keys of
+   `--kms-key-file`.
+   - **The operations:** `Encrypt`, `Decrypt` and `GenerateDataKey`, in KMS's JSON 1.1 protocol (`X-Amz-Target:
+     TrentService.<op>`), signed for service `kms`.
+   - **Who may call:** any key of the server's credentials, as for SSE-KMS (ADR-0126).
+   - **A key's name:** its ARN, as SSE-KMS names it (`arn:aws:kms:<region>:000000000000:key/<name>`), or the bare
+     name.
+   - **A ciphertext blob is cosmostore's own:** a version byte, the key's name, a nonce, and the AES-256-GCM
+     ciphertext and tag, with the encryption context as its AAD. It is opaque to clients, as KMS's is.
+   - **Where:** at the S3 port's root, told apart by `X-Amz-Target`, as one endpoint serves S3, S3 Tables and STS
+     today. An engine sets `kms.endpoint` (or `client.kms.endpoint`) to it.
+2. **Compaction reads an engine-encrypted table whose master key this server holds.**
+   - **Which tables:** the table's `encryption.key-id` names a key of `--kms-key-file`. Any other is left as M51 leaves
+     it, and its status says the key is not held here.
+   - **The key hierarchy:** unwrapped as `StandardEncryptionManager` does; slice 1 pins its formats against Java's own
+     bytes.
+   - **The readers:**
+     - `AGS1` streams, for manifest lists and manifests;
+     - Parquet's AES_GCM_V1 modular encryption, for data and delete files: the footer, the column chunks' metadata,
+       and each page and page header decrypted before the existing readers see them.
+     - AES_GCM_CTR_V1 (pages in CTR) is refused, leaving the table as it is; Iceberg writes AES_GCM_V1.
+3. **Compaction writes what it adds encrypted, as the engine would.**
+   - **Each merged data file:** Parquet AES_GCM_V1 with a new data key and AAD prefix from the KMS key. Its
+     `key_metadata` is a `StandardKeyMetadata`.
+   - **The new manifests and manifest list:** `AGS1` streams under new keys.
+   - **The commit:** the list's key metadata wrapped and kept in `encryption-keys`, and the snapshot's `key-id`
+     naming it, as Java's own commits do.
+   - **Nothing it writes is in the clear.** A step that cannot encrypt leaves the table as it is.
+4. **Scope:**
+   - **This milestone:** compaction only.
+   - **Unchanged:** snapshot management, unreferenced file removal and replication still leave an engine-encrypted
+     table. They could read it now, but each is its own change.
+   - **Not taken:** equality deletes in an encrypted table leave its partition as it is.
+5. **The checks:**
+   - **Unit tests:**
+     - the KMS operations, round trip and refusals;
+     - `AGS1` and Parquet modular encryption against Java's own bytes as fixtures, read and written.
+   - **Iceberg Java** (`iceberg_java_check.sh`, in CI):
+     - an engine wired as above, its `AwsKeyManagementClient` pointed at this server's KMS;
+     - it makes an encrypted v3 table and appends small files, with a deletion vector;
+     - compaction here merges them;
+     - Java reads the same rows back, with their `_row_id`s;
+     - every file compaction wrote is encrypted: no Parquet `PAR1` footer and no plain Avro, and none reads without
+       the key.
+6. **The release:** version 0.6.0. The boxes hold no tables, so its deploy is the owner's call.
+
+## Slices
+
+1. Java's formats pinned:
+   - `StandardKeyMetadata`, the key hierarchy, `AGS1`, and a Parquet AES_GCM_V1 file;
+   - fixtures made by Iceberg Java;
+   - readers for `AGS1` and `StandardKeyMetadata`.
+2. The KMS API (§1), with its tests and the AWS SDK's own client in a smoke.
+3. Parquet modular encryption read (§2), against Java's fixture.
+4. Compaction of an encrypted table, read side: the hierarchy unwrapped, manifests and files read, and the plan made.
+5. The write side (§3): Parquet AES_GCM_V1 and `AGS1` written, the keys and the commit.
+6. The Iceberg Java check (§5).
+7. The exit review, its fixes, and `v0.6.0`.
+
+## For the owner to decide
+
+- **Go with these defaults,** or change any of them:
+  - cosmostore as the KMS, over its own `--kms-key-file` keys;
+  - AES_GCM_V1 only;
+  - compaction only, the other jobs as M51 left them;
+  - version 0.6.0.
+- **It is larger than recent milestones,** seven slices. Two new codecs (`AGS1`, Parquet's modular encryption) and a
+  KMS API are new surface. The KMS's key material is the same file SSE-KMS already uses.
+
+## Consequences
+
+- **An engine-encrypted table is compacted here,** when its engine uses this server's KMS: its files stay encrypted,
+  and the engine reads them.
+- **cosmostore gains a small KMS endpoint,** which any engine can use with Iceberg's own AWS client.
+- **Not done:**
+  - the other maintenance jobs on such tables;
+  - AES_GCM_CTR_V1;
+  - a KMS other than this server's.
