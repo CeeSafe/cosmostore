@@ -7991,3 +7991,20 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - `v0.4.0` is tagged once CI is green. Deploying it is the owner's call: the boxes hold no tables, and from the
     cutover deploys go through the deploy repo.
   - Then ADR-0165's acceptance.
+
+### 4 Dec 2026: M50 closed (ADR-0165 accepted)
+
+- **The owner:** "Yes, I accept ADR-0165 and close M50".
+- **Delivered:**
+  - **Deletion vectors written:** in a v3 table, compaction replaces position delete files with deletion vectors,
+    one for each data file it leaves, in a Puffin file. A file's vector is applied alone, as v3's readers do, in the
+    rewrite and in a bin's merge.
+  - **Multi-argument transforms:** their `source-ids` are taken in v3 tables' specs and sort orders, and every
+    field's sources are checked on create and on update.
+  - **Lineage on branches:** proved by Iceberg Java's check.
+  - **A stale snapshot** (its sequence number or first row id) is now a 409 conflict, which clients retry.
+  - **The checks:** in CI, Iceberg Java's check, and writers whose bytes are compared with Java's own.
+- **Release:** `v0.4.0` (`4b77a05`). The boxes run 0.3.1 through the owner's deployment repository, and 0.4.0 goes
+  there only by the owner's choice.
+- **Still not done:** v3's `encryption-keys`.
+- **Next:** the owner's choice of M51.

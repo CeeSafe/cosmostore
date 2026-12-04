@@ -1,6 +1,8 @@
 # ADR-0165: Iceberg v3's remaining parts (M50)
 
-**Status:** proposed, 4 Dec 2026. M50 is ADR-0164's item D (the owner: "D.").
+**Status:** accepted, 4 Dec 2026 (the owner: "Yes, I accept ADR-0165 and close M50"), as built below and after the
+M50 exit review (`docs/m50-exit-review.md`). Proposed the same day; its defaults taken by the owner ("Go ahead with
+these defaults."). M50 is ADR-0164's item D (the owner: "D.").
 
 ## Context
 
