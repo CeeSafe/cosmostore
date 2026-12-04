@@ -340,3 +340,294 @@ fn decryptChunk(
     setThriftInt(chunk, PQ_CHUNK_FILE_OFFSET, THRIFT_I64, truncate<i64>(chunkStart))?;
     return Ok(true);
 }
+
+// ---- Writing (ADR-0169 slice 4) ----
+//
+// As parquet-java writes for Iceberg (`FileEncryptionProperties.builder(key).withAADPrefix(prefix)
+// .withoutAADPrefixStorage()`): AES_GCM_V1, the footer encrypted, every column under the footer's key, the AAD prefix
+// not stored (the reader has it from the file's `key_metadata`) and `supply_aad_prefix` set, an 8-byte
+// `aad_file_unique` of the system's random source. Each page header and page is a module as the reader above takes
+// it; each chunk's `crypto_metadata` is ENCRYPTION_WITH_FOOTER_KEY.
+
+/// The length of `aad_file_unique`, as parquet-java makes it.
+const PQ_AAD_FILE_UNIQUE: usize = 8;
+
+/// What a file is sealed with: its key's cipher, and its AAD (the key's prefix, then the file's unique part).
+struct ParquetSealer {
+    cipher: FileCipher;
+    unique: Vector<u8>;
+    fileAad: Vector<u8>;
+}
+
+/// A sealer for a new file under `key`; null when the key is of a length not written here or the random source
+/// fails.
+fn parquetSealer(key: borrow FileKey) -> Result<ParquetSealer?, AllocError> {
+    let cipher = fileCipher(key) ?? { return Ok(null); };
+    var unique = Vector<u8>.create();
+    unique.resize(PQ_AAD_FILE_UNIQUE, 0)?;
+    if (Random.fill(mut unique.viewMut()[..]).isErr()) { return Ok(null); }
+    var fileAad = Vector<u8>.create();
+    fileAad.extend(key.aadPrefix.view())?;
+    fileAad.extend(unique.view())?;
+    return Ok(Some(ParquetSealer { cipher: cipher, unique: unique, fileAad: fileAad }));
+}
+
+/// `plain` sealed as a module onto `out`: its length, a nonce from the system's random source, the ciphertext and
+/// the tag. False when the random source fails.
+fn sealModule(
+    cipher: borrow FileCipher,
+    plain: Slice<u8>,
+    aad: Slice<u8>,
+    out: borrow mut Vector<u8>,
+) -> Result<bool, AllocError> {
+    let length = checkedTruncate<u32>(plain.length + GCM_NONCE + GCM_TAG) ?? { return Ok(false); };
+    var nonce = [0u8; 12];
+    if (Random.fill(mut nonce[..]).isErr()) { return Ok(false); }
+    out.pushLE(length)?;
+    out.extend(nonce[..])?;
+    let start = out.length;
+    out.extend(plain)?;
+    let tag = cipher.seal(nonce, aad, mut out.viewMut()[start..]);
+    out.extend(tag[..])?;
+    return Ok(true);
+}
+
+/// Sets a field, adding it in id order if the struct does not have it.
+fn setThriftValue(fields: borrow mut Vector<ThriftField>, id: i16, value: ThriftValue) -> Result<void, AllocError> {
+    for (i in 0..fields.length) {
+        if (fields[i].id == id) {
+            fields[i].value = value;
+            return Ok();
+        }
+    }
+    var at = fields.length;
+    for (i in 0..fields.length) {
+        if (fields[i].id > id && at == fields.length) { at = i; }
+    }
+    fields.insert(at, ThriftField { id: id, value: value })?;
+    return Ok();
+}
+
+/// A row group sealed: `plain` holds its chunks' pages, as written plain at file offset `base` on (its chunks'
+/// offsets say where), and the sealed pages go onto `out`, which ends at file offset `at`. The group's chunks and
+/// offsets are moved to the sealed pages. False when a chunk or page is not one written here, or the random source
+/// fails.
+fn sealRowGroup(
+    sealer: borrow ParquetSealer,
+    plain: Slice<u8>,
+    base: u64,
+    group: borrow mut Vector<ThriftField>,
+    ordinal: usize,
+    at: u64,
+    out: borrow mut Vector<u8>,
+) -> Result<bool, AllocError> {
+    if (ordinal > PQ_MAX_ORDINAL) { return Ok(false); }
+    let groupStart = out.length;
+    var found = false;
+    for (f in 0..group.length) {
+        if (group[f].id != PQ_GROUP_COLUMNS) { continue; }
+        found = true;
+        match (borrow mut group[f].value) {
+            ThriftValue.List(_, _, columns) => {
+                if (columns.length > PQ_MAX_ORDINAL + 1) { return Ok(false); }
+                for (c in 0..columns.length) {
+                    match (borrow mut columns[c]) {
+                        ThriftValue.Struct(chunk) => {
+                            if (!(sealChunk(sealer, plain, base, chunk, ordinal, c, at, out)?)) { return Ok(false); }
+                        }
+                        _ => { return Ok(false); }
+                    }
+                }
+            }
+            _ => { return Ok(false); }
+        }
+    }
+    if (!found) { return Ok(false); }
+    setThriftInt(group, PQ_GROUP_FILE_OFFSET, THRIFT_I64, truncate<i64>(at + (groupStart as u64)))?;
+    setThriftInt(group, PQ_GROUP_TOTAL_COMPRESSED, THRIFT_I64, truncate<i64>(out.length - groupStart))?;
+    return Ok(true);
+}
+
+/// A chunk's pages sealed onto `out` (see `sealRowGroup`): each header (its CRC dropped, its `compressed_page_size`
+/// the sealed page's) and page a module; a v2 page's levels plain, its values a module.
+fn sealChunk(
+    sealer: borrow ParquetSealer,
+    plain: Slice<u8>,
+    base: u64,
+    chunk: borrow mut Vector<ThriftField>,
+    group: usize,
+    column: usize,
+    at: u64,
+    out: borrow mut Vector<u8>,
+) -> Result<bool, AllocError> {
+    if (thriftField(chunk, PQ_CHUNK_FILE_PATH).isSome() || thriftField(chunk, PQ_CHUNK_CRYPTO).isSome() ||
+        thriftField(chunk, PQ_CHUNK_ENCRYPTED_META).isSome()) {
+        return Ok(false);
+    }
+    let meta = memberOf(chunk, PQ_CHUNK_META) ?? { return Ok(false); };
+    let data = thriftInt(meta, PQ_META_DATA_PAGE) ?? { return Ok(false); };
+    let total = checkedTruncate<usize>(thriftInt(meta, PQ_META_COMPRESSED) ?? -1) ?? { return Ok(false); };
+    var first = data;
+    match (thriftInt(meta, PQ_META_DICTIONARY_PAGE)) {
+        Some(d) => {
+            if (d > 0 && d < first) { first = d; }
+        }
+        null => {}
+    }
+    let offset = checkedTruncate<u64>(first) ?? { return Ok(false); };
+    if (offset < base) { return Ok(false); }
+    let start = checkedTruncate<usize>(offset - base) ?? { return Ok(false); };
+    if (start > plain.length || total > plain.length - start) { return Ok(false); }
+    let end = start + total;
+    let chunkStart = out.length;
+    var dictionaryAt: usize? = null;
+    var dataAt: usize? = null;
+    var page: usize = 0;
+    var p = start;
+    while (p < end) {
+        let read = readThriftStruct(plain[0..end], p)? ?? { return Ok(false); };
+        var h = read.fields;
+        let kind = thriftInt(borrow h, 1) ?? { return Ok(false); };
+        let size = checkedTruncate<usize>(thriftInt(borrow h, 3) ?? -1) ?? { return Ok(false); };
+        if (size > end - read.end) { return Ok(false); }
+        let body = plain[read.end..read.end + size];
+        p = read.end + size;
+        var sealed = Vector<u8>.create();
+        var headerAad = Vector<u8>.create();
+        if (kind == PQ_PAGE_DICTIONARY) {
+            if (dictionaryAt.isSome() || dataAt.isSome()) { return Ok(false); }
+            let aad = moduleAad(sealer.fileAad.view(), PQ_MODULE_DICTIONARY_PAGE, group, column, null)?;
+            if (!(sealModule(borrow sealer.cipher, body, aad.view(), mut sealed)?)) { return Ok(false); }
+            headerAad = moduleAad(sealer.fileAad.view(), PQ_MODULE_DICTIONARY_PAGE_HEADER, group, column, null)?;
+            dictionaryAt = Some(out.length);
+        } else {
+            if (page > PQ_MAX_ORDINAL) { return Ok(false); }
+            let aad = moduleAad(sealer.fileAad.view(), PQ_MODULE_DATA_PAGE, group, column, Some(page))?;
+            if (kind == PQ_PAGE_DATA) {
+                if (!(sealModule(borrow sealer.cipher, body, aad.view(), mut sealed)?)) { return Ok(false); }
+            } else if (kind == PQ_PAGE_DATA_V2) {
+                let v2 = memberOf(borrow h, 8) ?? { return Ok(false); };
+                let defs = checkedTruncate<usize>(thriftInt(v2, 5) ?? -1) ?? { return Ok(false); };
+                let reps = checkedTruncate<usize>(thriftInt(v2, 6) ?? -1) ?? { return Ok(false); };
+                if (reps > body.length || defs > body.length - reps) { return Ok(false); }
+                sealed.extend(body[0..reps + defs])?;
+                if (!(sealModule(borrow sealer.cipher, body[reps + defs..], aad.view(), mut sealed)?)) {
+                    return Ok(false);
+                }
+            } else {
+                return Ok(false);
+            }
+            headerAad = moduleAad(sealer.fileAad.view(), PQ_MODULE_DATA_PAGE_HEADER, group, column, Some(page))?;
+            if (dataAt.isNull()) { dataAt = Some(out.length); }
+            page += 1;
+        }
+        let sealedSize = checkedTruncate<i32>(sealed.length) ?? { return Ok(false); };
+        setThriftInt(mut h, 3, THRIFT_I32, sealedSize as i64)?;
+        removeThriftField(mut h, 4);
+        var header = Vector<u8>.create();
+        writeThriftStruct(mut header, h.view())?;
+        if (!(sealModule(borrow sealer.cipher, header.view(), headerAad.view(), out)?)) { return Ok(false); }
+        out.extend(sealed.view())?;
+    }
+    let firstData = dataAt ?? { return Ok(false); };
+    let length = out.length - chunkStart;
+    for (f in 0..chunk.length) {
+        if (chunk[f].id != PQ_CHUNK_META) { continue; }
+        match (borrow mut chunk[f].value) {
+            ThriftValue.Struct(m) => {
+                setThriftInt(m, PQ_META_DATA_PAGE, THRIFT_I64, truncate<i64>(at + firstData as u64))?;
+                match (dictionaryAt) {
+                    Some(d) => { setThriftInt(m, PQ_META_DICTIONARY_PAGE, THRIFT_I64, truncate<i64>(at + d as u64))?; }
+                    null => { removeThriftField(m, PQ_META_DICTIONARY_PAGE); }
+                }
+                setThriftInt(m, PQ_META_COMPRESSED, THRIFT_I64, truncate<i64>(length))?;
+                removeThriftField(m, PQ_META_INDEX_PAGE);
+                removeThriftField(m, PQ_META_BLOOM_OFFSET);
+                removeThriftField(m, PQ_META_BLOOM_LENGTH);
+            }
+            _ => { return Ok(false); }
+        }
+    }
+    for (id in [
+        PQ_CHUNK_OFFSET_INDEX_OFFSET,
+        PQ_CHUNK_OFFSET_INDEX_LENGTH,
+        PQ_CHUNK_COLUMN_INDEX_OFFSET,
+        PQ_CHUNK_COLUMN_INDEX_LENGTH,
+    ]) {
+        removeThriftField(chunk, id);
+    }
+    setThriftInt(chunk, PQ_CHUNK_FILE_OFFSET, THRIFT_I64, truncate<i64>(at + chunkStart as u64))?;
+    // ColumnCryptoMetaData: ENCRYPTION_WITH_FOOTER_KEY, an empty struct.
+    var withFooterKey = Vector<ThriftField>.create();
+    withFooterKey.push(ThriftField { id: 1, value: ThriftValue.Struct(Vector<ThriftField>.create()) })?;
+    setThriftValue(chunk, PQ_CHUNK_CRYPTO, ThriftValue.Struct(withFooterKey))?;
+    return Ok(true);
+}
+
+/// A sealed file's end: the `FileCryptoMetaData` (AES_GCM_V1, the file's unique AAD, the prefix supplied by the
+/// reader), the footer `meta` as a module, their length and the magic. False when the random source fails.
+fn sealedParquetTail(
+    sealer: borrow ParquetSealer,
+    meta: borrow Vector<ThriftField>,
+    out: borrow mut Vector<u8>,
+) -> Result<bool, AllocError> {
+    let start = out.length;
+    var gcm = Vector<ThriftField>.create();
+    gcm.push(ThriftField { id: 2, value: ThriftValue.Binary(copyBytes(sealer.unique.view())?) })?;
+    gcm.push(ThriftField { id: 3, value: ThriftValue.Bool(true) })?;
+    var algorithm = Vector<ThriftField>.create();
+    algorithm.push(ThriftField { id: 1, value: ThriftValue.Struct(gcm) })?;
+    var crypto = Vector<ThriftField>.create();
+    crypto.push(ThriftField { id: 1, value: ThriftValue.Struct(algorithm) })?;
+    writeThriftStruct(out, crypto.view())?;
+    var footer = Vector<u8>.create();
+    writeThriftStruct(mut footer, meta.view())?;
+    let aad = moduleAad(sealer.fileAad.view(), PQ_MODULE_FOOTER, 0, 0, null)?;
+    if (!(sealModule(borrow sealer.cipher, footer.view(), aad.view(), out)?)) { return Ok(false); }
+    let length = checkedTruncate<u32>(out.length - start) ?? { return Ok(false); };
+    out.pushLE(length)?;
+    out.extend(PARQUET_ENCRYPTED_MAGIC.bytes())?;
+    return Ok(true);
+}
+
+/// A plain Parquet file sealed whole under `key`, row group by row group; null when it is not one read here (see
+/// `parseParquetFooter`) or cannot be sealed.
+fn encryptParquet(plain: Slice<u8>, key: borrow FileKey) -> Result<Vector<u8>?, AllocError> {
+    let sealer = parquetSealer(key)? ?? { return Ok(null); };
+    if (plain.length < 12) { return Ok(null); }
+    let n = parquetFooterLength(plain[plain.length - 8..], plain.length as u64) ?? { return Ok(null); };
+    let footerStart = plain.length - 8 - n as usize;
+    let footer = parseParquetFooter(plain[footerStart..plain.length - 8], plain.length as u64)? ?? { return Ok(null); };
+    var meta = footer.meta;
+    var out = copyBytes(PARQUET_ENCRYPTED_MAGIC.bytes())?;
+    for (f in 0..meta.length) {
+        if (meta[f].id != PQ_FILE_ROW_GROUPS) { continue; }
+        match (borrow mut meta[f].value) {
+            ThriftValue.List(_, _, groups) => {
+                for (g in 0..groups.length) {
+                    match (borrow mut groups[g]) {
+                        ThriftValue.Struct(group) => {
+                            // A group's AADs name its place: an ordinal stored must be it.
+                            match (thriftInt(group, PQ_GROUP_ORDINAL)) {
+                                Some(o) => {
+                                    if (o != truncate<i64>(g)) { return Ok(null); }
+                                }
+                                null => {}
+                            }
+                            let at = out.length as u64;
+                            var sealed = Vector<u8>.create();
+                            if (!(sealRowGroup(borrow sealer, plain, 0, group, g, at, mut sealed)?)) {
+                                return Ok(null);
+                            }
+                            out.extend(sealed.view())?;
+                        }
+                        _ => { return Ok(null); }
+                    }
+                }
+            }
+            _ => { return Ok(null); }
+        }
+    }
+    if (!(sealedParquetTail(borrow sealer, borrow meta, mut out)?)) { return Ok(null); }
+    return Ok(Some(out));
+}

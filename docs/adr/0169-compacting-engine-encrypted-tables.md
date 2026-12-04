@@ -182,3 +182,18 @@
     - Every changed byte is refused or changes nothing read. The exceptions are exactly the 18 unsealed level bytes.
     - The wrong key, the wrong prefix and every cut are refused.
   - **`FileCipher`** wraps the cipher, so that AES-128 is one change once CeeSafe 0.95.49 is in.
+- **Slice 4** (`src/s3/parquet_encryption.cee`, writing): Parquet's modular encryption written as parquet-java writes
+  it for Iceberg (`FileEncryptionProperties.builder(key).withAADPrefix(prefix).withoutAADPrefixStorage()`).
+  - **The file:** AES_GCM_V1 with the footer encrypted. Every column is under the footer's key
+    (ENCRYPTION_WITH_FOOTER_KEY). The AAD prefix is not stored but supplied by the reader, from `key_metadata`.
+    `aad_file_unique` is 8 random bytes.
+  - **Row group by row group,** as compaction writes: `sealRowGroup` takes a group's plain pages and makes each page
+    header and page a module, with the AADs the reader checks. A v2 page's levels stay plain, as Java leaves them.
+    Page CRCs are dropped, and a group's stored ordinal must be its place.
+  - **`sealedParquetTail`** writes the crypto metadata, the footer as a module, and `PARE`.
+  - **`encryptParquet`** seals a whole plain file this way.
+  - **cosmostore's own writer** writes a dictionary only when every data page of its chunk uses it, and then lists
+    RLE_DICTIONARY. parquet-java decides whether a chunk has a dictionary page from those encodings (or from its
+    encoding stats), and so its reader looks for the right first header.
+  - **Tests:** Java's two files, decrypted, sealed here, and decrypted again give the same plain file byte for byte.
+    Each sealing is new, and another key does not read it. Java's reader reads what this writes in slice 6's check.
