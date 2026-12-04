@@ -1,0 +1,342 @@
+// Parquet's modular encryption read (ADR-0169 slice 3): a file Iceberg Java 1.10 writes under a table's encryption,
+// AES_GCM_V1 with an encrypted footer, made back into the plain Parquet file it holds, which the readers here take as
+// any other (parquet.cee, parquet_pages.cee).
+//
+// The format, as parquet-java 1.16 writes it (`ParquetFileWriter`, `ColumnChunkPageWriteStore`, `AesCipher`):
+// - the file starts and ends with `PARE`. Before the last 8 bytes (the length of what follows the chunks, 4 bytes
+//   little-endian, then the magic) are the `FileCryptoMetaData`, plain Thrift, then the footer as a module;
+// - a module is its length (4 bytes, little-endian), a 12-byte nonce, its ciphertext and a 16-byte tag;
+// - a module's AAD is the file's (the AAD prefix, then the crypto metadata's `aad_file_unique`), then its kind (a
+//   byte); then, but for the footer, its row group's and column's ordinals (2 bytes each, little-endian); and for a
+//   data page or its header, the page's ordinal in its chunk (2 bytes);
+// - the footer and each page header, decrypted, are a Thrift struct and then more bytes (zeros, in the files
+//   parquet-java writes), which its reader ignores, and so does this;
+// - each page header is a module of its own, and so is each page: a v1 or dictionary page whole, a v2 page its values
+//   (its levels stay plain, and so unsealed: a changed level is read as it is, here as by parquet-java). A header's
+//   `compressed_page_size` counts its page's bytes as they are in the file.
+// The columns are encrypted with the footer's key, the file's: a column under its own key is not read here, nor is
+// AES_GCM_CTR_V1, nor a file whose footer is plain.
+import web_core;
+
+const PARQUET_ENCRYPTED_MAGIC: StringView = "PARE";
+const PQ_MODULE_FOOTER: u8 = 0;
+const PQ_MODULE_DATA_PAGE: u8 = 2;
+const PQ_MODULE_DICTIONARY_PAGE: u8 = 3;
+const PQ_MODULE_DATA_PAGE_HEADER: u8 = 4;
+const PQ_MODULE_DICTIONARY_PAGE_HEADER: u8 = 5;
+/// A row group's `total_compressed_size`.
+const PQ_GROUP_TOTAL_COMPRESSED: i16 = 6;
+/// The largest ordinal two bytes hold: of a row group, a column, or a page in its chunk.
+const PQ_MAX_ORDINAL: usize = 32767;
+const PQ_MODULE_OVERHEAD: usize = 32;
+
+/// Whether a file's last 8 bytes end a Parquet file with an encrypted footer.
+fn parquetEncrypted(tail: Slice<u8>) -> bool => tail.length == 8 && tail[4..] == PARQUET_ENCRYPTED_MAGIC.bytes();
+
+/// A module's AAD: the file's, the module's kind, and its ordinals (none for the footer; a page's only for a data
+/// page or its header).
+fn moduleAad(
+    fileAad: Slice<u8>,
+    kind: u8,
+    group: usize,
+    column: usize,
+    page: usize?,
+) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    out.extend(fileAad)?;
+    out.push(kind)?;
+    if (kind == PQ_MODULE_FOOTER) { return Ok(out); }
+    out.pushLE(truncate<u16>(group))?;
+    out.pushLE(truncate<u16>(column))?;
+    match (page) {
+        Some(p) => { out.pushLE(truncate<u16>(p))?; }
+        null => {}
+    }
+    return Ok(out);
+}
+
+/// A module's text; null when its length is not its bytes' or it does not open under `aad`.
+fn openModule(cipher: borrow FileCipher, module: Slice<u8>, aad: Slice<u8>) -> Result<Vector<u8>?, AllocError> {
+    if (module.length < PQ_MODULE_OVERHEAD || module.readLE<u32>(0) as usize != module.length - 4) { return Ok(null); }
+    var nonce = [0u8; 12];
+    for (i in 0..12) { nonce[i] = module[4 + i]; }
+    var tag = [0u8; 16];
+    for (i in 0..16) { tag[i] = module[module.length - GCM_TAG + i]; }
+    var out = Vector<u8>.create();
+    out.extend(module[4 + GCM_NONCE..module.length - GCM_TAG])?;
+    if (!cipher.open(nonce, aad, mut out.viewMut()[..], tag)) { return Ok(null); }
+    return Ok(Some(out));
+}
+
+/// The bytes of a binary field, if the struct has one.
+fn binaryOf<region a>(fields: borrow(a) Vector<ThriftField>, id: i16) -> Slice<a, u8>? =>
+    match (thriftField(fields, id)) {
+        Some(v) => match (v) {
+            ThriftValue.Binary(b) => Some(b.view()),
+            _ => null,
+        },
+        null => null,
+    };
+
+/// The plain Parquet file an encrypted one holds: the same footer and pages, decrypted, each chunk's offsets moved to
+/// where its pages now are, its page indexes and bloom filter dropped (they stay in the encrypted file, and nothing
+/// here reads them). Null when `file` is not one read here (see the head of this file), or when any module does not
+/// open under `key`: a byte changed, a module moved, the wrong key or AAD prefix.
+fn decryptParquet(file: Slice<u8>, key: borrow FileKey) -> Result<Vector<u8>?, AllocError> {
+    let cipher = fileCipher(key) ?? { return Ok(null); };
+    if (file.length < 16 || file[0..4] != PARQUET_ENCRYPTED_MAGIC.bytes() || !parquetEncrypted(
+        file[file.length - 8..],
+    )) {
+        return Ok(null);
+    }
+    let combined = file.readLE<u32>(file.length - 8) as usize;
+    if (combined as u64 > MAX_PARQUET_FOOTER || combined > file.length - 12) { return Ok(null); }
+    let dataEnd = file.length - 8 - combined;
+    let tail = file[dataEnd..file.length - 8];
+    // The crypto metadata: AES_GCM_V1 (the union's field 1), its AAD prefix if stored (it must be the key's) and the
+    // file's unique AAD.
+    let crypto = readThriftStruct(tail, 0)? ?? { return Ok(null); };
+    let algorithm = memberOf(borrow crypto.fields, 1) ?? { return Ok(null); };
+    let gcm = memberOf(algorithm, 1) ?? { return Ok(null); };
+    var fileAad = Vector<u8>.create();
+    match (binaryOf(gcm, 1)) {
+        Some(stored) => {
+            if (stored != key.aadPrefix.view()) { return Ok(null); }
+        }
+        null => {}
+    }
+    fileAad.extend(key.aadPrefix.view())?;
+    fileAad.extend(binaryOf(gcm, 2) ?? [][..])?;
+    let footerAad = moduleAad(fileAad.view(), PQ_MODULE_FOOTER, 0, 0, null)?;
+    let footer = openModule(borrow cipher, tail[crypto.end..], footerAad.view())? ?? { return Ok(null); };
+    let read = readThriftStruct(footer.view(), 0)? ?? { return Ok(null); };
+    var meta = read.fields;
+    var out = Vector<u8>.create();
+    out.extend(PARQUET_MAGIC.bytes())?;
+    for (f in 0..meta.length) {
+        if (meta[f].id != PQ_FILE_ROW_GROUPS) { continue; }
+        match (borrow mut meta[f].value) {
+            ThriftValue.List(_, _, groups) => {
+                if (groups.length > PQ_MAX_ORDINAL + 1) { return Ok(null); }
+                for (g in 0..groups.length) {
+                    match (borrow mut groups[g]) {
+                        ThriftValue.Struct(group) => {
+                            let ordinal = checkedTruncate<usize>(
+                                thriftInt(group, PQ_GROUP_ORDINAL) ?? truncate<i64>(g),
+                            ) ?? {
+                                return Ok(null);
+                            };
+                            if (ordinal > PQ_MAX_ORDINAL) { return Ok(null); }
+                            let start = out.length;
+                            if (!(decryptGroup(
+                                file,
+                                dataEnd,
+                                group,
+                                borrow cipher,
+                                fileAad.view(),
+                                ordinal,
+                                mut out,
+                            )?)) {
+                                return Ok(null);
+                            }
+                            if (thriftInt(group, PQ_GROUP_FILE_OFFSET).isSome()) {
+                                setThriftInt(group, PQ_GROUP_FILE_OFFSET, THRIFT_I64, truncate<i64>(start))?;
+                            }
+                            if (thriftInt(group, PQ_GROUP_TOTAL_COMPRESSED).isSome()) {
+                                setThriftInt(
+                                    group,
+                                    PQ_GROUP_TOTAL_COMPRESSED,
+                                    THRIFT_I64,
+                                    truncate<i64>(out.length - start),
+                                )?;
+                            }
+                        }
+                        _ => { return Ok(null); }
+                    }
+                }
+            }
+            _ => { return Ok(null); }
+        }
+    }
+    removeThriftField(mut meta, PQ_FILE_ENCRYPTION);
+    removeThriftField(mut meta, PQ_FILE_SIGNING_KEY);
+    let footerStart = out.length;
+    writeThriftStruct(mut out, meta.view())?;
+    let footerLength = checkedTruncate<u32>(out.length - footerStart) ?? { return Ok(null); };
+    out.pushLE(footerLength)?;
+    out.extend(PARQUET_MAGIC.bytes())?;
+    return Ok(Some(out));
+}
+
+/// A row group's chunks decrypted onto `out`, in order; false when one is not read here.
+fn decryptGroup(
+    file: Slice<u8>,
+    dataEnd: usize,
+    group: borrow mut Vector<ThriftField>,
+    cipher: borrow FileCipher,
+    fileAad: Slice<u8>,
+    ordinal: usize,
+    out: borrow mut Vector<u8>,
+) -> Result<bool, AllocError> {
+    var found = false;
+    for (f in 0..group.length) {
+        if (group[f].id != PQ_GROUP_COLUMNS) { continue; }
+        found = true;
+        match (borrow mut group[f].value) {
+            ThriftValue.List(_, _, columns) => {
+                if (columns.length > PQ_MAX_ORDINAL + 1) { return Ok(false); }
+                for (c in 0..columns.length) {
+                    match (borrow mut columns[c]) {
+                        ThriftValue.Struct(chunk) => {
+                            if (!(decryptChunk(file, dataEnd, chunk, cipher, fileAad, ordinal, c, out)?)) {
+                                return Ok(false);
+                            }
+                        }
+                        _ => { return Ok(false); }
+                    }
+                }
+            }
+            _ => { return Ok(false); }
+        }
+    }
+    return Ok(found);
+}
+
+/// Where a chunk's pages are in the encrypted file, and whether it has a dictionary page.
+struct EncryptedChunk {
+    start: usize;
+    end: usize;
+    dictionary: bool;
+}
+
+/// The pages of a chunk encrypted with the footer's key; null when it is not one read here.
+fn encryptedChunk(chunk: borrow Vector<ThriftField>, dataEnd: usize) -> EncryptedChunk? {
+    if (thriftField(chunk, PQ_CHUNK_FILE_PATH).isSome() || thriftField(chunk, PQ_CHUNK_ENCRYPTED_META).isSome()) {
+        return null;
+    }
+    // ColumnCryptoMetaData: ENCRYPTION_WITH_FOOTER_KEY (field 1), not a column's own key (field 2).
+    let crypto = memberOf(chunk, PQ_CHUNK_CRYPTO) ?? { return null; };
+    if (memberOf(crypto, 1).isNull()) { return null; }
+    let meta = memberOf(chunk, PQ_CHUNK_META) ?? { return null; };
+    let data = checkedTruncate<usize>(thriftInt(meta, PQ_META_DATA_PAGE) ?? -1) ?? { return null; };
+    let total = checkedTruncate<usize>(thriftInt(meta, PQ_META_COMPRESSED) ?? -1) ?? { return null; };
+    var start = data;
+    var dictionary = false;
+    match (thriftInt(meta, PQ_META_DICTIONARY_PAGE)) {
+        Some(d) => {
+            if (d > 0) {
+                start = checkedTruncate<usize>(d) ?? { return null; };
+                dictionary = true;
+                if (start > data) { return null; }
+            }
+        }
+        null => {}
+    }
+    if (start < 4 || total == 0 || start > dataEnd || total > dataEnd - start) { return null; }
+    return Some(EncryptedChunk { start: start, end: start + total, dictionary: dictionary });
+}
+
+/// A chunk's pages decrypted onto `out`, each its header (its `compressed_page_size` now its plain page's, its CRC,
+/// which was of the encrypted page, dropped) and its page; the chunk's offsets moved to them. False when the chunk is
+/// not read here or a module does not open.
+fn decryptChunk(
+    file: Slice<u8>,
+    dataEnd: usize,
+    chunk: borrow mut Vector<ThriftField>,
+    cipher: borrow FileCipher,
+    fileAad: Slice<u8>,
+    group: usize,
+    column: usize,
+    out: borrow mut Vector<u8>,
+) -> Result<bool, AllocError> {
+    let range = encryptedChunk(chunk, dataEnd) ?? { return Ok(false); };
+    let chunkStart = out.length;
+    var dictionaryAt: usize? = null;
+    var dataAt: usize? = null;
+    var page: usize = 0;
+    var at = range.start;
+    while (at < range.end) {
+        if (range.end - at < 4) { return Ok(false); }
+        let headerLength = file.readLE<u32>(at) as usize;
+        if (headerLength > range.end - at - 4) { return Ok(false); }
+        let isDictionary = range.dictionary && dictionaryAt.isNull();
+        if (!isDictionary && page > PQ_MAX_ORDINAL) { return Ok(false); }
+        let headerAad = if (isDictionary) moduleAad(
+            fileAad,
+            PQ_MODULE_DICTIONARY_PAGE_HEADER,
+            group,
+            column,
+            null,
+        )? else moduleAad(fileAad, PQ_MODULE_DATA_PAGE_HEADER, group, column, Some(page))?;
+        let header = openModule(cipher, file[at..at + 4 + headerLength], headerAad.view())? ?? { return Ok(false); };
+        let read = readThriftStruct(header.view(), 0)? ?? { return Ok(false); };
+        var h = read.fields;
+        let kind = thriftInt(borrow h, 1) ?? { return Ok(false); };
+        let size = checkedTruncate<usize>(thriftInt(borrow h, 3) ?? -1) ?? { return Ok(false); };
+        let body = at + 4 + headerLength;
+        if (size > range.end - body) { return Ok(false); }
+        let raw = file[body..body + size];
+        at = body + size;
+        var plain = Vector<u8>.create();
+        if (isDictionary) {
+            if (kind != PQ_PAGE_DICTIONARY) { return Ok(false); }
+            let aad = moduleAad(fileAad, PQ_MODULE_DICTIONARY_PAGE, group, column, null)?;
+            plain = openModule(cipher, raw, aad.view())? ?? { return Ok(false); };
+            dictionaryAt = Some(out.length);
+        } else {
+            let aad = moduleAad(fileAad, PQ_MODULE_DATA_PAGE, group, column, Some(page))?;
+            if (kind == PQ_PAGE_DATA) {
+                plain = openModule(cipher, raw, aad.view())? ?? { return Ok(false); };
+            } else if (kind == PQ_PAGE_DATA_V2) {
+                // v2: the levels plain, then the values a module.
+                let v2 = memberOf(borrow h, 8) ?? { return Ok(false); };
+                let defs = checkedTruncate<usize>(thriftInt(v2, 5) ?? -1) ?? { return Ok(false); };
+                let reps = checkedTruncate<usize>(thriftInt(v2, 6) ?? -1) ?? { return Ok(false); };
+                if (reps > raw.length || defs > raw.length - reps) { return Ok(false); }
+                let values = openModule(cipher, raw[reps + defs..], aad.view())? ?? { return Ok(false); };
+                plain.extend(raw[0..reps + defs])?;
+                plain.extend(values.view())?;
+            } else {
+                return Ok(false);
+            }
+            if (dataAt.isNull()) { dataAt = Some(out.length); }
+            page += 1;
+        }
+        let plainSize = checkedTruncate<i32>(plain.length) ?? { return Ok(false); };
+        setThriftInt(mut h, 3, THRIFT_I32, plainSize as i64)?;
+        removeThriftField(mut h, 4);
+        writeThriftStruct(out, h.view())?;
+        out.extend(plain.view())?;
+    }
+    let firstData = dataAt ?? { return Ok(false); };
+    if (range.dictionary && dictionaryAt.isNull()) { return Ok(false); }
+    let total = out.length - chunkStart;
+    for (f in 0..chunk.length) {
+        if (chunk[f].id != PQ_CHUNK_META) { continue; }
+        match (borrow mut chunk[f].value) {
+            ThriftValue.Struct(meta) => {
+                setThriftInt(meta, PQ_META_DATA_PAGE, THRIFT_I64, truncate<i64>(firstData))?;
+                match (dictionaryAt) {
+                    Some(d) => { setThriftInt(meta, PQ_META_DICTIONARY_PAGE, THRIFT_I64, truncate<i64>(d))?; }
+                    null => { removeThriftField(meta, PQ_META_DICTIONARY_PAGE); }
+                }
+                setThriftInt(meta, PQ_META_COMPRESSED, THRIFT_I64, truncate<i64>(total))?;
+                removeThriftField(meta, PQ_META_INDEX_PAGE);
+                removeThriftField(meta, PQ_META_BLOOM_OFFSET);
+                removeThriftField(meta, PQ_META_BLOOM_LENGTH);
+            }
+            _ => { return Ok(false); }
+        }
+    }
+    for (id in [
+        PQ_CHUNK_CRYPTO,
+        PQ_CHUNK_OFFSET_INDEX_OFFSET,
+        PQ_CHUNK_OFFSET_INDEX_LENGTH,
+        PQ_CHUNK_COLUMN_INDEX_OFFSET,
+        PQ_CHUNK_COLUMN_INDEX_LENGTH,
+    ]) {
+        removeThriftField(chunk, id);
+    }
+    setThriftInt(chunk, PQ_CHUNK_FILE_OFFSET, THRIFT_I64, truncate<i64>(chunkStart))?;
+    return Ok(true);
+}

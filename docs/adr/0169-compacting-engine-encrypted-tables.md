@@ -160,3 +160,25 @@
     - Java's key metadata read, and written back byte for byte;
     - Java's streams opened, and every changed byte, cut, wrong key or prefix refused;
     - streams of 0 bytes to 3.5 blocks round-trip, and reordered blocks are refused.
+- **Slice 3** (`src/s3/parquet_encryption.cee`): Parquet's modular encryption read, as parquet-java 1.16 writes it.
+  - **`decryptParquet`** makes an encrypted file (`PARE`, AES_GCM_V1, encrypted footer, columns under the footer's
+    key) back into the plain Parquet file it holds:
+    - the same footer and pages, decrypted;
+    - each chunk's offsets moved to where its pages now are;
+    - page CRCs dropped (they are of the encrypted pages), and so are page indexes and bloom filters.
+    - The existing readers then take the result as any other file.
+  - **Each module's AAD:** the file's (the key's AAD prefix, then `aad_file_unique`), then the module's kind, its row
+    group's and column's ordinals, and a data page's ordinal. Every one is checked against Java's bytes.
+  - **Refused:** AES_GCM_CTR_V1, a column under its own key, a plain footer, and a stored AAD prefix that is not the
+    key's.
+  - **Found in Java's files:**
+    - a decrypted footer or page header is its Thrift struct followed by zeros, which parquet-java's reader ignores;
+      so does this one;
+    - a v2 page's levels are plain and outside every module, so nothing seals them. A changed level byte is read as
+      changed, by parquet-java and here alike. That is the format's own limit.
+  - **Fixtures:** Iceberg's five-row file, and parquet-java's own file of v2 pages with a dictionary, nulls, and three
+    row groups of three pages a chunk.
+    - Java's rows are read back from both.
+    - Every changed byte is refused or changes nothing read. The exceptions are exactly the 18 unsealed level bytes.
+    - The wrong key, the wrong prefix and every cut are refused.
+  - **`FileCipher`** wraps the cipher, so that AES-128 is one change once CeeSafe 0.95.49 is in.

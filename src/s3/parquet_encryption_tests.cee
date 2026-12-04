@@ -1,0 +1,122 @@
+// Parquet's modular encryption read (ADR-0169 slice 3), against the files Iceberg Java wrote (enc_java_fixtures.cee):
+// five rows, ids 100 to 104 and data "row 0" to "row 4".
+import web_core;
+
+/// The rows of a plain Parquet file, each "id:data;" ("id:null;" where data is null), in one line; null when it does
+/// not read.
+fn renderedRows(file: Slice<u8>) -> Result<String?, AllocError> {
+    let n = parquetFooterLength(file[file.length - 8..], file.length as u64) ?? { return Ok(null); };
+    let start = file.length - 8 - n as usize;
+    let footer = parseParquetFooter(file[start..file.length - 8], file.length as u64)? ?? { return Ok(null); };
+    if (!(pagesReadable(borrow footer.meta)?)) { return Ok(null); }
+    let leaves = schemaLeaves(borrow footer.meta)? ?? { return Ok(null); };
+    let groups = structItems(borrow footer.meta, PQ_FILE_ROW_GROUPS) ?? { return Ok(null); };
+    var line = String.create();
+    for (g in 0..groups.length) {
+        let group = match (borrow groups[g]) {
+            ThriftValue.Struct(f) => f,
+            _ => { return Ok(null); }
+        };
+        let columns = structItems(group, PQ_GROUP_COLUMNS) ?? { return Ok(null); };
+        if (columns.length != 2 || leaves.length != 2) { return Ok(null); }
+        var read = Vector<ColumnValues>.create();
+        for (c in 0..2) {
+            let chunk = match (borrow columns[c]) {
+                ThriftValue.Struct(f) => f,
+                _ => { return Ok(null); }
+            };
+            read.push(readColumnChunk(file, chunk, borrow leaves[c])? ?? { return Ok(null); })?;
+        }
+        if (read[1].defs.length != read[0].count) { return Ok(null); }
+        var j: usize = 0;
+        for (i in 0..read[0].count) {
+            line.appendNumber(truncate<i64>(valueAt(borrow read[0], borrow leaves[0], i).readLE<u64>(0)))?;
+            line.append(":")?;
+            if (read[1].defs[i] == 0) {
+                line.append("null")?;
+            } else {
+                if (j >= read[1].count) { return Ok(null); }
+                line.append(StringView.fromUtf8(valueAt(borrow read[1], borrow leaves[1], j)) ?? "?")?;
+                j += 1;
+            }
+            line.append(";")?;
+        }
+    }
+    return Ok(Some(line));
+}
+
+const JAVA_ROWS: StringView = "100:row 0;101:row 1;102:row 2;103:row 3;104:row 4;";
+
+/// Java's file under a 32-byte key read: its rows. Under a 16-byte key, not yet (G47: lib/std's AES-256 only).
+@test
+fn encryptedParquetAsJavaWrites() -> Result<void, TestFailure> {
+    let file = fixtureBytes(ENC_JAVA_PARQUET32[..]);
+    Check.isTrue(parquetEncrypted(file.view()[file.length - 8..]), "PARE")?;
+    let plain = decryptParquet(file.view(), borrow javaKey(32))! ?? {
+        return Err(TestFailure.create("Java's file decrypts"));
+    };
+    let rows = renderedRows(plain.view())! ?? { return Err(TestFailure.create("its plain file reads")); };
+    Check.equalText(JAVA_ROWS, rows.view())?;
+    // The wrong key, the wrong AAD prefix: refused. A plain file is not one.
+    var wrong = javaKey(32);
+    wrong.key[31] = 0;
+    Check.isTrue(decryptParquet(file.view(), borrow wrong)!.isNull(), "the wrong key")?;
+    var otherAad = javaKey(32);
+    otherAad.aadPrefix[15] = 0;
+    Check.isTrue(decryptParquet(file.view(), borrow otherAad)!.isNull(), "the wrong prefix")?;
+    Check.isTrue(decryptParquet(plain.view(), borrow javaKey(32))!.isNull(), "a plain file")?;
+    // Every byte changed is refused, or changes nothing read: a page index's (never read here), or a crypto metadata
+    // field the AAD does not take. A cut is refused.
+    for (i in 0..file.length) {
+        var broken = copyBytes(file.view())!;
+        broken[i] = broken[i] ^ 0x01;
+        match (decryptParquet(broken.view(), borrow javaKey(32))!) {
+            Some(p) => { Check.equalBytes(plain.view(), p.view())?; }
+            null => {}
+        }
+    }
+    for (cut in 0..file.length) {
+        Check.isTrue(decryptParquet(file.view()[0..cut], borrow javaKey(32))!.isNull(), "a cut")?;
+    }
+    return Ok();
+}
+
+/// parquet-java's own file of v2 pages (their levels plain, their values a module), a dictionary, nulls, and three row
+/// groups of three pages a chunk: so each module's row group, column and page ordinals are as Java writes them.
+@test
+fn encryptedParquetPagesAsJavaWrites() -> Result<void, TestFailure> {
+    let file = fixtureBytes(ENC_JAVA_PARQUET32_V2[..]);
+    let plain = decryptParquet(file.view(), borrow javaKey(32))! ?? {
+        return Err(TestFailure.create("Java's file decrypts"));
+    };
+    let rows = renderedRows(plain.view())! ?? { return Err(TestFailure.create("its plain file reads")); };
+    var expected = String.create();
+    for (id in 200..230) {
+        expected.appendNumber(id as i64)!;
+        expected.append(":")!;
+        if (id % 7 == 0) {
+            expected.append("null")!;
+        } else {
+            expected.append("v")!;
+            expected.appendNumber((id % 3) as i64)!;
+        }
+        expected.append(";")!;
+    }
+    Check.equalText(expected.view(), rows.view())?;
+    // Every byte changed is refused, or changes nothing read, but a v2 page's levels: Parquet's format leaves them
+    // plain and outside every module, so nothing seals them (parquet-java reads them changed too). Here they are the
+    // data column's definition levels, 2 bytes in each of its 9 pages.
+    var levels: usize = 0;
+    for (i in 0..file.length) {
+        var broken = copyBytes(file.view())!;
+        broken[i] = broken[i] ^ 0x01;
+        match (decryptParquet(broken.view(), borrow javaKey(32))!) {
+            Some(p) => {
+                if (p.view() != plain.view()) { levels += 1; }
+            }
+            null => {}
+        }
+    }
+    Check.equalU64(18, levels as u64)?;
+    return Ok();
+}
