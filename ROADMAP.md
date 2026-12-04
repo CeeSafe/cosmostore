@@ -7921,3 +7921,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Kept:** I1, every mail going through hanan's mail server. No second route was chosen; the missing Monday summary
   is the sign (the runbook's Alerts).
 - **Next:** the owner's choice of M50.
+
+### 4 Dec 2026: M50 proposed: ADR-0164, the recommendation restore drills on a timer
+
+- **The owner:** "Go ahead with M50".
+- **The items:**
+  - **A, restore drills on a timer (recommended):** each box restores the other's newest copy every week, serves it
+    on a loopback port, and compares sampled public objects with production. `health.py` mails a drill that failed
+    or is over 8 days old.
+  - **B:** a second route for the alerts (M49's I1).
+  - **C:** `ExistingObjectReplication`.
+  - **D:** Iceberg v3's remaining parts.
+  - **E:** a Glue Data Catalog.
+- **For the owner:** which item is M50.
