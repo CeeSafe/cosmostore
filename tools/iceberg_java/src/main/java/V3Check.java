@@ -330,7 +330,8 @@ public class V3Check {
         }
         System.out.println("files " + files);
         System.out.println("delete-files " + deletes.size());
-        System.out.println("deletes-keyed " + deletesKeyed);
+        // Only of delete files there are (the M53 exit review's N1): `none` when the table has none left.
+        System.out.println("deletes-keyed " + (deletes.isEmpty() ? "none" : Boolean.toString(deletesKeyed)));
         boolean keyed = true;
         int manifests = 0;
         for (ManifestFile m : table.currentSnapshot().allManifests(table.io())) {

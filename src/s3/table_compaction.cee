@@ -108,6 +108,9 @@ struct CompactionPlan {
     /// Whether a partition was left because a deletion vector in it did not read, in a table its engine encrypts:
     /// Iceberg Java 1.10 keeps no key for one it writes there (ADR-0171 §2). The run's status then says so.
     vectorsWithoutKeys: bool;
+    /// Whether a partition was left because a delete file's key is not read here, or does not open it (ADR-0171 §1,
+    /// the M53 exit review's M1). The run's status then says so.
+    deleteKeysNotRead: bool;
 }
 
 /// A file a run wrote: its key and path, and its length.
@@ -324,6 +327,7 @@ fn planCompaction(
     // (ADR-0098 §2), and so does every partition while deletes are not applied (`COMPACTION_APPLIES_DELETES`).
     var blocked = Vector<Vector<u8>>.create();
     var vectorsWithoutKeys = false;
+    var deleteKeysNotRead = false;
     var deletes = Vector<DeleteFile>.create();
     var deleteSpecs = Vector<i64>.create();
     for (i in 0..list.records.length) {
@@ -339,6 +343,7 @@ fn planCompaction(
                 null => partitionKeyOf(spec, null)?,
             };
             if (!holdsId(deleteSpecs.view(), spec)) { deleteSpecs.push(spec)?; }
+            var reason = LEFT_NONE;
             let read = match (file) {
                 Some(d) => if (COMPACTION_APPLIES_DELETES) deleteFileOf(
                     store,
@@ -347,6 +352,9 @@ fn planCompaction(
                     d,
                     k.view(),
                     opensSealed,
+                    engineKeyLength > 0,
+                    borrow sealing,
+                    mut reason,
                 )? else null,
                 null => null,
             };
@@ -362,20 +370,9 @@ fn planCompaction(
                     deletes.push(one)?;
                 }
                 null => {
-                    // A deletion vector without a key that does not read, in a table its engine encrypts: as Iceberg
-                    // Java 1.10 writes one there, an AES-GCM stream whose key it kept nowhere (ADR-0171 §2).
-                    match (file) {
-                        Some(d) => {
-                            let puffin = equalsIgnoreCase(
-                                jsonMemberText(d, "file_format") ?? "".bytes(),
-                                "PUFFIN".bytes(),
-                            );
-                            if (engineKeyLength > 0 && puffin && keyMetadataIn(d).isNull()) {
-                                vectorsWithoutKeys = true;
-                            }
-                        }
-                        null => {}
-                    }
+                    // Why, when the status says so (ADR-0171 §1, §2).
+                    if (reason == LEFT_KEYLESS_VECTOR) { vectorsWithoutKeys = true; }
+                    if (reason == LEFT_DELETE_KEY) { deleteKeysNotRead = true; }
                     blocked.push(k)?;
                 }
             }
@@ -529,6 +526,7 @@ fn planCompaction(
         encryption: encryption,
         engineKeyLength: engineKeyLength,
         vectorsWithoutKeys: vectorsWithoutKeys,
+        deleteKeysNotRead: deleteKeysNotRead,
     };
     return Ok(Some(CompactionDraft { plan: plan, pending: pending, target: target }));
 }
@@ -556,6 +554,11 @@ fn finishPlan(d: borrow mut CompactionDraft) -> Result<void, TablesError> {
             c.footer = null; // its pin let go
             f
         };
+        // In a table its engine encrypts, a file whose pages do not read is joined, read whole: within
+        // ENCRYPTED_INPUT_MAX_BYTES, plain or not (the M53 exit review's M3).
+        if (d.plan.engineKeyLength > 0 && c.size > ENCRYPTED_INPUT_MAX_BYTES && !(pagesReadable(borrow footer.meta)?)) {
+            continue;
+        }
         // Files whose pages all read are grouped by their columns (ADR-0112 §2: by field id, whatever their writer);
         // others by their shape, to be joined as before.
         var group = copyBytes(c.partitionKey.view())?;
@@ -749,13 +752,18 @@ fn partitionKeyOf(spec: i64, partition: borrow Json?) -> Result<Vector<u8>, Allo
 
 /// A live delete file's entry, when it is one read here (ADR-0114 §3): position or equality, Parquet, in the table's
 /// warehouse, at its size and not sealed, at most DELETE_FILE_MAX_BYTES, an equality delete with its field ids.
+/// `reason` is set to why one is not read, when the run's status should say so (ADR-0171 §2 and the M53 exit
+/// review's M1, M2): a key not read here, or Iceberg Java 1.10's key-less deletion vector of an encrypted table.
 fn deleteFileOf(
-    store: borrow ObjectStore,
+    store: borrow mut ObjectStore,
     hidden: Slice<u8>,
     tableId: Slice<u8>,
     d: borrow Json,
     partitionKey: Slice<u8>,
     opensSealed: bool,
+    engineEncrypted: bool,
+    sealing: borrow WarehouseKeys,
+    reason: borrow mut u8,
 ) -> Result<DeleteFile?, AllocError> {
     let content = recordInt(d, "content", 0);
     if (content != DELETE_CONTENT_POSITION && content != DELETE_CONTENT_EQUALITY) { return Ok(null); }
@@ -763,8 +771,14 @@ fn deleteFileOf(
     let keyed = keyMetadataIn(d);
     match (keyed) {
         Some(k) => {
-            let key = parseKeyMetadata(k)? ?? { return Ok(null); };
-            if (!keyLengthWritten(key.key.length)) { return Ok(null); }
+            let key = parseKeyMetadata(k)? ?? {
+                *reason = LEFT_DELETE_KEY;
+                return Ok(null);
+            };
+            if (!keyLengthWritten(key.key.length)) {
+                *reason = LEFT_DELETE_KEY;
+                return Ok(null);
+            }
         }
         null => {}
     }
@@ -778,7 +792,10 @@ fn deleteFileOf(
         if (content != DELETE_CONTENT_POSITION) { return Ok(null); }
         // A deletion vector with a key: no writer makes one yet, so how its size and blob are stated is not known
         // (ADR-0171 §2, as revised); its partition stays as it is.
-        if (keyed.isSome()) { return Ok(null); }
+        if (keyed.isSome()) {
+            *reason = LEFT_DELETE_KEY;
+            return Ok(null);
+        }
         referenced = copyBytes(jsonMemberText(d, "referenced_data_file") ?? { return Ok(null); })?;
         let at = recordInt(d, "content_offset", -1);
         let n = recordInt(d, "content_size_in_bytes", -1);
@@ -802,7 +819,25 @@ fn deleteFileOf(
     };
     // A sealed delete file is opened as it is read, its size its plaintext's (ADR-0126 §4); in a table without
     // encryption it is left as it is, as its data files are.
-    if (info.size != truncate<u64>(size)) { return Ok(null); }
+    if (info.size != truncate<u64>(size)) {
+        // Iceberg Java 1.10's deletion vector in a table its engine encrypts: an AES-GCM stream, longer than the
+        // Puffin plaintext its entry states, with no key (ADR-0171 §2). Told by its first bytes.
+        if (engineEncrypted && keyed.isNull() && referenced.length > 0) {
+            match (preparePlain(store, catalogText(hidden), catalogText(key), 0, 4, sealing)) {
+                Ok(Some(r)) => {
+                    var reader = r;
+                    match (readPlainPrepared(mut reader)) {
+                        Ok(Some(head)) => {
+                            if (head.view() == GCM_STREAM_MAGIC.bytes()) { *reason = LEFT_KEYLESS_VECTOR; }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(null);
+    }
     if (!opensSealed && metadataFind(info.metadata.view(), SSE_FIELD.bytes()).isSome()) { return Ok(null); }
     var ids = Vector<i64>.create();
     match (memberItems(d, "equality_ids")) {
@@ -1010,6 +1045,9 @@ struct BinCopy {
     wholeAt: Vector<usize>;
     inputSizes: Vector<u64>;
     sealKey: FileKey?;
+    /// Set when a delete file's key did not open it, so that the run's status says why its bin was left (ADR-0171 §1,
+    /// the M53 exit review's M1).
+    deleteKeyFailed: bool;
     keyMetadata: SecretBytes;
 }
 
@@ -1212,6 +1250,7 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
             wholeAt: wholeAt,
             inputSizes: inputSizes,
             sealKey: sealKey,
+            deleteKeyFailed: false,
             keyMetadata: sealKeyMetadata,
             metrics: null,
             pageCodec: plan.pageCodec,
@@ -1270,6 +1309,7 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
             wholeAt: wholeAt,
             inputSizes: inputSizes,
             sealKey: sealKey,
+            deleteKeyFailed: false,
             keyMetadata: sealKeyMetadata,
         }));
     }
@@ -1306,6 +1346,7 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
         wholeAt: Vector<usize>.create(),
         inputSizes: Vector<u64>.create(),
         sealKey: null,
+        deleteKeyFailed: false,
         keyMetadata: noSecretBytes(),
     }));
 }
@@ -1437,6 +1478,7 @@ fn mergeBin(c: borrow mut BinCopy) -> Result<FinishedObject?, StoreError> {
         let d = borrow c.binDeletes[x];
         // One its engine encrypted, opened with its key (ADR-0171 §1); one that does not open leaves the bin.
         let bytes = if (d.keyMetadata.isEmpty()) read else openKeyedParquet(read.view(), d.keyMetadata.view())? ?? {
+            c.deleteKeyFailed = true;
             return Ok(null);
         };
         // Each read within what is left of the bin's bound, so that no set is decoded past it (the M28 exit review's
@@ -2398,7 +2440,11 @@ fn commitWritten(
                     }
                     // A merged file's columns are encoded again: the inputs' sizes are not its (the M23 exit review). The
                     // counts and bounds are, as they describe the same values.
-                    if (bin.merge && jsonMember(borrow file, "column_sizes").isSome()) {
+                    // Nor are a join's sealed again (the M53 exit review's N2): its pages' sizes change.
+                    if ((bin.merge || !outputs[o].keyMetadata.isEmpty()) && jsonMember(
+                        borrow file,
+                        "column_sizes",
+                    ).isSome()) {
                         jsonSet(mut file, "column_sizes", Json.Null)?;
                     }
                     if (jsonMember(borrow file, "lower_bounds").isSome()) {
@@ -3020,7 +3066,15 @@ async fn compactTable(
         let st = guard.data();
         let p = borrow plan;
         let _ = await Async.blocking(
-            () => writeJobStatus(st, p.hidden.view(), p.id.view(), COMPACTION, "Successful", leftNote(p), nowMs),
+            () => writeJobStatus(
+                st,
+                p.hidden.view(),
+                p.id.view(),
+                COMPACTION,
+                "Successful",
+                leftNote(p.vectorsWithoutKeys, p.deleteKeysNotRead),
+                nowMs,
+            ),
         );
         return Ok();
     }
@@ -3078,6 +3132,7 @@ async fn copiedBin(
     b: usize,
 ) -> Result<BinWritten?, NetError> {
     for (attempt in 0..2) {
+        var failedKey = false;
         {
             let p = plan;
             var copy = match (await lockedPrepare(store, p, b)?) {
@@ -3094,7 +3149,10 @@ async fn copiedBin(
                 }
                 _ => {}
             }
+            failedKey = copy.deleteKeyFailed;
         }
+        // A delete file whose key did not open it: the run's status says why the bin was left (ADR-0171 §1).
+        if (failedKey) { plan.deleteKeysNotRead = true; }
         // Joined as before only when no delete applies: a position delete names the inputs' paths.
         if (!plan.bins[b].merge || plan.bins[b].join.copies.length == 0 || plan.bins[b].deletes.length > 0 ||
             plan.formatVersion >= 3) {
@@ -3140,9 +3198,12 @@ async fn lockedPlan(
     };
 }
 
-/// What a successful run's status says of the partitions it left (ADR-0171 §2): empty when nothing need be said.
-fn leftNote(plan: borrow CompactionPlan) -> StringView =>
-    if (plan.vectorsWithoutKeys) VECTORS_WITHOUT_KEYS else "";
+/// What a successful run's status says of the partitions it left (ADR-0171 §1, §2): empty when nothing need be said.
+fn leftNote(vectorsWithoutKeys: bool, deleteKeysNotRead: bool) -> StringView =>
+    if (vectorsWithoutKeys && deleteKeysNotRead) DELETE_KEYS_AND_VECTORS
+        else if (vectorsWithoutKeys) VECTORS_WITHOUT_KEYS
+        else if (deleteKeysNotRead) DELETE_KEYS_NOT_READ
+        else "";
 
 /// The commit, and the job's status: `Successful` once committed (or with nothing to commit), `Failed` when the table
 /// changed meanwhile (the next run tries again) or the commit could not be made.
@@ -3165,16 +3226,17 @@ fn finishCompaction(
             plan.id.view(),
             COMPACTION,
             "Successful",
-            leftNote(plan),
+            leftNote(plan.vectorsWithoutKeys, plan.deleteKeysNotRead),
             nowMs,
         );
     }
     let hidden = copyBytes(plan.hidden.view())?;
     let id = copyBytes(plan.id.view())?;
-    let left = plan.vectorsWithoutKeys;
+    let vectors = plan.vectorsWithoutKeys;
+    let keys = plan.deleteKeysNotRead;
     match (commitCompaction(store, plan, outputs, bins, nowMs, leftover)) {
         Ok(true) => {
-            let note = if (left) VECTORS_WITHOUT_KEYS else "";
+            let note = leftNote(vectors, keys);
             return writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Successful", note, nowMs);
         }
         Ok(false) => {

@@ -47,8 +47,9 @@ F (the owner: "F.").
    written plain.
 6. **The checks:**
    - **Tests:** an encrypted position delete and an equality delete applied in a merge, compared with the same
-     table in the clear; a rewrite sealed and read back; a join re-sealed whose output is, decrypted, the plain
-     join's; a key that does not open; a deletion vector without a key left with its status.
+     table in the clear; a rewrite sealed and read back; a join re-sealed whose output, decrypted, holds its
+     inputs' row groups with their ordinals (not the plain join's bytes: sealing drops page CRCs and indexes, the M53
+     exit review's M4 f); a key that does not open; a deletion vector without a key left with its status.
    - **The Iceberg Java check:** Java's own engine encrypts a v2 table (position and equality deletes) and a v3 one
      (equality deletes), and deletes rows. After compaction, Java reads the rows left, with their row ids in v3,
      and the table's storage holds nothing in the clear but manifest lists and metadata.
@@ -176,3 +177,15 @@ F (the owner: "F.").
   - **Not in the Java check:** a rewrite (slice 3) leaves a rewritten file only when a live data file is not
     compacted in the same run, which Java's three small files do not give; the unit test covers it.
   - **Results:** 150 checks pass in the clear (123 before), and 153 with `ENCRYPTED=1` (126 before).
+- **The exit review's fixes** (`docs/m53-exit-review.md`):
+  - **M1, statuses for delete keys:** a delete file whose key is not read here (24 bytes, or `key_metadata` that does
+    not parse) or does not open it leaves its partition with `DELETE_KEYS_NOT_READ` in the run's status.
+  - **M2, the deletion-vector status told by its bytes:** only a key-less Puffin entry whose stored size is not its
+    stated one and whose object begins `AGS1` sets `VECTORS_WITHOUT_KEYS`.
+  - **M3:** in such a table, a file whose pages do not read (to be joined, read whole) is planned only up to
+    `ENCRYPTED_INPUT_MAX_BYTES`, plain or not.
+  - **N1, N2:** the Java check's delete-key check holds only of delete files there are; a sealed join's
+    `column_sizes` are left out.
+  - **Tests:** a keyed delete with a broken page (neither merged nor joined), a join of an encrypted file and a plain
+    one, a 24-byte delete key, and the key-less deletion vector with its blob's entry fields.
+  - Version 0.7.0.

@@ -530,8 +530,11 @@ def encrypted_deletes(name, deleted, row_ids):
     check("%s: compaction succeeded" % name, (status.get("status"), status.get("failureMessage", "")),
           ("Successful", ""))
     read, read_rows, read_ids = java(name + "-read")
-    check("%s after: one data file, every manifest and delete file left with a key" % name,
-          (read.get("files"), read.get("deletes-keyed"), read.get("manifests-keyed")), ("1", "true", "true"))
+    check("%s after: one data file, every manifest with a key" % name, (read.get("files"), read.get("manifests-keyed")),
+          ("1", "true"))
+    # The deletes the merge applied are removed with the files they named; any left has its key (the review's N1).
+    print("note %s after: %s delete files left" % (name, read.get("delete-files")))
+    check("%s after: every delete file left with a key" % name, read.get("deletes-keyed") in ("none", "true"), True)
     check("%s after: Java reads the same rows, the deletes applied" % name, sorted(read_ids), want)
     if row_ids:
         check("%s after: each row its row id, as before" % name, sorted(read_rows), sorted(wrote_rows))

@@ -8216,3 +8216,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   as Spark does, reads the rows left (with their row ids in v3), and nothing in the warehouse is in the clear but
   manifest lists and metadata. The deletion vector's table is left, its status saying why.
 - **Results:** 150 checks in the clear, 153 with `ENCRYPTED=1`.
+
+### 5 Dec 2026: M53 slice 6: the exit review's fixes; version 0.7.0 (ADR-0171)
+
+- **The review** (`docs/m53-exit-review.md`): no important finding; 4 minor and 4 nits.
+  - **Fixed:**
+    - a delete file whose key is not read here or does not open it gets its own status;
+    - the deletion-vector status is told by the object's `AGS1` bytes, not by any unread Puffin entry;
+    - inputs to be joined in an encrypted table are bounded at planning, plain ones too;
+    - the Java check's delete-key check, and a sealed join's column sizes.
+  - **Tests:** keyed deletes with a broken page (neither merged nor joined), a mixed join, a 24-byte delete key.
+- Version 0.7.0.
