@@ -144,3 +144,16 @@ F (the owner: "F.").
   - **Test:** the delete rewrite's table (ADR-0120), its data and delete files encrypted: the rewritten file is
     `PARE`, its 16-byte key in its entry, and it decrypts to the file the same table in the clear is rewritten
     into (c's positions 0 and 2).
+- **Slice 4** (`joinSealed`, `prepareBin`, planning): joins in a table its engine encrypts.
+  - **When:** as in a plain table: a bin of files whose pages do not read here (planned so), or whose merge fails
+    (the async runner's fallback). Not in a v3 table, nor with a delete applying, as before. An encrypted file
+    whose pages do not read is now planned to be joined; M52 left it out.
+  - **How:** each input is read whole (at most `ENCRYPTED_INPUT_MAX_BYTES`, plain ones too) and opened with its key.
+    Each of its row groups is sealed at its place in the joined file under the bin's new key (`sealRowGroup`, as
+    `encryptParquet` seals a whole file): every page header and page a module with the joined file's ordinals,
+    without decoding a page. The footer is the first input's with every group, sealed. Page indexes and bloom
+    filters are dropped, as when any file is sealed here.
+  - **Test** (`compactionJoinsEncryptedFiles`, through the async runner): the join fallback's table encrypted
+    under 16- and 32-byte keys, its second file with a page that does not read. It is joined into one `PARE` file
+    under a new key; decrypted, two row groups of 46 rows, their ordinals 0 and 1, the first group's values
+    FLAT_IDS's.

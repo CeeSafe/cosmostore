@@ -556,9 +556,6 @@ fn finishPlan(d: borrow mut CompactionDraft) -> Result<void, TablesError> {
             c.footer = null; // its pin let go
             f
         };
-        // In a table its engine encrypts, only files whose pages all read: its bins are merged and written encrypted,
-        // never joined (ADR-0169).
-        if (d.plan.engineKeyLength > 0 && !(pagesReadable(borrow footer.meta)?)) { continue; }
         // Files whose pages all read are grouped by their columns (ADR-0112 §2: by field id, whatever their writer);
         // others by their shape, to be joined as before.
         var group = copyBytes(c.partitionKey.view())?;
@@ -599,8 +596,8 @@ fn readFooterLengths(d: borrow mut CompactionDraft) -> Result<void, AllocError> 
     for (i in 0..d.pending.length) {
         let c = borrow mut d.pending[i];
         if (!c.keyMetadata.isEmpty()) {
-            // An encrypted file, read whole and decrypted (ADR-0169): its plain file's footer, when its pages all read
-            // here (it is only merged, never joined).
+            // An encrypted file, read whole and decrypted (ADR-0169): its plain file's footer. Merged when its pages
+            // all read here, else joined, its pages sealed again without being decoded (ADR-0171 §4).
             let bytes = readPlainPrepared(mut c.tail)? ?? { continue; };
             if (bytes.length as u64 != c.size) { continue; }
             let plain = openKeyedParquet(bytes.view(), c.keyMetadata.view())? ?? { continue; };
@@ -610,7 +607,6 @@ fn readFooterLengths(d: borrow mut CompactionDraft) -> Result<void, AllocError> 
                 plain.view()[start..plain.length - 8],
                 plain.length as u64,
             )? ?? { continue; };
-            if (!(pagesReadable(borrow footer.meta)?)) { continue; }
             c.decrypted = Some(footer);
             continue;
         }
@@ -1082,11 +1078,10 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
     let tableKeys = plan.keys.share();
     let sealing = tableKeys.keys();
     let writer = sealedWriter(store.newWriter()?, plan.encryption.asBorrow(), borrow sealing)? ?? { return Ok(null); };
-    // A table its engine encrypts: the merged file under a new key of its length (ADR-0169); never joined.
+    // A table its engine encrypts: the merged or joined file under a new key of its length (ADR-0169, ADR-0171 §4).
     var sealKey: FileKey? = null;
     var sealKeyMetadata = noSecretBytes();
     if (plan.engineKeyLength > 0) {
-        if (!bin.merge) { return Ok(null); }
         let k = newFileKey(plan.engineKeyLength)? ?? { return Ok(null); };
         sealKeyMetadata = SecretBytes { bytes: keyMetadataOf(k.key.view(), k.aadPrefix.view())? };
         sealKey = Some(k);
@@ -1225,6 +1220,59 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
             pieces: pieces,
         }));
     }
+    if (plan.engineKeyLength > 0) {
+        // A join in a table its engine encrypts (ADR-0171 §4): each input read whole and opened, its row groups'
+        // pages sealed under the bin's key without being decoded (`joinSealed`).
+        var inputKeys = Vector<SecretBytes>.create();
+        var wholeReaders = Vector<PlainReader>.create();
+        var wholeAt = Vector<usize>.create();
+        var inputSizes = Vector<u64>.create();
+        for (i in 0..bin.inputs.length) {
+            if (bin.inputs[i].size > ENCRYPTED_INPUT_MAX_BYTES) { return Ok(null); }
+            match (preparePlain(
+                store,
+                bucket,
+                catalogText(bin.inputs[i].key.view()),
+                0,
+                bin.inputs[i].size,
+                borrow sealing,
+            )) {
+                Ok(Some(p)) => {
+                    wholeAt.push(wholeReaders.length)?;
+                    wholeReaders.push(p)?;
+                }
+                _ => { return Ok(null); }
+            }
+            inputKeys.push(secretBytesOf(bin.inputs[i].keyMetadata.view())?)?;
+            inputSizes.push(bin.inputs[i].size)?;
+        }
+        return Ok(Some(BinCopy {
+            readers: readers,
+            lengths: lengths,
+            writer: writer,
+            merge: false,
+            rowGroupBytes: plan.rowGroupBytes,
+            footers: Vector<ParquetFooter>.create(),
+            pieces: Vector<MergePiece>.create(),
+            metricsPlan: Vector<LeafMetricsPlan>.create(),
+            metrics: null,
+            pageCodec: plan.pageCodec,
+            pageLevel: plan.pageLevel,
+            deleteReaders: Vector<PlainReader>.create(),
+            deleteSizes: Vector<u64>.create(),
+            binDeletes: Vector<BinDelete>.create(),
+            inputPaths: Vector<Vector<u8>>.create(),
+            inputSequences: Vector<i64>.create(),
+            lineage: false,
+            inputFirstRowIds: Vector<i64>.create(),
+            inputKeys: inputKeys,
+            wholeReaders: wholeReaders,
+            wholeAt: wholeAt,
+            inputSizes: inputSizes,
+            sealKey: sealKey,
+            keyMetadata: sealKeyMetadata,
+        }));
+    }
     for (c in 0..bin.join.copies.length) {
         let copy = borrow bin.join.copies[c];
         let key = catalogText(bin.inputs[copy.input].key.view());
@@ -1266,6 +1314,7 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
 /// the footer. Null when an input reads short.
 fn copyBin(c: borrow mut BinCopy, tail: Slice<u8>) -> Result<FinishedObject?, StoreError> {
     if (c.merge) { return mergeBin(c); }
+    if (c.sealKey.isSome()) { return joinSealed(c); }
     if (c.writer.write(PARQUET_MAGIC.bytes()).isErr()) { return Ok(null); }
     var buf = Vector<u8>.create();
     buf.resize(REPLICA_COPY_BYTES, 0)?;
@@ -1281,6 +1330,74 @@ fn copyBin(c: borrow mut BinCopy, tail: Slice<u8>) -> Result<FinishedObject?, St
         if (copied != c.lengths[i]) { return Ok(null); }
     }
     if (c.writer.write(tail).isErr()) { return Ok(null); }
+    return match (c.writer.finish()) {
+        Ok(o) => Ok(Some(o)),
+        Err(_) => Ok(null),
+    };
+}
+
+/// A bin's files joined in a table its engine encrypts (ADR-0171 §4), without the store's lock: each input read whole
+/// and opened with its key (a plain one as it is), and each of its row groups' pages sealed under the bin's key at
+/// their place in the joined file, without being decoded; then the first input's footer with every group, sealed.
+/// Null when an input reads short or does not open, or a page is not one sealed here.
+fn joinSealed(c: borrow mut BinCopy) -> Result<FinishedObject?, StoreError> {
+    let key = c.sealKey.asBorrow() ?? { return Ok(null); };
+    let sealer = parquetSealer(key)? ?? { return Ok(null); };
+    if (c.writer.write(PARQUET_ENCRYPTED_MAGIC.bytes()).isErr()) { return Ok(null); }
+    var written: u64 = 4;
+    var groups = Vector<ThriftValue>.create();
+    var rows: i64 = 0;
+    var firstMeta: Vector<ThriftField>? = null;
+    for (i in 0..c.wholeAt.length) {
+        let read = readPlainPrepared(mut c.wholeReaders[c.wholeAt[i]])? ?? { return Ok(null); };
+        if (read.length as u64 != c.inputSizes[i]) { return Ok(null); }
+        let plain = if (c.inputKeys[i].isEmpty()) read else openKeyedParquet(read.view(), c.inputKeys[i].view())? ?? {
+            return Ok(null);
+        };
+        if (plain.length < 12) { return Ok(null); }
+        let n = parquetFooterLength(plain.view()[plain.length - 8..], plain.length as u64) ?? { return Ok(null); };
+        let footerStart = plain.length - 8 - n as usize;
+        var footer = parseParquetFooter(plain.view()[footerStart..plain.length - 8], plain.length as u64)? ?? {
+            return Ok(null);
+        };
+        rows = addChecked(rows, footer.rows) ?? { return Ok(null); };
+        for (f in 0..footer.meta.length) {
+            if (footer.meta[f].id != PQ_FILE_ROW_GROUPS) { continue; }
+            match (borrow mut footer.meta[f].value) {
+                ThriftValue.List(_, _, items) => {
+                    for (g in 0..items.length) {
+                        match (borrow mut items[g]) {
+                            ThriftValue.Struct(group) => {
+                                var sealed = Vector<u8>.create();
+                                if (!(sealRowGroup(
+                                    borrow sealer,
+                                    plain.view(),
+                                    0,
+                                    group,
+                                    groups.length,
+                                    written,
+                                    mut sealed,
+                                )?)) {
+                                    return Ok(null);
+                                }
+                                if (c.writer.write(sealed.view()).isErr()) { return Ok(null); }
+                                written += sealed.length as u64;
+                                groups.push(ThriftValue.Struct(cloneFields(group)?))?;
+                            }
+                            _ => { return Ok(null); }
+                        }
+                    }
+                }
+                _ => { return Ok(null); }
+            }
+        }
+        if (firstMeta.isNull()) { firstMeta = Some(footer.meta); }
+    }
+    let meta = firstMeta ?? { return Ok(null); };
+    let joined = parquetFooterOf(borrow meta, groups, rows)? ?? { return Ok(null); };
+    var tail = Vector<u8>.create();
+    if (!(sealedParquetTail(borrow sealer, borrow joined, mut tail)?)) { return Ok(null); }
+    if (c.writer.write(tail.view()).isErr()) { return Ok(null); }
     return match (c.writer.finish()) {
         Ok(o) => Ok(Some(o)),
         Err(_) => Ok(null),
@@ -2980,7 +3097,7 @@ async fn copiedBin(
         }
         // Joined as before only when no delete applies: a position delete names the inputs' paths.
         if (!plan.bins[b].merge || plan.bins[b].join.copies.length == 0 || plan.bins[b].deletes.length > 0 ||
-            plan.formatVersion >= 3 || plan.engineKeyLength > 0) {
+            plan.formatVersion >= 3) {
             return Ok(null);
         }
         plan.bins[b].merge = false;

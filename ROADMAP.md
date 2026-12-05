@@ -8200,3 +8200,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   its entry. Not in v3, where a rewrite writes deletion vectors.
 - **Tests:** a merge with encrypted deletes and a sealed rewrite, each decrypted and compared byte for byte with the
   same table's in the clear; delete files under the wrong key and Java's deletion vector left with their partitions.
+
+### 5 Dec 2026: M53 slice 4: joins in tables their engine encrypts (ADR-0171)
+
+- **Slice 4:** a bin whose files' pages do not read here, or whose merge fails, is joined in an encrypted table as in
+  a plain one: each input opened with its key and its row groups' pages sealed again under the bin's new key, at
+  their place in the joined file, without being decoded. Not in v3, nor with a delete applying, as before.
+- **Test:** the join fallback's table encrypted under 16- and 32-byte keys is joined into one `PARE` file, two row
+  groups with their ordinals, the first group's values as written.

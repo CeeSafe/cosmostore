@@ -37,18 +37,27 @@ const KEYLESS_VECTOR: usize = 3;
 /// what it writes now), and with the fixture's position and equality delete files in its partition as `deletes` says
 /// (their manifest plain).
 fn encryptedCompactStoreWith(dir: Slice<u8>, keyLength: usize, plainSecond: bool, deletes: usize) =>
-    encryptedCompactStoreFull(dir, keyLength, plainSecond, deletes, 0);
+    encryptedCompactStoreFull(dir, keyLength, plainSecond, deletes, 0, false);
 
 /// `encryptedCompactStoreWith`, with c and other position deletes by `positions`, as `fixtureCompactStoreFull`: 1 is
-/// the delete rewrite's table (ADR-0120), its data files and delete files all encrypted (ADR-0171 §3).
-fn encryptedCompactStoreFull(dir: Slice<u8>, keyLength: usize, plainSecond: bool, deletes: usize, positions: i32) {
+/// the delete rewrite's table (ADR-0120), its data files and delete files all encrypted (ADR-0171 §3). With
+/// `brokenSecond`, the join fallback's table instead: its second file FLAT_IDS with a page that does not read, so
+/// that its bin is joined (ADR-0171 §4).
+fn encryptedCompactStoreFull(
+    dir: Slice<u8>,
+    keyLength: usize,
+    plainSecond: bool,
+    deletes: usize,
+    positions: i32,
+    brokenSecond: bool,
+) {
     let keyedDeletes = deletes != NO_DELETES;
     fixtureCompactStoreFull(
         dir,
         storeConfig(),
         fixtureBytes(PAGES_FLAT_IDS[..]),
         23,
-        fixtureBytes(PAGES_FLAT_IDS_RENAMED[..]),
+        if (brokenSecond) brokenPages() else fixtureBytes(PAGES_FLAT_IDS_RENAMED[..]),
         23,
         keyedDeletes,
         false,
@@ -356,7 +365,7 @@ fn compactionRewritesKeyedDeletes() -> Result<void, TestFailure> {
     let plain = liveFiles(borrow plainStore)?;
     let plainRewritten = rewrittenOf(borrow plain) ?? { return Err(TestFailure.create("the plain rewrite")); };
     let dir = scratchDirectory("compact-engine-rewrite");
-    encryptedCompactStoreFull(dir.bytes(), 16, false, KEYED_DELETES, 1);
+    encryptedCompactStoreFull(dir.bytes(), 16, false, KEYED_DELETES, 1, false);
     compactionWorkload(dir.bytes(), storeConfig());
     let s = ObjectStore.open(dir.view(), storeConfig())!;
     let status = maintenanceDocument(
@@ -387,6 +396,79 @@ fn compactionRewritesKeyedDeletes() -> Result<void, TestFailure> {
     }
     removeTree(plainDir.view());
     removeTree(dir.view());
+    return Ok();
+}
+
+/// The join fallback's table (`joinFallbackStore`), encrypted by its engine: its merge fails on the broken page, and
+/// its bin is joined (ADR-0171 §4), through the async runner as `serve` runs it (whose fallback joins). The joined
+/// file is `PARE` under a new key in its entry; decrypted, it is two row groups of 23 rows, their ordinals stored,
+/// the first's values FLAT_IDS's own, unchanged by being sealed again.
+@test
+async fn compactionJoinsEncryptedFiles() -> Result<void, TestFailure> {
+    for (length in [16usize, 32]) {
+        let dir = await Async.blocking(() => encryptedJoinStore(length));
+        let d = dir.view();
+        let store = await Async.blocking(() => ObjectStore.open(d, storeConfig()))!;
+        {
+            let locked = AsyncMutex<ObjectStore>.create(store)!;
+            let shared = Arc<AsyncMutex<ObjectStore>>.create(locked)!;
+            let t = compactTableName();
+            let none = await Async.blocking(() => noTableKeys())!;
+            await compactTable(borrow shared, borrow t, 50000, borrow none)!;
+        }
+        await Async.blocking(() => checkEncryptedJoin(d, length))?;
+        await Async.blocking(() => removeTree(d));
+    }
+    return Ok();
+}
+
+/// The join fallback's table, encrypted under keys of `length` bytes; and its directory.
+fn encryptedJoinStore(length: usize) -> String {
+    let dir = scratchDirectory(if (length == 16) "compact-engine-join-16" else "compact-engine-join-32");
+    encryptedCompactStoreFull(dir.bytes(), length, false, NO_DELETES, 0, true);
+    return dir;
+}
+
+/// `compactionJoinsEncryptedFiles`'s checks of the table in `dir`, its new key `length` bytes.
+fn checkEncryptedJoin(dir: StringView, length: usize) -> Result<void, TestFailure> {
+    let s = ObjectStore.open(dir, storeConfig())!;
+    let status = maintenanceDocument(
+        borrow s,
+        COMPACT_HIDDEN.bytes(),
+        jobStatusKey(COMPACT_ID.bytes(), COMPACTION)!.view(),
+    )!;
+    Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
+    let live = liveFiles(borrow s)?;
+    Check.equalU64(1, live.paths.length as u64)?;
+    Check.isTrue(live.manifestsEncrypted, "every manifest an AES-GCM stream")?;
+    let joined = live.bytes[0].view();
+    Check.isTrue(joined[0..4] == "PARE".bytes() && parquetEncrypted(joined[joined.length - 8..]), "PARE")?;
+    let key = parseKeyMetadata(live.keys[0].view())! ?? { return Err(TestFailure.create("its key in its entry")); };
+    Check.equalU64(length as u64, key.key.length as u64)?;
+    let opened = decryptParquet(joined, borrow key)! ?? { return Err(TestFailure.create("it opens")); };
+    let n = parquetFooterLength(opened.view()[opened.length - 8..], opened.length as u64)!;
+    let start = opened.length - 8 - n as usize;
+    let footer = parseParquetFooter(opened.view()[start..opened.length - 8], opened.length as u64)!!;
+    Check.equalI64(46, footer.rows)?;
+    let groups = structItems(borrow footer.meta, PQ_FILE_ROW_GROUPS) ?? {
+        return Err(TestFailure.create("groups"));
+    };
+    Check.equalU64(2, groups.length as u64)?;
+    for (g in 0..groups.length) {
+        match (borrow groups[g]) {
+            ThriftValue.Struct(f) => { Check.equalI64(truncate<i64>(g), thriftInt(f, PQ_GROUP_ORDINAL) ?? -1)?; }
+            _ => { return Err(TestFailure.create("a group")); }
+        }
+    }
+    // Its first group's rows read as FLAT_IDS's: the joined file without its second, broken group.
+    let flat = readFixture(fixtureBytes(PAGES_FLAT_IDS[..]).view())?;
+    let first = readFixture(opened.view())?;
+    Check.equalU64(flat.columns.length as u64, first.columns.length as u64)?;
+    for (c in 0..flat.columns.length) {
+        Check.equalU64(flat.columns[c].count as u64, first.columns[c].count as u64)?;
+        Check.equalBytes(flat.columns[c].defs.view(), first.columns[c].defs.view())?;
+        Check.equalBytes(flat.columns[c].data.view(), first.columns[c].data.view())?;
+    }
     return Ok();
 }
 
