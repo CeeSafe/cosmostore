@@ -10,6 +10,10 @@ port=$2
 repo=${MAVEN_REPO:-$HOME/.m2/repository}
 (cd "$here/iceberg_java" && "${MVN:-mvn}" -q -Dmaven.repo.local="$repo" compile dependency:build-classpath \
     -Dmdep.outputFile=target/cp.txt) || { echo "FAIL maven build"; exit 1; }
+# Iceberg 1.12, for tables with KMS-wrapped keys (ADR-0173), beside 1.10's.
+(cd "$here/iceberg_java12" && "${MVN:-mvn}" -q -Dmaven.repo.local="$repo" compile dependency:build-classpath \
+    -Dmdep.outputFile=target/cp.txt) || { echo "FAIL maven build (1.12)"; exit 1; }
+export JAVA12_CLASSPATH="$here/iceberg_java12/target/classes:$(cat "$here/iceberg_java12/target/cp.txt")"
 work=$(mktemp -d)
 export AWS_ACCESS_KEY_ID=AKIAJAVACHECK0000001 AWS_SECRET_ACCESS_KEY=java/secret/0123456789abcdefghijklmn
 echo "$AWS_ACCESS_KEY_ID $AWS_SECRET_ACCESS_KEY" > "$work/credentials"

@@ -105,6 +105,8 @@ struct CompactionPlan {
     /// The length of the keys of a table its engine encrypts (ADR-0169): each file the run adds is encrypted under a
     /// new key of it. 0 for a table in the clear.
     engineKeyLength: usize;
+    /// A table whose keys its engine wraps with a KMS (ADR-0173): its keys, unwrapped; null for any other.
+    wrapped: WrappedKeys?;
     /// Whether a partition was left because a deletion vector in it did not read, in a table its engine encrypts:
     /// Iceberg Java 1.10 keeps no key for one it writes there (ADR-0171 §2). The run's status then says so.
     vectorsWithoutKeys: bool;
@@ -254,12 +256,19 @@ fn planCompaction(
             return Ok(null);
         }
     };
-    // A table its engine encrypts: its files are not read here (ADR-0167 §2).
-    if (engineEncrypted(borrow m)) {
-        writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", ENGINE_ENCRYPTED, nowMs)?;
-        return Ok(null);
-    }
     let snapshot = jsonMemberI64(borrow m, "current-snapshot-id") ?? -1;
+    // A table whose keys its engine wraps with a KMS (ADR-0167, ADR-0173 §2): read when its key is one of this
+    // server's KMS keys and its keys open; else left as it is, its status saying why.
+    var wrapped: WrappedKeys? = null;
+    if (engineEncrypted(borrow m)) {
+        wrapped = match (wrappedKeysOf(borrow m, snapshot, sealing.kms)?) {
+            Some(w) => Some(w),
+            null => {
+                writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", WRAPPED_KEYS_NOT_HELD, nowMs)?;
+                return Ok(null);
+            }
+        };
+    }
     if (snapshot < 0) { return Ok(null); }
     // A v3 table is compacted only once its row lineage is kept (ADR-0122 §3); until then, as it is.
     if ((jsonMemberI64(borrow m, "format-version") ?? 1) > COMPACTION_MAX_FORMAT) { return Ok(null); }
@@ -275,7 +284,19 @@ fn planCompaction(
     }
     // A manifest that does not open (sealed under a key not held here) fails the job as one not there does (the
     // M33 exit review's M1).
-    let list = match (readableAvro(readWarehouseAvroWith(store, hidden.view(), listPath.view(), borrow sealing))?) {
+    // A manifest list under a wrapped key (ADR-0173 §2): an AES-GCM stream, of the length its key metadata states.
+    let listRead = match (wrapped.asBorrow()) {
+        Some(w) => readKeyedAvro(
+            store,
+            hidden.view(),
+            listPath.view(),
+            borrow sealing,
+            Some(w.listKeyMetadata.view()),
+            keyMetadataFileLength(w.listKeyMetadata.view()),
+        ),
+        null => readWarehouseAvroWith(store, hidden.view(), listPath.view(), borrow sealing),
+    };
+    let list = match (readableAvro(listRead)?) {
         Some(f) => f,
         null => {
             writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", failed, nowMs)?;
@@ -525,6 +546,7 @@ fn planCompaction(
         keys: tableKeys.share(),
         encryption: encryption,
         engineKeyLength: engineKeyLength,
+        wrapped: wrapped,
         vectorsWithoutKeys: vectorsWithoutKeys,
         deleteKeysNotRead: deleteKeysNotRead,
     };
@@ -2466,9 +2488,16 @@ fn commitWritten(
             ]) {
                 if (jsonMember(borrow file, name).isSome()) { jsonSet(mut file, name, Json.Null)?; }
             }
-            // A file written encrypted for the table's engine: its key (ADR-0169).
+            // A file written encrypted for the table's engine: its key (ADR-0169), stating the file's length in a table
+            // with wrapped keys, as Iceberg 1.12 writes every key (ADR-0173).
             if (!outputs[o].keyMetadata.isEmpty()) {
-                jsonSet(mut file, "key_metadata", Json.Text(copyBytes(outputs[o].keyMetadata.view())?))?;
+                let key = if (plan.wrapped.isSome()) keyMetadataStating(
+                    outputs[o].keyMetadata.view(),
+                    outputs[o].length,
+                )? ?? {
+                    return Ok(false);
+                } else copyBytes(outputs[o].keyMetadata.view())?;
+                jsonSet(mut file, "key_metadata", Json.Text(key))?;
             }
             jsonSet(mut entry, "data_file", file)?;
             jsonSet(mut entry, "status", jsonInteger(1)?)?;
@@ -2594,9 +2623,13 @@ fn commitWritten(
             ]) {
                 if (jsonMember(borrow file, name).isSome()) { jsonSet(mut file, name, Json.Null)?; }
             }
-            // A file written encrypted for the table's engine: its key, not the first file's (ADR-0171 §3).
+            // A file written encrypted for the table's engine: its key, not the first file's (ADR-0171 §3), stating the
+            // file's length in a table with wrapped keys (ADR-0173).
             if (!o.keyMetadata.isEmpty()) {
-                jsonSet(mut file, "key_metadata", Json.Text(copyBytes(o.keyMetadata.view())?))?;
+                let key = if (plan.wrapped.isSome()) keyMetadataStating(o.keyMetadata.view(), o.length)? ?? {
+                    return Ok(false);
+                } else copyBytes(o.keyMetadata.view())?;
+                jsonSet(mut file, "key_metadata", Json.Text(key))?;
             }
             jsonSet(mut entry, "data_file", file)?;
             jsonSet(mut entry, "status", jsonInteger(1)?)?;
@@ -2830,12 +2863,28 @@ fn commitWritten(
     listKey.push('-')?;
     if (!newUuid(mut listKey)?) { return Ok(false); }
     listKey.extend(".avro".bytes())?;
+    // A table with wrapped keys (ADR-0173 §3): its manifest list sealed under a new key, that key sealed under the KEK
+    // (a new KEK when it is old), both added to its keys, the snapshot naming the list's.
+    var listKeyId: Vector<u8>? = null;
+    var newKeys = Vector<Json>.create();
+    let storedList = match (plan.wrapped.asBorrow()) {
+        Some(w) => {
+            let tableKeys = plan.keys.share();
+            let k = tableKeys.keys();
+            let length = if (plan.engineKeyLength > 0) plan.engineKeyLength else 16;
+            let wl = wrapList(listBytes.view(), length, w, k.kms, nowMs)? ?? { return Ok(false); };
+            listKeyId = Some(wl.keyId);
+            newKeys = wl.entries;
+            wl.bytes
+        }
+        null => listBytes,
+    };
     let newListPath = putWarehouseFile(
         store,
         plan,
         scheme.view(),
         listKey.view(),
-        listBytes.view(),
+        storedList.view(),
         written,
     )? ?? { return Ok(false); };
     // The snapshot, and the metadata naming it.
@@ -2927,6 +2976,10 @@ fn commitWritten(
     }
     jsonSet(mut snap, "timestamp-ms", jsonInteger(nowMs)?)?;
     jsonSet(mut snap, "manifest-list", Json.Text(newListPath))?;
+    match (listKeyId) {
+        Some(k) => { jsonSet(mut snap, "key-id", Json.Text(k))?; }
+        null => {}
+    }
     jsonSet(mut snap, "summary", summary)?;
     match (previousSchemaId(borrow plan.metadata, plan.snapshot)) {
         Some(s) => { jsonSet(mut snap, "schema-id", jsonInteger(s)?)?; }
@@ -2934,6 +2987,7 @@ fn commitWritten(
     }
     var m = cloneJson(borrow plan.metadata)?;
     appendTo(mut m, "snapshots", snap)?;
+    for (k in 0..newKeys.length) { appendTo(mut m, "encryption-keys", cloneJson(borrow newKeys[k])?)?; }
     jsonSet(mut m, "current-snapshot-id", jsonInteger(snapshot)?)?;
     if (v2) { jsonSet(mut m, "last-sequence-number", jsonInteger(sequence)?)?; }
     if (plan.formatVersion >= 3) { jsonSet(mut m, "next-row-id", jsonInteger(lineageNext)?)?; }

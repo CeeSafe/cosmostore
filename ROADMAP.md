@@ -8286,3 +8286,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Slice 2:** `serve` answers KMS's `Encrypt` and `Decrypt` over its `--kms-key-file` keys, as Iceberg's
   `AwsKeyManagementClient` calls them, with blobs of its own that open only under their key and encryption context.
   The AWS CLI's `kms encrypt` and `decrypt` are in the S3 smoke.
+
+### 5 Dec 2026: M54 slices 3 to 5: tables with KMS-wrapped keys compacted, and the Iceberg 1.12 check (ADR-0173)
+
+- **Slices 3 and 4:** compaction unwraps a table's key-encryption key with this server's KMS key, opens its manifest
+  list through it, and commits a new list under a new key sealed under the same KEK (or a new one after 730 days),
+  as Iceberg 1.12 does. A table under a key not held here is left, with its status.
+- **Slice 5:** Iceberg 1.12's engine, its KMS client pointed at this server, writes such a table through the REST
+  catalog; after compaction Java reads the same rows and row ids through the new keys, with the KEK it made.
+  - **Found and fixed:** the catalog refused a KEK wrapped by the table's own KMS key (an M51 gap); 1.12 reads a file
+    length in every key, so compaction writes one in such tables.
+- **Results:** 171 checks in the clear, 174 with `ENCRYPTED=1`.

@@ -88,3 +88,136 @@ fn manifestListKeyOf(m: borrow Json, id: Slice<u8>, kekId: Slice<u8>, kek: Slice
     let metadata = openSealed(key.sealed.view(), kek, timestamp.view())? ?? { return Ok(null); };
     return parseKeyMetadata(metadata.view());
 }
+
+/// Why a run leaves a table whose keys are wrapped (ADR-0173 §2): its key is not one this server holds, or its keys do
+/// not open. The phrase "encrypted by its engine" is kept from M51's status, which such a table had before.
+const WRAPPED_KEYS_NOT_HELD: StringView =
+    "The table is encrypted by its engine with keys wrapped under a KMS key not held here, or that do not open; nothing was compacted.";
+
+/// A table's wrapped keys as compaction uses them (ADR-0173 §2, §3): the table's key as its `encryption.key-id`
+/// states it and the name of this server's KMS key it names; the KEK of the current snapshot's manifest list, unwrapped,
+/// with its id and `KEY_TIMESTAMP`; and that manifest list's key metadata, opened.
+struct WrappedKeys {
+    tableKeyId: Vector<u8>;
+    master: Vector<u8>;
+    kek: SecretBytes;
+    kekId: Vector<u8>;
+    kekTimestamp: Vector<u8>;
+    listKeyMetadata: SecretBytes;
+}
+
+/// Table metadata `m`'s wrapped keys, for its snapshot `snapshot`, unwrapped with this server's KMS keys `kms`; null
+/// when its `encryption.key-id` is not a key here, the snapshot names no key, or a key is missing or does not open.
+fn wrappedKeysOf(m: borrow Json, snapshot: i64, kms: Slice<MasterKey>) -> Result<WrappedKeys?, AllocError> {
+    let props = jsonMember(m, "properties") ?? { return Ok(null); };
+    let tableKeyId = jsonMemberText(props, "encryption.key-id") ?? { return Ok(null); };
+    let name = kmsKeyNameOf(tableKeyId) ?? { return Ok(null); };
+    let master = kmsKeyOf(kms, name.view(), false) ?? { return Ok(null); };
+    var listKeyId: Slice<u8>? = null;
+    for (s in (memberItems(m, "snapshots") ?? { return Ok(null); }).view()) {
+        if (jsonMemberI64(s, "snapshot-id") == Some(snapshot)) { listKeyId = jsonMemberText(s, "key-id"); }
+    }
+    let listKey = wrappedKeyOf(m, listKeyId ?? { return Ok(null); })? ?? { return Ok(null); };
+    let kekEntry = wrappedKeyOf(m, listKey.encryptedBy.view())? ?? { return Ok(null); };
+    if (kekEntry.encryptedBy.view() != tableKeyId) { return Ok(null); }
+    let timestamp = kekEntry.timestamp ?? { return Ok(null); };
+    if (kmsBlobName(kekEntry.sealed.view()) != Some(name.view())) { return Ok(null); }
+    let noContext: Json? = null;
+    let kek = kmsOpen(master, kekEntry.sealed.view(), borrow noContext)? ?? { return Ok(null); };
+    if (kek.bytes.length != 16 && kek.bytes.length != 32) { return Ok(null); }
+    let listKeyMetadata = openSealed(listKey.sealed.view(), kek.view(), timestamp.view())? ?? { return Ok(null); };
+    if ((parseKeyMetadata(listKeyMetadata.view())?).isNull()) { return Ok(null); }
+    return Ok(Some(WrappedKeys {
+        tableKeyId: copyBytes(tableKeyId)?,
+        master: copyBytes(name.view())?,
+        kek: kek,
+        kekId: copyBytes(kekEntry.id.view())?,
+        kekTimestamp: timestamp,
+        listKeyMetadata: listKeyMetadata,
+    }));
+}
+
+/// A new key id, as Java's manager makes one: 16 random bytes in base64; null when the random source fails.
+fn newKeyId() -> Result<Vector<u8>?, AllocError> {
+    var raw = [0u8; 16];
+    if (Random.fill(mut raw[..]).isErr()) { return Ok(null); }
+    var out = Vector<u8>.create();
+    appendBase64(mut out, raw[..])?;
+    return Ok(Some(out));
+}
+
+/// One `encryption-keys` entry.
+fn encryptionKeyEntry(
+    id: Slice<u8>,
+    sealed: Slice<u8>,
+    by: Slice<u8>,
+    timestamp: Slice<u8>?,
+) -> Result<Json, AllocError> {
+    var entry = jsonObject();
+    jsonSet(mut entry, "key-id", jsonString(id)?)?;
+    var text = Vector<u8>.create();
+    appendBase64(mut text, sealed)?;
+    jsonSet(mut entry, "encrypted-key-metadata", Json.Text(text))?;
+    jsonSet(mut entry, "encrypted-by-id", jsonString(by)?)?;
+    match (timestamp) {
+        Some(t) => {
+            var props = jsonObject();
+            jsonSet(mut props, KEY_TIMESTAMP_PROPERTY, jsonString(t)?)?;
+            jsonSet(mut entry, "properties", props)?;
+        }
+        null => {}
+    }
+    return Ok(entry);
+}
+
+/// A manifest list written as Iceberg 1.12 writes one for a table with wrapped keys (ADR-0173 §3): its bytes sealed as
+/// an AES-GCM stream under a new key of `keyLength`; that key's metadata (with the stream's length) sealed under the
+/// KEK, with the KEK's timestamp as AAD, as a new entry of `encryption-keys`; and when the KEK is 730 days old or more
+/// at `nowMs`, a new KEK made, wrapped here under the table's key, and added before it. The snapshot's `key-id` is
+/// `keyId`.
+struct WrappedList {
+    bytes: Vector<u8>;
+    keyId: Vector<u8>;
+    entries: Vector<Json>;
+}
+
+fn wrapList(
+    plain: Slice<u8>,
+    keyLength: usize,
+    keys: borrow WrappedKeys,
+    kms: Slice<MasterKey>,
+    nowMs: i64,
+) -> Result<WrappedList?, AllocError> {
+    let fileKey = newFileKey(keyLength)? ?? { return Ok(null); };
+    let sealed = sealGcmStream(plain, borrow fileKey)? ?? { return Ok(null); };
+    let metadata = SecretBytes {
+        bytes: keyMetadataWithLength(fileKey.key.view(), fileKey.aadPrefix.view(), sealed.length as u64)?,
+    };
+    var entries = Vector<Json>.create();
+    // The KEK: the table's while it is younger than its lifespan, else a new one, as Java's manager makes them.
+    let made = parseDecimal(keys.kekTimestamp.view());
+    let young = match (made) {
+        Some(t) => nowMs - truncate<i64>(t) < KEK_LIFESPAN_MS,
+        null => false,
+    };
+    var kek = secretBytesOf(keys.kek.view())?;
+    var kekId = copyBytes(keys.kekId.view())?;
+    var timestamp = copyBytes(keys.kekTimestamp.view())?;
+    if (!young) {
+        let fresh = newFileKey(keyLength)? ?? { return Ok(null); };
+        let master = kmsKeyOf(kms, keys.master.view(), true) ?? { return Ok(null); };
+        let none: Json? = null;
+        let wrapped = kmsSeal(master, keys.master.view(), fresh.key.view(), borrow none)? ?? { return Ok(null); };
+        kekId = newKeyId()? ?? { return Ok(null); };
+        timestamp = Vector<u8>.create();
+        appendDecimal(mut timestamp, truncate<u64>(nowMs))?;
+        entries.push(
+            encryptionKeyEntry(kekId.view(), wrapped.view(), keys.tableKeyId.view(), Some(timestamp.view()))?,
+        )?;
+        kek = secretBytesOf(fresh.key.view())?;
+    }
+    let sealedKey = sealWith(metadata.view(), kek.view(), timestamp.view())? ?? { return Ok(null); };
+    let keyId = newKeyId()? ?? { return Ok(null); };
+    entries.push(encryptionKeyEntry(keyId.view(), sealedKey.view(), kekId.view(), null)?)?;
+    return Ok(Some(WrappedList { bytes: sealed, keyId: keyId, entries: entries }));
+}

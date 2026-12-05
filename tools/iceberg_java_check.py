@@ -566,6 +566,68 @@ dv_read, _, _ = java("engdv-read")
 check("engdv after: its 3 files and its deletion vector as they were", (dv_read.get("files"), dv_read.get("delete-files")),
       ("3", "1"))
 
+# KMS-wrapped keys (ADR-0173): Iceberg 1.12's engine encrypts a v3 table, its key-encryption key wrapped through this
+# server's KMS API under its key `orders` by Iceberg's own AwsKeyManagementClient, its manifest lists AES-GCM streams
+# whose keys are sealed under that KEK. Compaction unwraps the KEK here, merges, and commits a new manifest list under
+# a new key sealed under the same KEK. Java then reads the same rows and row ids through the new keys.
+def java12(phase):
+    run = subprocess.run(["java", "--enable-native-access=ALL-UNNAMED", "-cp", os.environ["JAVA12_CLASSPATH"],
+                          "WrappedCheck", endpoint, arn, phase], capture_output=True, text=True, timeout=300)
+    if run.returncode != 0:
+        print(run.stdout[-3000:])
+        print(run.stderr[-3000:])
+        check("Iceberg Java 1.12's %s" % phase, run.returncode, 0)
+        sys.stdout.flush()
+        os._exit(1)
+    out, rows, ids = {}, [], []
+    for line in run.stdout.splitlines():
+        parts = line.split()
+        if parts and parts[0] == "row":
+            rows.append((int(parts[1]), int(parts[2])))
+        elif parts and parts[0] == "id":
+            ids.append(int(parts[1]))
+        elif len(parts) == 2:
+            out[parts[0]] = parts[1]
+    return out, rows, ids
+
+
+def list_head(location):
+    key = location.split("java-check--table-s3/", 1)[1]
+    return s3.get_object(Bucket="java-check--table-s3", Key=key, Range="bytes=0-3")["Body"].read()
+
+
+made_wrapped, _, _ = java12("wrapped-create")
+check("wrapped: Java 1.12 made a v3 table with an encryption key id", made_wrapped.get("format"), "3")
+tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="wrapped",
+                                           type="icebergCompaction", value={"status": "disabled"})
+wrote_w, wrote_w_rows, wrote_w_ids = java12("wrapped-write")
+want_w = sorted(f * 100000 + i for f in range(3) for i in range(10) if f * 100000 + i not in (5, 100007))
+check("wrapped: Java's engine wrote 3 files and an equality delete, every file and manifest with a key",
+      (wrote_w.get("files"), wrote_w.get("deletes-keyed"), wrote_w.get("manifests-keyed")), ("3", "true", "true"))
+check("wrapped: one key-encryption key, wrapped by this server's KMS key", len(wrote_w.get("keks", "").split(",")), 1)
+check("wrapped: the snapshot's key-id names a key of the table", wrote_w.get("snapshot-key-named"), "true")
+check("wrapped: its manifest list an AES-GCM stream", list_head(wrote_w.get("manifest-list", "")), b"AGS1")
+check("wrapped: Java reads its rows less those deleted", sorted(wrote_w_ids), want_w)
+before_w = heads("wrapped")
+check("wrapped before: every data and delete file encrypted (PARE)", sorted(set(before_w["data"])), [b"PARE"])
+check("wrapped before: every manifest an AES-GCM stream", sorted(set(before_w["manifest"])), [b"AGS1"])
+status_w = wait_compaction("wrapped")
+check("wrapped: compaction succeeded", (status_w.get("status"), status_w.get("failureMessage", "")), ("Successful", ""))
+read_w, read_w_rows, read_w_ids = java12("wrapped-read")
+check("wrapped after: one data file, every manifest with a key", (read_w.get("files"), read_w.get("manifests-keyed")),
+      ("1", "true"))
+check("wrapped after: Java reads the same rows through the new keys", sorted(read_w_ids), want_w)
+check("wrapped after: each row its row id, as before", sorted(read_w_rows), sorted(wrote_w_rows))
+check("wrapped after: the key-encryption key Java made, used again", read_w.get("keks"), wrote_w.get("keks"))
+check("wrapped after: the new snapshot names its new key, one more", (read_w.get("snapshot-key-named"),
+      int(read_w.get("keys", "0")) - int(wrote_w.get("keys", "0"))), ("true", 1))
+check("wrapped after: its new manifest list an AES-GCM stream", list_head(read_w.get("manifest-list", "")), b"AGS1")
+check("wrapped after: a replace", read_w.get("operation"), "replace")
+after_w = heads("wrapped")
+check("wrapped after: every data file encrypted (PARE)", sorted(set(after_w["data"])), [b"PARE"])
+check("wrapped after: every manifest an AES-GCM stream", sorted(set(after_w["manifest"])), [b"AGS1"])
+check("wrapped after: no object but data files, manifests, lists and metadata", after_w["other"], [])
+
 if encrypted:
     # Every file of the warehouse sealed under the table's KMS key: data, deletes, manifests, lists and metadata,
     # whoever wrote them; and the stored bytes are not the plaintext (a GET opens them).

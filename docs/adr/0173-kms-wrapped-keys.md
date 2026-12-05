@@ -136,3 +136,39 @@ G (the owner: "G.").
   - **Tests:** a blob opens under its key and context only, in any member order, not with a byte changed; a key being
     removed only opens. **The S3 smoke**, through the AWS CLI: encrypt and decrypt, the key's ARN, another key, a key
     there is not, a context, and a call not served.
+- **Slices 3 and 4** (`src/s3/table_wrapped_keys.cee`, compaction's plan and commit): a table with wrapped keys read and
+  written as 1.12 writes it. Built together, as they share the commit.
+  - **Reading:** `wrappedKeysOf` takes the table's `encryption.key-id`, a key of `--kms-key-file`; the current
+    snapshot's `key-id`; the key it names; that key's KEK, whose `encrypted-by-id` must be the table's key and whose
+    blob must be this server's under that key, unwrapped here; and the list key's metadata, opened under the KEK
+    with its `KEY_TIMESTAMP`. The manifest list is then an `AGS1` stream, which must be the length its key metadata
+    states. A table where any of this fails is left, `Failed` with `WRAPPED_KEYS_NOT_HELD`, which keeps M51's
+    phrase "encrypted by its engine".
+  - **Writing:** the new list sealed under a new key of the table's length, its metadata stating the stream's length;
+    sealed under the KEK while it is younger than 730 days at the run's time, else under a new KEK wrapped here and
+    stamped with that time; both added to `encryption-keys` and the snapshot's `key-id` set, in the replace's commit.
+  - **Every key states its file's length in such a table** (found in slice 5, below): data and delete files',
+    manifests' and the list's, each its stored length (`keyMetadataStating`). Tables of 1.10's shape keep 1.10's
+    two-field keys.
+  - **Tests:** the compaction fixture's encrypted table given 1.12's wrapped keys under `orders`: compacted, its new
+    snapshot's keys open here, its list and manifests are `AGS1` streams whose keys state their lengths, its one live
+    file decrypts to the plain table's merged file; a young KEK used again (3 keys), an old one replaced (4 keys, the
+    new one stamped with the run's time). A table under a key not held here is left, with its status.
+- **Slice 5** (`tools/iceberg_java12`'s `WrappedCheck`, `WrappedDeletes`; `tools/iceberg_java_check.sh` builds both
+  modules): Iceberg 1.12's engine, through the REST catalog, with Iceberg's own `AwsKeyManagementClient` pointed at
+  this server's KMS API (`kms.endpoint`).
+  - **The table:** v3, `encryption.key-id` the ARN of `orders`; three files of 10 rows and an equality delete (ids 5
+    and 100007), each its own commit. Java wraps one KEK through this server and reads its 28 rows.
+  - **After compaction:** one data file; Java reads the same rows with the same row ids through the new keys; the
+    KEK is the one Java made; the new snapshot names its new key, one key more; the list, manifests and files are
+    encrypted, nothing else in the warehouse.
+  - **Found, and fixed:**
+    - **The catalog refused 1.12's KEK.** M51 took a key's `encrypted-by-id` only when it named another key of the
+      table; 1.12's KEK names the table's KMS key, its `encryption.key-id`. Both are now taken (`encryptionKeyValid`,
+      tested).
+    - **1.12 reads every key's third field.** Its decoder fails on a two-field key (`EOFException`), so compaction
+      writes each key with its file's length in a table with wrapped keys (above).
+    - **The 1.12 module needs AWS SDK 2.41** (Iceberg 1.12's clients default to the Apache 5 HTTP client).
+  - **Noted:** Iceberg 1.12 now keeps a deletion vector's key in its entry (`BaseDVFileWriter`), so M53's gap is
+    Java 1.10's. Reading keyed deletion vectors stays out of M54 (ADR-0171's revision).
+  - **Results:** 171 checks pass in the clear (155 before), and 174 with `ENCRYPTED=1` (158 before).
