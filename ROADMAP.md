@@ -8340,3 +8340,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **I:** snapshot management and unreferenced file removal of encrypted tables; the feature to take if not A, as
     such a table otherwise keeps every file compaction replaced.
 - **For the owner:** which item is M55.
+
+### 5 Dec 2026: M55 started (the owner's choice, I): ADR-0175 proposed, maintenance of encrypted tables
+
+- **The owner:** "I."
+- **Found:** unreferenced file removal stops at a 1.10 table's first encrypted manifest and at M51's guard on a 1.12
+  table, so nothing is removed from either; snapshot management already expires 1.10 tables' snapshots but not 1.12's;
+  Iceberg 1.12's own expiry removes no key.
+- **ADR-0175's defaults:**
+  - unreferenced file removal reads both, every kept snapshot's list key unwrapped;
+  - snapshot management runs on 1.12 tables and removes the keys of expired snapshots, and KEKs no key needs once old;
+  - replication unchanged;
+  - four slices;
+  - version 0.9.0.
+- **For the owner:** go with these defaults, or change them.

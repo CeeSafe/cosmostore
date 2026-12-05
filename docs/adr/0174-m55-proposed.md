@@ -1,6 +1,7 @@
 # ADR-0174: M55 proposed
 
-**Status:** proposed, 5 Dec 2026, after M54 was closed (the owner: "Go ahead and propose M55").
+**Status:** decided, 5 Dec 2026: M55 is I, maintenance of encrypted tables (the owner: "I."), designed in ADR-0175.
+Proposed the same day, after M54 was closed (the owner: "Go ahead and propose M55").
 
 ## Context
 
@@ -36,7 +37,8 @@
    | C | `ExistingObjectReplication` | As ADR-0162 B |
    | D | A Glue Data Catalog | As ADR-0158 C |
    | H | Keyed deletion vectors | A deletion vector whose entry has a key, as Iceberg 1.12 writes it, read with that key and applied in merges; a v3 table's rewrites write them keyed, as 1.12 does. **Done when:** in the Iceberg 1.12 check, Java deletes rows of an encrypted v3 table with deletion vectors, compaction applies them, and Java reads the rows left |
-   | I | Snapshot management and unreferenced file removal of encrypted tables | Both jobs run on tables their engine encrypts, 1.10's and 1.12's: snapshots expire by the table's settings, the files no snapshot names are removed, and a wrapped key no kept snapshot or key needs is removed from `encryption-keys`, as Iceberg's expiry does. Reading manifests with their keys, as compaction does. **Done when:** in both Java checks, an encrypted table compacted here then has its old snapshots expired and their files removed, Java reading the same rows after, its keys fewer |
+   | I | Snapshot management and unreferenced file removal of encrypted tables | Both jobs run on tables their engine encrypts, 1.10's and 1.12's: snapshots expire by the table's settings, the files no snapshot names are removed, and a wrapped key no kept snapshot or key needs is removed from `encryption-keys` (Iceberg 1.12's own expiry
+removes none, found in ADR-0175's reading: this is the server's choice, made there). Reading manifests with their keys, as compaction does. **Done when:** in both Java checks, an encrypted table compacted here then has its old snapshots expired and their files removed, Java reading the same rows after, its keys fewer |
 
 2. **The recommendation is A.**
    - **Why A:** the reasons of ADR-0164 to 0172 hold. A backup is only worth the restore it gives; five releases
