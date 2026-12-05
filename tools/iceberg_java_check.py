@@ -427,7 +427,7 @@ def table_objects(table_name):
 
 def heads(table_name):
     """Each data file's and manifest's first 4 bytes, as stored, by kind; and any other object but the metadata."""
-    out = {"data": [], "manifest": [], "other": []}
+    out = {"data": [], "manifest": [], "vector": [], "other": []}
     for k in table_objects(table_name):
         name = k.rsplit("/", 1)[1]
         if name.endswith(".metadata.json") or (name.startswith("snap-") and name.endswith(".avro")):
@@ -437,6 +437,8 @@ def heads(table_name):
             out["data"].append(first)
         elif name.endswith(".avro"):
             out["manifest"].append(first)
+        elif name.endswith(".puffin"):
+            out["vector"].append(first)
         else:
             out["other"].append(name)
     return out
@@ -605,13 +607,16 @@ check("wrapped: Java 1.12 made a v3 table with an encryption key id", made_wrapp
 tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="wrapped",
                                            type="icebergCompaction", value={"status": "disabled"})
 wrote_w, wrote_w_rows, wrote_w_ids = java12("wrapped-write")
-want_w = sorted(f * 100000 + i for f in range(3) for i in range(10) if f * 100000 + i not in (5, 100007))
-check("wrapped: Java's engine wrote 3 files and an equality delete, every file and manifest with a key",
+want_w = sorted(f * 100000 + i for f in range(3) for i in range(10) if f * 100000 + i not in (2, 4, 5, 100007))
+check("wrapped: Java's engine wrote 3 files, an equality delete and a deletion vector, every file and manifest with "
+      "a key",
       (wrote_w.get("files"), wrote_w.get("deletes-keyed"), wrote_w.get("manifests-keyed")), ("3", "true", "true"))
 check("wrapped: one key-encryption key, wrapped by this server's KMS key", len(wrote_w.get("keks", "").split(",")), 1)
 check("wrapped: the snapshot's key-id names a key of the table", wrote_w.get("snapshot-key-named"), "true")
 check("wrapped: its manifest list an AES-GCM stream", list_head(wrote_w.get("manifest-list", "")), b"AGS1")
 check("wrapped: Java reads its rows less those deleted", sorted(wrote_w_ids), want_w)
+check("wrapped: its deletes, a deletion vector among them, each with its key",
+      (wrote_w.get("delete-files"), wrote_w.get("deletes-keyed")), ("2", "true"))
 before_w = heads("wrapped")
 check("wrapped before: every data and delete file encrypted (PARE)", sorted(set(before_w["data"])), [b"PARE"])
 check("wrapped before: every manifest an AES-GCM stream", sorted(set(before_w["manifest"])), [b"AGS1"])
@@ -630,7 +635,9 @@ check("wrapped after: a replace", read_w.get("operation"), "replace")
 after_w = heads("wrapped")
 check("wrapped after: every data file encrypted (PARE)", sorted(set(after_w["data"])), [b"PARE"])
 check("wrapped after: every manifest an AES-GCM stream", sorted(set(after_w["manifest"])), [b"AGS1"])
-check("wrapped after: no object but data files, manifests, lists and metadata", after_w["other"], [])
+check("wrapped after: no object but data files, deletion vectors, manifests, lists and metadata", after_w["other"], [])
+check("wrapped: its deletion vectors AES-GCM streams, before and after", sorted(set(before_w["vector"] + after_w["vector"])),
+      [b"AGS1"])
 
 # Maintenance of encrypted tables (ADR-0175): after their compaction, `engenc` (Iceberg 1.10's, keys in its entries) and
 # `wrapped` (1.12's, wrapped keys) have their old snapshots expired, the 1.12 table's keys of those snapshots removed

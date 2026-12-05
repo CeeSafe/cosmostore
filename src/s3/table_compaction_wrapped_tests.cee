@@ -11,6 +11,11 @@ const WRAPPED_MASTER: StringView = "orders";
 /// table's `encryption.key-id` the key's ARN; the snapshot's `key-id` the list's key.
 fn wrappedCompactStore(dir: Slice<u8>, kekStamp: StringView) {
     encryptedCompactStore(dir, 16);
+    wrapCurrentList(dir, kekStamp);
+}
+
+/// The fixture table's current manifest list sealed as 1.12 seals it, its keys wrapped as `wrappedCompactStore` says.
+fn wrapCurrentList(dir: Slice<u8>, kekStamp: StringView) {
     var s = ObjectStore.open(StringView.fromUtf8(dir) ?? "", storeConfig())!;
     var rec = readRecord(borrow s, COMPACT_HIDDEN.bytes(), ".s3tables/tables/ns/t".bytes())!!;
     var m = readMetadata(borrow s, COMPACT_HIDDEN.bytes(), jsonMemberText(borrow rec.json, "metadataLocation")!)!;
@@ -239,5 +244,75 @@ fn compactionLeavesKeksItCannotReplace() -> Result<void, TestFailure> {
     let s2 = ObjectStore.open(young.view(), storeConfig())!;
     Check.equalBytes("Successful".bytes(), jsonMemberText(borrow wrappedStatus(borrow s2), "status")!)?;
     removeTree(young.view());
+    return Ok();
+}
+
+/// M27's delete rewrite table (`rewriteStore`) made v3, its files encrypted and its keys wrapped as Iceberg 1.12 writes
+/// them (ADR-0177 §2): compaction rewrites c's position deletes as a deletion vector, its Puffin file an AES-GCM stream
+/// under a new key, each entry's `key_metadata` that key stating the stored length (`file_size_in_bytes`), the blob in
+/// the plaintext: c's positions 0 and 2.
+@test
+fn rewritesWriteKeyedDeletionVectors() -> Result<void, TestFailure> {
+    let dir = scratchDirectory("compact-wrapped-dv-rewrite");
+    encryptedCompactStoreFull(dir.bytes(), 16, false, KEYED_DELETES, 1, false, true);
+    wrapCurrentList(dir.bytes(), "1000");
+    let keys = sealedTableKeys();
+    let _ = compactionWorkloadAt(dir.bytes(), storeConfig(), borrow keys, 50000);
+    let s = ObjectStore.open(dir.view(), storeConfig())!;
+    let status = wrappedStatus(borrow s);
+    Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
+    let m = wrappedMetadataNow(borrow s);
+    let current = jsonMemberI64(borrow m, "current-snapshot-id")!;
+    let held = keys.keys();
+    var reason: u8 = 0;
+    let w = wrappedKeysOf(borrow m, current, held.kms, mut reason)! ?? { return Err(TestFailure.create("keys open")); };
+    let none = Vector<MasterKey>.create();
+    let noKeys = WarehouseKeys { sse: none.view(), kms: none.view() };
+    let list = readKeyedAvro(
+        borrow s,
+        COMPACT_HIDDEN.bytes(),
+        snapshotListPath(borrow m, current)!,
+        borrow noKeys,
+        Some(w.listKeyMetadata.view()),
+        keyMetadataFileLength(w.listKeyMetadata.view()),
+    )!!;
+    var vectors: usize = 0;
+    for (i in 0..list.records.length) {
+        let manifestKey = keyMetadataIn(borrow list.records[i]) ?? { return Err(TestFailure.create("a key")); };
+        let manifest = readKeyedAvro(
+            borrow s,
+            COMPACT_HIDDEN.bytes(),
+            jsonMemberText(borrow list.records[i], "manifest_path")!,
+            borrow noKeys,
+            Some(manifestKey),
+            jsonMemberI64(borrow list.records[i], "manifest_length"),
+        )!!;
+        for (e in 0..manifest.records.length) {
+            let entry = borrow manifest.records[e];
+            if (jsonMemberI64(entry, "status") == Some(2i64)) { continue; }
+            let file = jsonMember(entry, "data_file")!;
+            if (jsonMemberText(file, "file_format") != Some("PUFFIN".bytes())) { continue; }
+            vectors += 1;
+            let stored = compactObject(borrow s, jsonMemberText(file, "file_path")!)!;
+            Check.equalText("AGS1", StringView.fromUtf8(stored.view()[0..4]) ?? "")?;
+            Check.equalI64(truncate<i64>(stored.length), jsonMemberI64(file, "file_size_in_bytes") ?? -1)?;
+            let keyMetadata = keyMetadataIn(file) ?? { return Err(TestFailure.create("its key")); };
+            Check.equalI64(truncate<i64>(stored.length), keyMetadataFileLength(keyMetadata) ?? -1)?;
+            let at = truncate<u64>(jsonMemberI64(file, "content_offset")!);
+            let n = truncate<u64>(jsonMemberI64(file, "content_size_in_bytes")!);
+            let blob = keyedVectorBlob(stored.view(), keyMetadata, at, n)! ?? {
+                return Err(TestFailure.create("its blob opens"));
+            };
+            let named = jsonMemberText(file, "referenced_data_file")!;
+            Check.isTrue(named.length > 9 && named[named.length - 9..] == "c.parquet".bytes(), "c named")?;
+            let d = readDeletionVector(blob.view(), named, 1000)!!;
+            let positions = positionsOf(borrow d, named)!!;
+            Check.equalU64(2, positions.length as u64)?;
+            Check.equalI64(0, positions[0])?;
+            Check.equalI64(2, positions[1])?;
+        }
+    }
+    Check.equalU64(1, vectors as u64)?;
+    removeTree(dir.view());
     return Ok();
 }

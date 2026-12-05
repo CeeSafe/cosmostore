@@ -38,7 +38,8 @@ import org.apache.iceberg.types.Types;
  * pointed at this server's KMS API, which wraps its key-encryption key under the server's KMS key {@code orders}.
  *
  * <p>{@code wrapped-create}: the table, its {@code encryption.key-id} the key's ARN. {@code wrapped-write}: three files
- * of 10 rows, each its own append, then an equality delete (ids 5 and 100007). {@code wrapped-read}: the table as it is.
+ * of 10 rows, each its own append, then an equality delete (ids 5 and 100007) and a deletion vector of the first
+ * file's rows 2 and 4 (ADR-0177). {@code wrapped-read}: the table as it is.
  * Each prints its live files, delete files, whether each manifest and delete file has a key, the table's key-encryption
  * keys and keys, its current snapshot's key, and each row read as Spark reads it with its row id.
  *
@@ -158,10 +159,15 @@ public class WrappedCheck {
         }
         Table table = WrappedTables.of(c.loadTable(name), kms(args[0]));
         if (args[2].equals("wrapped-write")) {
+            DataFile first = null;
             for (int f = 0; f < 3; f++) {
-                table.newAppend().appendFile(writeFile(table, f * 100000L, 10)).commit();
+                DataFile d = writeFile(table, f * 100000L, 10);
+                if (first == null) first = d;
+                table.newAppend().appendFile(d).commit();
             }
             table.newRowDelta().addDeletes(WrappedDeletes.ids(table, 5, 100007)).commit();
+            // Rows 2 and 4 of the first file, as a deletion vector its engine writes with its key (ADR-0177).
+            table.newRowDelta().addDeletes(WrappedDeletes.vector(table, first, 2, 4)).commit();
             table.refresh();
         }
         print(table);

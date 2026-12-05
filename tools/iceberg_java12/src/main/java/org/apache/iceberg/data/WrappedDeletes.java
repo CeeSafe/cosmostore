@@ -57,6 +57,16 @@ public final class WrappedDeletes {
         return w.toDeleteFile();
     }
 
+    /** A deletion vector of `positions` of `data` (v3), as Java 1.12's engine writes one: its key in its entry. */
+    public static DeleteFile vector(Table table, org.apache.iceberg.DataFile data, long... positions) throws Exception {
+        org.apache.iceberg.deletes.BaseDVFileWriter w =
+            new org.apache.iceberg.deletes.BaseDVFileWriter(files(table, FileFormat.PUFFIN), path -> null);
+        try (w) {
+            for (long pos : positions) w.delete(data.location(), pos, table.spec(), null);
+        }
+        return w.result().deleteFiles().get(0);
+    }
+
     /** Opens each delete file with its key, as Spark's readers do. */
     static final class KeyedDeleteFilter extends GenericDeleteFilter {
         private final FileIO io;

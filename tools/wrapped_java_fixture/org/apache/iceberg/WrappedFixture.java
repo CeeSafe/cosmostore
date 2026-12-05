@@ -10,7 +10,12 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.deletes.BaseDVFileWriter;
+import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.encryption.EncryptedKey;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionUtil;
@@ -128,9 +133,10 @@ public class WrappedFixture {
                 w.write(r);
             }
         }
-        table.newAppend().appendFile(w.toDataFile()).commit();
+        DataFile data = w.toDataFile();
+        table.newAppend().appendFile(data).commit();
         table.refresh();
-
+        // The list and its keys as they are after the append, before the deletes (ADR-0173 slice 1).
         TableMetadata m = ((HasTableOperations) table).operations().current();
         Snapshot s = m.currentSnapshot();
         String location = s.manifestListLocation();
@@ -142,6 +148,24 @@ public class WrappedFixture {
         for (EncryptedKey k : m.encryptionKeys()) {
             if ("tablekey".equals(k.encryptedById())) kekId = k.keyId();
         }
+        // A deletion vector of rows 1 and 3, as its engine writes one (ADR-0177 slice 1): its Puffin file an AES-GCM
+        // stream under a key of its own, in its entry.
+        OutputFileFactory puffins = OutputFileFactory.builderFor(table, 1, 1).format(FileFormat.PUFFIN).build();
+        BaseDVFileWriter dvw = new BaseDVFileWriter(puffins, path -> null);
+        try (dvw) {
+            for (long pos : new long[] {1, 3}) dvw.delete(data.location(), pos, table.spec(), null);
+        }
+        DeleteFile dv = dvw.result().deleteFiles().get(0);
+        table.newRowDelta().addDeletes(dv).commit();
+        table.refresh();
+        byte[] dvStored = read(WrappedTables.plainIo(table).newInputFile(dv.location()));
+        long rowsLeft = 0;
+        try (org.apache.iceberg.io.CloseableIterable<Record> rows = org.apache.iceberg.data.IcebergGenerics.read(table).build()) {
+            for (Record r : rows) rowsLeft++;
+        } catch (Exception e) {
+            rowsLeft = -1;
+        }
+
 
         try (PrintStream p = new PrintStream(args[0], "UTF-8")) {
             p.println("// A table Iceberg Java 1.12's engine encrypts with KMS-wrapped keys (ADR-0173 slice 1), after one append.");
@@ -157,6 +181,17 @@ public class WrappedFixture {
             constant(p, "WRAPPED_JAVA_LIST_KEY", "The manifest list's key metadata, as Java opens it", keyMetadata);
             constant(p, "WRAPPED_JAVA_LIST_PATH", "The manifest list's location",
                 location.getBytes(StandardCharsets.UTF_8));
+            p.println();
+            p.println("// A deletion vector of the data file's rows 1 and 3 (ADR-0177 slice 1): file_size_in_bytes "
+                + dv.fileSizeInBytes() + ", stored " + dvStored.length + ", blob at " + dv.contentOffset() + " of "
+                + dv.contentSizeInBytes() + "; Java's generic reader then reads " + rowsLeft + " rows.");
+            constant(p, "WRAPPED_JAVA_DV", "The deletion vector's Puffin file as stored", dvStored);
+            constant(p, "WRAPPED_JAVA_DV_KEY", "Its entry's key_metadata", bytesOf(dv.keyMetadata()));
+            constant(p, "WRAPPED_JAVA_DV_DATA_PATH", "The data file it names",
+                data.location().getBytes(StandardCharsets.UTF_8));
+            p.println("const WRAPPED_JAVA_DV_SIZE: u64 = " + dv.fileSizeInBytes() + ";");
+            p.println("const WRAPPED_JAVA_DV_OFFSET: u64 = " + dv.contentOffset() + ";");
+            p.println("const WRAPPED_JAVA_DV_LENGTH: u64 = " + dv.contentSizeInBytes() + ";");
         }
         catalog.close();
     }

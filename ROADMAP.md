@@ -8420,3 +8420,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - five slices;
   - version 0.10.0.
 - **For the owner:** go with these defaults, or change them.
+
+### 6 Dec 2026: M56 slices 1 to 4: keyed deletion vectors (ADR-0177)
+
+- **The owner:** "go with the defaults".
+- **Slices 1 to 4:** Java 1.12's keyed deletion vector pinned; compaction reads and applies keyed deletion vectors;
+  a v3 table with wrapped keys has its delete rewrites write them keyed, as 1.12 does; the 1.12 Java check deletes
+  rows with a deletion vector, and Java reads the rows left after compaction.

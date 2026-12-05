@@ -532,13 +532,15 @@ fn planCompaction(
     let avroCodec = avroCodecOf(borrow m);
     // In a table its engine encrypts, a v2 table's rewrites are written encrypted (ADR-0171 §3); a v3 table's would
     // write deletion vectors, which no Java writes with keys that it reads, so they are not made there.
-    let deleteRewrites = if (engineKeyLength > 0 && lineage) Vector<DeleteRewrite>.create() else deleteRewritesOf(
-        deletes.view(),
-        manifests.view(),
-        blocked.view(),
-        lineage,
-        truncate<usize>(truncate<u64>(nowMs) / 1000),
-    )?;
+    // In a v3 table with wrapped keys, as Iceberg 1.12 writes its deletion vectors, keyed (ADR-0177 §2).
+    let deleteRewrites =
+        if (engineKeyLength > 0 && lineage && wrapped.isNull()) Vector<DeleteRewrite>.create() else deleteRewritesOf(
+            deletes.view(),
+            manifests.view(),
+            blocked.view(),
+            lineage,
+            truncate<usize>(truncate<u64>(nowMs) / 1000),
+        )?;
     var objectMetadata = Vector<u8>.create();
     let storageClass = tableStorageClass(store, hidden.view(), id.view())?;
     if (storageClass.view() != "STANDARD".bytes()) {
@@ -832,21 +834,37 @@ fn deleteFileOf(
     var referenced = Vector<u8>.create();
     var offset: u64 = 0;
     var length: u64 = truncate<u64>(if (size > 0) size else 0);
+    var blobAt: u64 = 0;
+    var blobLength: u64 = 0;
     if (equalsIgnoreCase(format, "PUFFIN".bytes())) {
         if (content != DELETE_CONTENT_POSITION) { return Ok(null); }
-        // A deletion vector with a key: no writer makes one yet, so how its size and blob are stated is not known
-        // (ADR-0171 §2, as revised); its partition stays as it is.
-        if (keyed.isSome()) {
-            *reason = LEFT_DELETE_KEY;
-            return Ok(null);
-        }
         referenced = copyBytes(jsonMemberText(d, "referenced_data_file") ?? { return Ok(null); })?;
         let at = recordInt(d, "content_offset", -1);
         let n = recordInt(d, "content_size_in_bytes", -1);
         if (at < 0 || n <= 0 || size <= 0 || at > size || n > size - at) { return Ok(null); }
         if (truncate<u64>(n) > DELETE_FILE_MAX_BYTES) { return Ok(null); }
-        offset = truncate<u64>(at);
-        length = truncate<u64>(n);
+        match (keyed) {
+            Some(k) => {
+                // A deletion vector with a key, as Iceberg 1.12 writes it (ADR-0177 §1): its Puffin file an AES-GCM
+                // stream of the stored length its entry states, and its key when that states one; its blob in the
+                // plaintext. The whole file is read and opened, within DELETE_FILE_MAX_BYTES.
+                if (truncate<u64>(size) > DELETE_FILE_MAX_BYTES) { return Ok(null); }
+                match (keyMetadataFileLength(k)) {
+                    Some(l) => {
+                        if (l != size) { return Ok(null); }
+                    }
+                    null => {}
+                }
+                offset = 0;
+                length = truncate<u64>(size);
+                blobAt = truncate<u64>(at);
+                blobLength = truncate<u64>(n);
+            }
+            null => {
+                offset = truncate<u64>(at);
+                length = truncate<u64>(n);
+            }
+        }
     } else {
         if (!equalsIgnoreCase(format, "PARQUET".bytes())) { return Ok(null); }
         if (size <= 0 || truncate<u64>(size) > DELETE_FILE_MAX_BYTES) { return Ok(null); }
@@ -906,6 +924,8 @@ fn deleteFileOf(
         offset: offset,
         length: length,
         keyMetadata: secretBytesOf(keyed ?? "".bytes())?,
+        blobAt: blobAt,
+        blobLength: blobLength,
     }));
 }
 
@@ -1106,6 +1126,9 @@ struct BinDelete {
     kinds: Vector<Vector<u8>>;
     /// Its `key_metadata` when its engine encrypted it (ADR-0171 §1): read whole, then opened with it.
     keyMetadata: SecretBytes;
+    /// A keyed deletion vector's blob in its file's plaintext (ADR-0177 §1).
+    blobAt: u64;
+    blobLength: u64;
 }
 
 /// A merge's reader: an input's row group, its chunks' span in the file from `start` (ADR-0114 §1: a merge reads a
@@ -1260,6 +1283,8 @@ fn prepareBin(store: borrow mut ObjectStore, plan: borrow CompactionPlan, b: usi
                 ids: ids,
                 kinds: kinds,
                 keyMetadata: secretBytesOf(d.keyMetadata.view())?,
+                blobAt: d.blobAt,
+                blobLength: d.blobLength,
             })?;
         }
         var inputPaths = Vector<Vector<u8>>.create();
@@ -1521,7 +1546,16 @@ fn mergeBin(c: borrow mut BinCopy) -> Result<FinishedObject?, StoreError> {
         if (read.length as u64 != c.deleteSizes[x]) { return Ok(null); }
         let d = borrow c.binDeletes[x];
         // One its engine encrypted, opened with its key (ADR-0171 §1); one that does not open leaves the bin.
-        let bytes = if (d.keyMetadata.isEmpty()) read else openKeyedParquet(read.view(), d.keyMetadata.view())? ?? {
+        let bytes = if (d.keyMetadata.isEmpty()) read else if (d.referenced.length > 0) keyedVectorBlob(
+            read.view(),
+            d.keyMetadata.view(),
+            d.blobAt,
+            d.blobLength,
+        )? ?? {
+            // A keyed deletion vector that does not open, or whose blob is not in it (ADR-0177 §1).
+            c.deleteKeyFailed = true;
+            return Ok(null);
+        } else openKeyedParquet(read.view(), d.keyMetadata.view())? ?? {
             c.deleteKeyFailed = true;
             return Ok(null);
         };
@@ -3375,6 +3409,8 @@ fn vectorEntry(
     ]) {
         jsonSet(mut file, name, Json.Null)?;
     }
+    // A Puffin file written encrypted, as Iceberg 1.12 writes one: its key, stating its stored length (ADR-0177 §2).
+    if (!o.keyMetadata.isEmpty()) { jsonSet(mut file, "key_metadata", Json.Text(copyBytes(o.keyMetadata.view())?))?; }
     jsonSet(mut entry, "data_file", file)?;
     jsonSet(mut entry, "status", jsonInteger(1)?)?;
     jsonSet(mut entry, "snapshot_id", jsonInteger(snapshot)?)?;

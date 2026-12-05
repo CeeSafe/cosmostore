@@ -1,6 +1,7 @@
 # ADR-0177: keyed deletion vectors (M56)
 
-**Status:** proposed, 5 Dec 2026. M56 is ADR-0176's item H (the owner: "H.").
+**Status:** proposed, 5 Dec 2026; its defaults taken by the owner ("go with the defaults"). M56 is ADR-0176's item H
+(the owner: "H.").
 
 ## Context
 
@@ -67,3 +68,26 @@
 
 - **Compaction takes every table Iceberg 1.10 or 1.12 encrypts,** but for 1.10's key-less deletion vectors, which no
   reader can open.
+
+## As built
+
+- **Slice 1** (`tools/wrapped_java_fixture`, `src/s3/wrapped_java_fixtures.cee`): Java 1.12's engine writes a deletion
+  vector of the fixture table's rows 1 and 3. Its `file_size_in_bytes` (445) is its stored size and its key's length;
+  its blob is at 4, of 44 bytes, in the plaintext. Iceberg's generic reader does not read the table after (it opens a
+  delete file without its key, ADR-0171). **Test:** the file opens with its key and its blob deletes rows 1 and 3; not
+  under another key.
+- **Slice 2** (`deleteFileOf`, `mergeBin`, `keyedVectorBlob`): a keyed deletion vector is read whole, its stored size
+  its entry's and its key's length, within `DELETE_FILE_MAX_BYTES`; its blob is taken from its plaintext at the
+  entry's offset (`DeleteFile.blobAt`, `blobLength`) and applied as any. One that does not open fails its bin, with
+  `DELETE_KEYS_NOT_READ`. **Test:** the v3 fixture's deletion vectors sealed as 1.12 seals them: compaction applies them
+  as the plain table's (a's rows 0, 3, 5 and b's 1 dropped, the rest keeping their row ids) into one encrypted file;
+  under another key, the partition is left with its status.
+- **Slice 3** (`table_delete_rewrite.cee`, `vectorEntry`): in a v3 table with wrapped keys, delete rewrites run; a
+  keyed deletion vector is read from its opened file, and the rewrite's Puffin file is sealed under its key, each
+  entry's `key_metadata` that key stating the stored length (its `file_size_in_bytes` too), the blobs' places the
+  plaintext's. Still off in 1.10-encrypted v3 tables. **Test:** M27's rewrite table made v3, encrypted and wrapped:
+  c's position deletes become one keyed deletion vector that opens here and names c's rows 0 and 2.
+- **Slice 4** (`WrappedCheck`, `WrappedDeletes.vector`, `tools/iceberg_java_check.py`): Java 1.12's engine also
+  deletes the `wrapped` table's first file's rows 2 and 4 with a deletion vector, its key in its entry. Compaction
+  applies it; Java reads the 26 rows left with their row ids, through the new keys. The check counts Puffin files apart
+  and requires each an `AGS1` stream. **Results:** 186 checks pass in the clear (184 before), 189 with `ENCRYPTED=1`.

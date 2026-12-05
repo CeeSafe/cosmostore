@@ -215,6 +215,9 @@ struct DeleteRewriteCopy {
     /// In a table its engine encrypts (ADR-0171 §3): each reader's file's `key_metadata` (empty when plain), and the
     /// new key the rewritten file is sealed under, with its `key_metadata`.
     keys: Vector<SecretBytes>;
+    /// Each reader's keyed deletion vector's blob in its file's plaintext (ADR-0177 §2); 0 otherwise.
+    blobAts: Vector<u64>;
+    blobLengths: Vector<u64>;
     sealKey: FileKey?;
     keyMetadata: SecretBytes;
 }
@@ -235,9 +238,13 @@ fn prepareDeleteRewrite(
     var sequences = Vector<i64>.create();
     var referenced = Vector<Vector<u8>>.create();
     var keys = Vector<SecretBytes>.create();
+    var blobAts = Vector<u64>.create();
+    var blobLengths = Vector<u64>.create();
     for (x in plan.deleteRewrites[r].files.view()) {
         let d = borrow plan.deletes[x];
         keys.push(secretBytesOf(d.keyMetadata.view())?)?;
+        blobAts.push(d.blobAt)?;
+        blobLengths.push(d.blobLength)?;
         match (store.headObject(bucket, catalogText(d.key.view()))) {
             Ok(info) => {
                 if (info.size != d.size || info.generation != d.generation) { return Ok(null); }
@@ -266,6 +273,8 @@ fn prepareDeleteRewrite(
     }
     return Ok(Some(DeleteRewriteCopy {
         keys: keys,
+        blobAts: blobAts,
+        blobLengths: blobLengths,
         sealKey: sealKey,
         keyMetadata: keyMetadata,
         partitionKey: copyBytes(plan.deleteRewrites[r].partitionKey.view())?,
@@ -335,9 +344,15 @@ fn writeDeleteRewrite(
         let stored = readPlainPrepared(mut c.readers[f])? ?? { return Ok(null); };
         if (stored.length as u64 != c.sizes[f]) { return Ok(null); }
         // One its engine encrypted, opened with its key (ADR-0171 §3); one that does not open leaves the partition.
-        let bytes = if (c.keys[f].isEmpty()) stored else openKeyedParquet(stored.view(), c.keys[f].view())? ?? {
+        let bytes = if (c.keys[f].isEmpty()) stored else if (c.referenced[f].length > 0) keyedVectorBlob(
+            stored.view(),
+            c.keys[f].view(),
+            c.blobAts[f],
+            c.blobLengths[f],
+        )? ?? {
+            // A keyed deletion vector (ADR-0177 §2): its blob from its opened file.
             return Ok(null);
-        };
+        } else openKeyedParquet(stored.view(), c.keys[f].view())? ?? { return Ok(null); };
         var footer: DeleteFooter? = null;
         let deletes = if (c.referenced[f].length > 0) {
             // A deletion vector (v3): the positions of the one file it names.
@@ -549,9 +564,23 @@ fn writeVectors(
     }
     var obj: FinishedObject? = null;
     var vectors = Vector<PlacedVector>.create();
+    var keyMetadata = noSecretBytes();
     if (blobs.length > 0) {
         let file = puffinOfVectors(ordered.view(), blobs.view(), counts.view(), "cosmostore".bytes())?;
-        if (c.writer.write(file.bytes.view()).isErr()) { return Ok(null); }
+        // In a table its engine encrypts with wrapped keys, the Puffin file sealed as Iceberg 1.12 seals one: an
+        // AES-GCM stream under the rewrite's key, which states the stored length; the blobs' places stay the
+        // plaintext's (ADR-0177 §2).
+        let stored = match (c.sealKey.asBorrow()) {
+            Some(k) => {
+                let sealed = sealGcmStream(file.bytes.view(), k)? ?? { return Ok(null); };
+                keyMetadata = SecretBytes {
+                    bytes: keyMetadataWithLength(k.key.view(), k.aadPrefix.view(), sealed.length as u64)?,
+                };
+                sealed
+            }
+            null => copyBytes(file.bytes.view())?,
+        };
+        if (c.writer.write(stored.view()).isErr()) { return Ok(null); }
         obj = match (c.writer.finish()) {
             Ok(o) => Some(o),
             Err(_) => { return Ok(null); }
@@ -573,7 +602,7 @@ fn writeVectors(
         seal: replace(mut c.writer.field, Vector<u8>.create()),
         vectors: vectors,
         // Not in a table its engine encrypts, whose v3 rewrites are not made (ADR-0171 §3).
-        keyMetadata: noSecretBytes(),
+        keyMetadata: keyMetadata,
     }));
 }
 
