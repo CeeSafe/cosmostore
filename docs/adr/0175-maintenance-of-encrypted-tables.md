@@ -1,7 +1,8 @@
 # ADR-0175: maintenance of encrypted tables (M55)
 
-**Status:** proposed, 5 Dec 2026; its defaults taken by the owner ("go with these defaults"). M55 is ADR-0174's item
-I (the owner: "I.").
+**Status:** accepted, 5 Dec 2026 (the owner: "Yes, I accept ADR-0175 and close M55."), as built below and after the
+M55 exit review (`docs/m55-exit-review.md`). Proposed the same day; its defaults taken by the owner ("go with these
+defaults"). M55 is ADR-0174's item I (the owner: "I.").
 
 ## Context
 

@@ -40,7 +40,6 @@ with nothing deleted. 4 minor findings and 4 nits.
 - The 665 tests pass, and so do the S3, backup and stop smokes.
 - `iceberg_java_check.sh` passes: 184 checks in the clear, 187 with `ENCRYPTED=1`.
 
-**For the owner:**
-- `v0.9.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository; the boxes hold no
-  tables.
-- Then ADR-0175's acceptance.
+**Accepted** (5 Dec 2026, the owner: "Yes, I accept ADR-0175 and close M55."). `v0.9.0` is tagged after CI and
+published (`sha256:7059a340…`). Its deploy to the boxes is the owner's call, through the deployment repository, since
+they hold no tables.

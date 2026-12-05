@@ -8380,3 +8380,19 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **Kept:** a changed `encryption.key-id` fails removal safely until old snapshots expire; keys pruned only with an
     expiry.
 - Version 0.9.0.
+
+### 5 Dec 2026: M55 closed (ADR-0175 accepted)
+
+- **The owner:** "Yes, I accept ADR-0175 and close M55."
+- **Delivered:**
+  - **Unreferenced file removal reads encrypted tables:** Iceberg 1.10's manifests with their entries' keys, 1.12's
+    lists each with its own; a key that does not open deletes nothing.
+  - **Snapshot management expires 1.12 tables** and removes the keys only expired snapshots used, and old KEKs nothing
+    names.
+  - **The checks:** in CI, both Java checks' encrypted tables expired and swept after compaction, Java reading the same
+    rows and row ids.
+- **Release:** `v0.9.0` (`b243428`, `sha256:7059a340…`), tagged once CI is green. The boxes run 0.4.0; 0.5.0 to 0.9.0
+  go there only by the owner's choice, through the deployment repository.
+- **Still not done:** replication of encrypted tables; keyed deletion vectors (Iceberg 1.12's); replaced data files
+  freed only once a later commit rewrites the manifests naming them, as for plain tables.
+- **Next:** the owner's choice of M56.
