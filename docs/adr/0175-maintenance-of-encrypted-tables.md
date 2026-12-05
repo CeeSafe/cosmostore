@@ -94,3 +94,8 @@ I (the owner: "I.").
     manifest lists are removed and its removal is `Successful`; every data file left is `PARE` and every manifest an
     `AGS1` stream; Java reads the same rows and row ids from each, the 1.12 table through its keys.
   - **Results:** 182 checks pass in the clear (171 before), and 185 with `ENCRYPTED=1` (174 before).
+- **The exit review's fixes** (`docs/m55-exit-review.md`): a key another key names is kept by pruning (M1); removal's
+  own status words (M2); references collected off the event loop (M3); a 1.12 list key without its stated length
+  ends the removal (N2); tests of the kept list after removal and of a named key (N3); the Java check counts the
+  manifests removed (N4). **Kept:** a changed `encryption.key-id` fails removal safely until the old snapshots expire
+  (M4); keys pruned only in an expiry's commit (N1). Version 0.9.0.

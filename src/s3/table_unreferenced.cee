@@ -14,6 +14,11 @@ import web_server;
 
 const MAINTENANCE_UNREFERENCED: StringView = ".s3tables/maintenance/unreferenced/";
 const MAINTENANCE_SHARED: StringView = ".s3tables/maintenance/shared/";
+/// Why a removal run ends at a table with wrapped keys (ADR-0175 §1; the M55 exit review's M2): its own words, as
+/// `failRun` adds that nothing was deleted.
+const REMOVAL_KEYS_NOT_HELD: StringView =
+    "The table is encrypted by its engine with keys wrapped under a KMS key not held here, or that do not open";
+const REMOVAL_KEK_LENGTH: StringView = "The table is encrypted by its engine with keys of a length not read here";
 /// A manifest list's or manifest's size at most, as read for a run.
 const MANIFEST_MAX_BYTES: usize = 268435456;
 
@@ -241,14 +246,21 @@ fn metadataReferences(
                 // A snapshot whose list is under a wrapped key (ADR-0175 §1): opened with it.
                 let keyed = wrapped && jsonMemberText(s, "key-id").isSome();
                 if (keyed) {
-                    let id = jsonMemberI64(s, "snapshot-id") ?? { return failRun(r, WRAPPED_KEYS_NOT_HELD, p); };
+                    let id = jsonMemberI64(s, "snapshot-id") ?? { return failRun(r, REMOVAL_KEYS_NOT_HELD, p); };
                     var reason: u8 = 0;
                     match (wrappedKeysOf(m, id, kms, mut reason)?) {
                         Some(w) => {
-                            let stated = keyMetadataFileLength(w.listKeyMetadata.view()) ?? -1;
+                            // Its stored length, which 1.12 always states: a list key without one is not taken, so a
+                            // stream cut at a block's end is not read as a shorter list (the M55 exit review's N2).
+                            let stated = keyMetadataFileLength(w.listKeyMetadata.view()) ?? {
+                                return failRun(r, REMOVAL_KEYS_NOT_HELD, p);
+                            };
                             referKeyed(r, p, 1, w.listKeyMetadata.view(), stated)?;
                         }
-                        null => { return failRun(r, WRAPPED_KEYS_NOT_HELD, p); }
+                        null => {
+                            let why = if (reason == WRAPPED_KEK_LENGTH) REMOVAL_KEK_LENGTH else REMOVAL_KEYS_NOT_HELD;
+                            return failRun(r, why, p);
+                        }
                     }
                 } else {
                     refer(r, p, 1)?;
@@ -301,6 +313,17 @@ fn openKeyedStream(stored: Slice<u8>, keyMetadata: Slice<u8>, stated: i64) -> Re
     if (stated >= 0 && truncate<i64>(stored.length) != stated) { return Ok(null); }
     let key = parseKeyMetadata(keyMetadata)? ?? { return Ok(null); };
     return openGcmStream(stored, borrow key, MANIFEST_MAX_BYTES);
+}
+
+/// `metadataReferences` with the server's KMS keys of `tableKeys`.
+fn metadataReferencesHeld(
+    m: borrow Json,
+    location: Slice<u8>,
+    r: borrow mut References,
+    tableKeys: borrow TableKeys,
+) -> Result<void, AllocError> {
+    let held = tableKeys.keys();
+    return metadataReferences(m, location, r, held.kms);
 }
 
 // ---- A run ----
@@ -647,10 +670,12 @@ async fn readUnreferenced(
     if (run.failure.length > 0) {
         if (refs.failure.extend(run.failure.view()).isErr()) { return Ok(null); }
     } else {
-        let held = tableKeys.keys();
-        if (metadataReferences(borrow run.metadata, run.location.view(), mut refs, held.kms).isErr()) {
-            return Ok(null);
-        }
+        // Off the event loop: a table of many snapshots unwraps a key for each (the M55 exit review's M3).
+        let rm = borrow run.metadata;
+        let location = run.location.view();
+        let r = borrow mut refs;
+        let done = await Async.blocking(() => metadataReferencesHeld(rm, location, r, tableKeys));
+        if (done.isErr()) { return Ok(null); }
     }
     // Each manifest list, then each manifest it names (or a format 1 snapshot names): read under the store, decoded
     // outside it.

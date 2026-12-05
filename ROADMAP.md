@@ -8370,3 +8370,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   expired lists removed; the 1.12 table has fewer keys and keeps its KEK; Java reads the same rows and row ids from
   both.
 - **Results:** 182 checks in the clear, 185 with `ENCRYPTED=1`.
+
+### 5 Dec 2026: M55 slice 4: the exit review's fixes; version 0.9.0 (ADR-0175)
+
+- **The review** (`docs/m55-exit-review.md`): no important finding, no path that deletes a file a kept snapshot needs;
+  4 minor and 4 nits.
+  - **Fixed:** pruning keeps a key another key names; removal's own status words; references collected off the event
+    loop; a list key without its length refused; tests and the Java check's manifest count.
+  - **Kept:** a changed `encryption.key-id` fails removal safely until old snapshots expire; keys pruned only with an
+    expiry.
+- Version 0.9.0.

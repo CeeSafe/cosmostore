@@ -659,6 +659,13 @@ check("wrapped: the expired snapshots' keys removed, the KEK kept",
       (int(expired_w.get("keys", "0")) < int(read_w.get("keys", "0")), expired_w.get("keks")),
       (True, read_w.get("keks")))
 lists_before = {name: lists_of(name) for name in ("engenc", "wrapped")}
+
+
+def manifests_of(name):
+    return [k for k in table_objects(name) if "/metadata/" in k and k.endswith(".avro") and "/metadata/snap-" not in k]
+
+
+manifests_before = {name: len(manifests_of(name)) for name in ("engenc", "wrapped")}
 tables.put_table_bucket_maintenance_configuration(tableBucketARN=arn, type="icebergUnreferencedFileRemoval",
     value={"status": "enabled", "settings": {"icebergUnreferencedFileRemoval": {"unreferencedDays": 1,
                                                                                  "nonCurrentDays": 1}}})
@@ -671,6 +678,8 @@ for name in ("engenc", "wrapped"):
     removal = tables.get_table_maintenance_job_status(tableBucketARN=arn, namespace="javans",
                                                       name=name)["status"].get("icebergUnreferencedFileRemoval", {})
     check("%s: unreferenced file removal Successful" % name, removal.get("status"), "Successful")
+    check("%s: the manifests only expired snapshots named removed too" % name,
+          len(manifests_of(name)) < manifests_before[name], True)
     kept = heads(name)
     check("%s after removal: every data file encrypted, every manifest a stream" % name,
           (sorted(set(kept["data"])), sorted(set(kept["manifest"]))), ([b"PARE"], [b"AGS1"]))
