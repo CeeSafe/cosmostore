@@ -8208,3 +8208,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   their place in the joined file, without being decoded. Not in v3, nor with a delete applying, as before.
 - **Test:** the join fallback's table encrypted under 16- and 32-byte keys is joined into one `PARE` file, two row
   groups with their ordinals, the first group's values as written.
+
+### 5 Dec 2026: M53 slice 5: the Iceberg Java check of deletes in encrypted tables (ADR-0171)
+
+- **Slice 5:** Java's engine writes, through the REST catalog, a v2 table with position and equality deletes, a v3
+  table with equality deletes, and a v3 table with a deletion vector, each encrypted. After compaction Java, reading
+  as Spark does, reads the rows left (with their row ids in v3), and nothing in the warehouse is in the clear but
+  manifest lists and metadata. The deletion vector's table is left, its status saying why.
+- **Results:** 150 checks in the clear, 153 with `ENCRYPTED=1`.

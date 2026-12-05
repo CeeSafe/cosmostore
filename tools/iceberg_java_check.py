@@ -496,6 +496,73 @@ check("engenc after: its merged file of several row groups", int(big.get("most-r
 small = encrypted_table("engenc32", 3, 10)
 check("engenc32 after: its merged file's keys 32 bytes", small.get("key-length"), "32")
 
+# Deletes in tables their engine encrypts (ADR-0171): Java's engine writes three files and then deletes rows, each
+# delete file Parquet AES_GCM_V1 under a key in its entry. Compaction reads them with those keys, applies them in its
+# merge, and writes everything encrypted. Java then reads the rows left, as Spark reads them: each delete file opened
+# with its key (Iceberg's generic reader opens one by its path alone, so it cannot).
+def wait_compaction(name):
+    tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name=name,
+        type="icebergCompaction",
+        value={"status": "enabled", "settings": {"icebergCompaction": {"targetFileSizeMB": 64, "strategy": "binpack"}}})
+    end = time.time() + 4 * day
+    status = {}
+    while time.time() < end:
+        status = tables.get_table_maintenance_job_status(tableBucketARN=arn, namespace="javans",
+                                                         name=name)["status"].get("icebergCompaction", {})
+        if status.get("status") in ("Successful", "Failed"):
+            return status
+        time.sleep(0.5)
+    return status
+
+
+def encrypted_deletes(name, deleted, row_ids):
+    tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name=name,
+                                               type="icebergCompaction", value={"status": "disabled"})
+    wrote, wrote_rows, wrote_ids = java(name + "-write")
+    want = sorted(f * 100000 + i for f in range(3) for i in range(10) if f * 100000 + i not in deleted)
+    check("%s: Java's engine wrote 3 files and its deletes, every delete file and manifest with a key" % name,
+          (wrote.get("files"), wrote.get("deletes-keyed"), wrote.get("manifests-keyed")), ("3", "true", "true"))
+    check("%s: Java reads its rows less those deleted" % name, sorted(wrote_ids), want)
+    before = heads(name)
+    check("%s before: every data and delete file encrypted (PARE)" % name, sorted(set(before["data"])), [b"PARE"])
+    check("%s before: every manifest an AES-GCM stream" % name, sorted(set(before["manifest"])), [b"AGS1"])
+    status = wait_compaction(name)
+    check("%s: compaction succeeded" % name, (status.get("status"), status.get("failureMessage", "")),
+          ("Successful", ""))
+    read, read_rows, read_ids = java(name + "-read")
+    check("%s after: one data file, every manifest and delete file left with a key" % name,
+          (read.get("files"), read.get("deletes-keyed"), read.get("manifests-keyed")), ("1", "true", "true"))
+    check("%s after: Java reads the same rows, the deletes applied" % name, sorted(read_ids), want)
+    if row_ids:
+        check("%s after: each row its row id, as before" % name, sorted(read_rows), sorted(wrote_rows))
+    check("%s after: a replace" % name, read.get("operation"), "replace")
+    after = heads(name)
+    check("%s after: every data and delete file encrypted (PARE)" % name, sorted(set(after["data"])), [b"PARE"])
+    check("%s after: every manifest an AES-GCM stream" % name, sorted(set(after["manifest"])), [b"AGS1"])
+    check("%s after: no object but data and delete files, manifests, lists and metadata" % name, after["other"], [])
+    return read
+
+
+made_del, _, _ = java("engdel-create")
+check("the encrypted tables with deletes made", made_del.get("made"), "true")
+# v2: two position delete files (rows 1 and 3 of the first file, row 2 of the second) and an equality delete (200005).
+encrypted_deletes("engdel2", {1, 3, 100002, 200005}, False)
+# v3: an equality delete (ids 5 and 100007); each row keeps its row id.
+encrypted_deletes("engdel3", {5, 100007}, True)
+# v3 with a deletion vector, as Java 1.10's engine writes one in an encrypted table: an AES-GCM stream whose key it
+# keeps nowhere, so that Java does not read its own table. Compaction leaves it as it is, and its status says why.
+tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="engdv",
+                                           type="icebergCompaction", value={"status": "disabled"})
+dv_wrote, _, _ = java("engdv-write")
+check("engdv: Java's deletion vector has no key, and Java does not read its table",
+      (dv_wrote.get("deletes-keyed"), "read-fails" in dv_wrote), ("false", True))
+dv_status = wait_compaction("engdv")
+check("engdv: compaction leaves it, its status saying why",
+      (dv_status.get("status"), "deletion vectors" in dv_status.get("failureMessage", "")), ("Successful", True))
+dv_read, _, _ = java("engdv-read")
+check("engdv after: its 3 files and its deletion vector as they were", (dv_read.get("files"), dv_read.get("delete-files")),
+      ("3", "1"))
+
 if encrypted:
     # Every file of the warehouse sealed under the table's KMS key: data, deletes, manifests, lists and metadata,
     # whoever wrote them; and the stored bytes are not the plaintext (a GET opens them).

@@ -1,5 +1,7 @@
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -69,6 +71,12 @@ import org.apache.iceberg.types.Types;
  * Iceberg 1.10 does ({@code EngineEncryptedTables}): three files appended, each Parquet AES_GCM_V1 under a 16-byte key
  * of its own, its manifests AES-GCM streams. It prints each row's id and row id, each live file's first row id, rows
  * and whether it has a key, and whether every manifest has one.
+ *
+ * <p>{@code engdel-create}, then for {@code engdel2}, {@code engdel3} and {@code engdv} {@code -write} and {@code -read}
+ * (ADR-0171): tables its engine encrypts, with deletes Java's engine writes: {@code engdel2} (v2) two position delete
+ * files and an equality delete file, {@code engdel3} (v3) an equality delete file, {@code engdv} (v3) a deletion
+ * vector. Each prints its live files and delete files, whether each has a key, and its rows read as Spark reads them
+ * (each delete file opened with its key), with their row ids in v3; or that Java does not read them.
  *
  * <p>usage: java V3Check ENDPOINT WAREHOUSE_ARN create|upgrade|ctas|rtas|calls|write|dvmerge-*|branches|read (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY set)
  */
@@ -301,6 +309,42 @@ public class V3Check {
         System.out.println("manifests-keyed " + (manifests > 0 && keyed));
         try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
             for (Record r : rows) System.out.println("id " + r.getField("id"));
+        }
+        print(table);
+    }
+
+    /**
+     * A table with deletes its engine encrypts (ADR-0171): `files`, `delete-files`, whether every delete file and
+     * manifest has a key, and each row read as Spark reads it (`id`, and `row <id> <row id>` with `rowIds`); or
+     * `read-fails <exception>`.
+     */
+    static void printDeletes(Table table, boolean rowIds) {
+        int files = 0;
+        Set<String> deletes = new HashSet<>();
+        boolean deletesKeyed = true;
+        for (FileScanTask t : table.newScan().planFiles()) {
+            files++;
+            for (DeleteFile d : t.deletes()) {
+                if (deletes.add(d.location()) && d.keyMetadata() == null) deletesKeyed = false;
+            }
+        }
+        System.out.println("files " + files);
+        System.out.println("delete-files " + deletes.size());
+        System.out.println("deletes-keyed " + deletesKeyed);
+        boolean keyed = true;
+        int manifests = 0;
+        for (ManifestFile m : table.currentSnapshot().allManifests(table.io())) {
+            manifests++;
+            if (m.keyMetadata() == null) keyed = false;
+        }
+        System.out.println("manifests-keyed " + (manifests > 0 && keyed));
+        try {
+            for (long[] r : org.apache.iceberg.data.EncryptedDeletes.rows(table, rowIds)) {
+                System.out.println("id " + r[0]);
+                if (rowIds) System.out.println("row " + r[0] + " " + r[1]);
+            }
+        } catch (Exception e) {
+            System.out.println("read-fails " + e.getClass().getSimpleName());
         }
         print(table);
     }
@@ -629,6 +673,43 @@ public class V3Check {
             printEncrypted(table, false);
         } else if (args[2].equals("engenc-read") || args[2].equals("engenc32-read")) {
             printEncrypted(encryptedTable(c, args[2].equals("engenc-read")), true);
+        } else if (args[2].equals("engdel-create")) {
+            // Three tables Java's engine encrypts under 16-byte keys: `engdel2` (v2), `engdel3` and `engdv` (v3).
+            for (String[] t : new String[][] {{"engdel2", "2"}, {"engdel3", "3"}, {"engdv", "3"}}) {
+                c.buildTable(TableIdentifier.of(Namespace.of("javans"), t[0]), SCHEMA)
+                    .withProperty("format-version", t[1]).create();
+            }
+            System.out.println("made true");
+        } else if (args[2].endsWith("-write") && args[2].startsWith("eng") && !args[2].startsWith("engenc")) {
+            // Three files of 10 rows, each its own append; then the table's deletes, each its own commit.
+            String n = args[2].substring(0, args[2].indexOf('-'));
+            Table table = EngineEncryptedTables.of(c.loadTable(TableIdentifier.of(Namespace.of("javans"), n)), 16);
+            List<DataFile> data = new ArrayList<>();
+            for (int f = 0; f < 3; f++) {
+                DataFile d = writeEncrypted(table, f * 100000L, 10);
+                table.newAppend().appendFile(d).commit();
+                data.add(d);
+            }
+            if (n.equals("engdel2")) {
+                // Rows 1 and 3 of the first file, and row 2 of the second, in two position delete files; id 200005.
+                table.newRowDelta().addDeletes(org.apache.iceberg.data.EncryptedDeletes.positions(table, data.get(0), 1, 3))
+                    .commit();
+                table.newRowDelta().addDeletes(org.apache.iceberg.data.EncryptedDeletes.positions(table, data.get(1), 2))
+                    .commit();
+                table.newRowDelta().addDeletes(org.apache.iceberg.data.EncryptedDeletes.ids(table, 200005)).commit();
+            } else if (n.equals("engdel3")) {
+                table.newRowDelta().addDeletes(org.apache.iceberg.data.EncryptedDeletes.ids(table, 5, 100007)).commit();
+            } else {
+                // Rows 2 and 4 of the first file, as a deletion vector Java keeps no key for.
+                table.newRowDelta().addDeletes(org.apache.iceberg.data.EncryptedDeletes.vector(table, data.get(0), 2, 4))
+                    .commit();
+            }
+            table.refresh();
+            printDeletes(table, !n.equals("engdel2"));
+        } else if (args[2].endsWith("-read") && args[2].startsWith("eng") && !args[2].startsWith("engenc")) {
+            String n = args[2].substring(0, args[2].indexOf('-'));
+            Table table = EngineEncryptedTables.of(c.loadTable(TableIdentifier.of(Namespace.of("javans"), n)), 16);
+            printDeletes(table, !n.equals("engdel2"));
         } else if (args[2].equals("read-v2pos")) {
             Table table = c.loadTable(TableIdentifier.of(Namespace.of("javans"), "v2pos"));
             try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {

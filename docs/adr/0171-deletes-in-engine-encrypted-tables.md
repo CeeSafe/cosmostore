@@ -157,3 +157,22 @@ F (the owner: "F.").
     under 16- and 32-byte keys, its second file with a page that does not read. It is joined into one `PARE` file
     under a new key; decrypted, two row groups of 46 rows, their ordinals 0 and 1, the first group's values
     FLAT_IDS's.
+- **Slice 5** (`V3Check.java`'s `engdel` phases, `org/apache/iceberg/data/EncryptedDeletes.java`,
+  `tools/iceberg_java_check.py`): the Iceberg Java check, Java's engine writing deletes in tables it encrypts
+  through the REST catalog (`EngineEncryptedTables`), with its own writer factories.
+  - **Reading as Spark does:** a delete filter that opens each delete file with its key (slice 1: Iceberg's generic
+    reader cannot).
+  - **`engdel2` (v2):** three files of 10 rows, then two position delete files (rows 1 and 3 of the first file, row
+    2 of the second) and an equality delete file (id 200005), each its own commit. Java reads the 26 rows left.
+    After compaction: one data file, Java reads the same 26 rows, the snapshot a replace, and every data file, delete
+    file and manifest left is encrypted, with its key in its entry.
+  - **`engdel3` (v3):** the same three files and an equality delete file (ids 5 and 100007). After compaction, one
+    file, the same 28 rows, each with the row id it had.
+  - **`engdv` (v3):** a deletion vector of the first file's rows 2 and 4, as Java writes it: no key, and Java does
+    not read its own table. Compaction succeeds and leaves the table as it is, its status naming the deletion
+    vectors.
+  - **In every table:** nothing in the warehouse but data and delete files, manifests, manifest lists and metadata
+    (and `engdv`'s Puffin file), and nothing in the clear but the manifest lists and metadata.
+  - **Not in the Java check:** a rewrite (slice 3) leaves a rewritten file only when a live data file is not
+    compacted in the same run, which Java's three small files do not give; the unit test covers it.
+  - **Results:** 150 checks pass in the clear (123 before), and 153 with `ENCRYPTED=1` (126 before).
