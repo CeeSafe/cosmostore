@@ -8149,3 +8149,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Still not done:** a table whose keys are wrapped by a KMS (Iceberg 1.10's REST catalog calls none), and the
   joins and delete rewrites of an encrypted table.
 - **Next:** the owner's choice of M53.
+
+### 5 Dec 2026: M53 proposed: ADR-0170, the recommendation restore drills on a timer
+
+- **The owner:** "Go ahead and propose M53".
+- **The items:**
+  - **A, restore drills on a timer (recommended).**
+  - **B:** a second route for the alerts.
+  - **C:** `ExistingObjectReplication`.
+  - **D:** a Glue Data Catalog.
+  - **F:** deletes in engine-encrypted tables (joins and delete rewrites, written encrypted); the feature to take if
+    not A.
+  - **G:** KMS-wrapped keys, waiting for an engine that writes them.
+- **For the owner:** which item is M53.
