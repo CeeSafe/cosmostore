@@ -8244,3 +8244,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Still not done:** KMS-wrapped keys (ADR-0170's G); deletion vectors in encrypted tables, until a Java keeps their
   keys.
 - **Next:** the owner's choice of M54.
+
+### 5 Dec 2026: M54 proposed: ADR-0172, the recommendation restore drills on a timer
+
+- **The owner:** "Go ahead and propose M54".
+- **The items:**
+  - **A, restore drills on a timer (recommended).**
+  - **B:** a second route for the alerts.
+  - **C:** `ExistingObjectReplication`.
+  - **D:** a Glue Data Catalog.
+  - **G:** KMS-wrapped keys, waiting for an engine that writes them.
+- **Apart from M54:** whether to report Iceberg 1.10's two gaps upstream, the owner's to send.
+- **For the owner:** which item is M54.
