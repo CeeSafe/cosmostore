@@ -94,6 +94,32 @@ fn manifestListKeyOf(m: borrow Json, id: Slice<u8>, kekId: Slice<u8>, kek: Slice
 const WRAPPED_KEYS_NOT_HELD: StringView =
     "The table is encrypted by its engine with keys wrapped under a KMS key not held here, or that do not open; nothing was compacted.";
 
+/// Why a run leaves a table whose key-encryption key is due to be replaced (730 days old) while the KMS key that would
+/// wrap the new one is being removed here: it could not commit (the M54 exit review's M3).
+const KEK_NOT_REPLACED: StringView =
+    "The table's key-encryption key is due to be replaced, and the KMS key that would wrap a new one is being removed here; nothing was compacted.";
+
+/// Why `wrappedKeysOf` gave none, when the status should say so apart: a KEK of 24 bytes (lib/std has no AES-192).
+const WRAPPED_KEK_LENGTH: u8 = 1;
+
+/// A KEK's `KEY_TIMESTAMP` as milliseconds: decimal, at most `i64`'s largest (the M54 exit review's I1: a larger one
+/// would overflow its age); null otherwise.
+fn kekStamp(text: Slice<u8>) -> i64? {
+    let t = parseDecimal(text) ?? { return null; };
+    if (t > 9223372036854775807) { return null; }
+    return Some(truncate<i64>(t));
+}
+
+/// Whether a KEK stamped `stamp` is still used for new keys at `nowMs`, as Java's manager reuses one for 730 days. A
+/// stamp after `nowMs` is young, as Java's subtraction makes it.
+fn kekYoung(stamp: i64, nowMs: i64) -> bool => nowMs < stamp || nowMs - stamp < KEK_LIFESPAN_MS;
+
+/// Whether a run at `nowMs` would need a new KEK it cannot wrap: the table's is old, and the KMS key is being removed.
+fn kekNotReplaceable(keys: borrow WrappedKeys, kms: Slice<MasterKey>, nowMs: i64) -> bool {
+    let stamp = kekStamp(keys.kekTimestamp.view()) ?? { return true; };
+    return !kekYoung(stamp, nowMs) && kmsKeyOf(kms, keys.master.view(), true).isNull();
+}
+
 /// A table's wrapped keys as compaction uses them (ADR-0173 §2, §3): the table's key as its `encryption.key-id`
 /// states it and the name of this server's KMS key it names; the KEK of the current snapshot's manifest list, unwrapped,
 /// with its id and `KEY_TIMESTAMP`; and that manifest list's key metadata, opened.
@@ -108,7 +134,13 @@ struct WrappedKeys {
 
 /// Table metadata `m`'s wrapped keys, for its snapshot `snapshot`, unwrapped with this server's KMS keys `kms`; null
 /// when its `encryption.key-id` is not a key here, the snapshot names no key, or a key is missing or does not open.
-fn wrappedKeysOf(m: borrow Json, snapshot: i64, kms: Slice<MasterKey>) -> Result<WrappedKeys?, AllocError> {
+/// `reason` is set to WRAPPED_KEK_LENGTH for a KEK of a length not read here.
+fn wrappedKeysOf(
+    m: borrow Json,
+    snapshot: i64,
+    kms: Slice<MasterKey>,
+    reason: borrow mut u8,
+) -> Result<WrappedKeys?, AllocError> {
     let props = jsonMember(m, "properties") ?? { return Ok(null); };
     let tableKeyId = jsonMemberText(props, "encryption.key-id") ?? { return Ok(null); };
     let name = kmsKeyNameOf(tableKeyId) ?? { return Ok(null); };
@@ -121,10 +153,14 @@ fn wrappedKeysOf(m: borrow Json, snapshot: i64, kms: Slice<MasterKey>) -> Result
     let kekEntry = wrappedKeyOf(m, listKey.encryptedBy.view())? ?? { return Ok(null); };
     if (kekEntry.encryptedBy.view() != tableKeyId) { return Ok(null); }
     let timestamp = kekEntry.timestamp ?? { return Ok(null); };
+    if (kekStamp(timestamp.view()).isNull()) { return Ok(null); }
     if (kmsBlobName(kekEntry.sealed.view()) != Some(name.view())) { return Ok(null); }
     let noContext: Json? = null;
     let kek = kmsOpen(master, kekEntry.sealed.view(), borrow noContext)? ?? { return Ok(null); };
-    if (kek.bytes.length != 16 && kek.bytes.length != 32) { return Ok(null); }
+    if (kek.bytes.length != 16 && kek.bytes.length != 32) {
+        if (kek.bytes.length == 24) { *reason = WRAPPED_KEK_LENGTH; }
+        return Ok(null);
+    }
     let listKeyMetadata = openSealed(listKey.sealed.view(), kek.view(), timestamp.view())? ?? { return Ok(null); };
     if ((parseKeyMetadata(listKeyMetadata.view())?).isNull()) { return Ok(null); }
     return Ok(Some(WrappedKeys {
@@ -195,9 +231,8 @@ fn wrapList(
     };
     var entries = Vector<Json>.create();
     // The KEK: the table's while it is younger than its lifespan, else a new one, as Java's manager makes them.
-    let made = parseDecimal(keys.kekTimestamp.view());
-    let young = match (made) {
-        Some(t) => nowMs - truncate<i64>(t) < KEK_LIFESPAN_MS,
+    let young = match (kekStamp(keys.kekTimestamp.view())) {
+        Some(t) => kekYoung(t, nowMs),
         null => false,
     };
     var kek = secretBytesOf(keys.kek.view())?;

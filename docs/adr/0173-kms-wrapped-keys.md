@@ -37,7 +37,9 @@ G (the owner: "G.").
    to what Iceberg calls).
    - **The protocol:** KMS's JSON 1.1 (`X-Amz-Target: TrentService.Encrypt` / `.Decrypt`), SigV4 for service `kms`,
      at the S3 port's root, told apart by its target as STS is. An engine sets `kms.endpoint` to it (`AwsProperties.KMS_ENDPOINT`).
-   - **Who may call:** any key of the server's credentials, as for SSE-KMS.
+   - **Who may call:** the account's own keys; a user, or a role's session, as its identity policies allow
+     `kms:Encrypt` or `kms:Decrypt` on the key's ARN (revised by the M54 exit review's M1: "any key, as for SSE-KMS"
+     did not hold, since SSE-KMS reaches a key only after S3's authorization).
    - **A key's name:** its ARN (`arn:aws:kms:<region>:000000000000:key/<name>`) or its bare name.
    - **The ciphertext blob is cosmostore's own,** opaque as KMS's: a version byte, the key's name, a 12-byte nonce,
      and the AES-256-GCM ciphertext and tag, its AAD the key's name and the encryption context. `Decrypt` checks the
@@ -172,3 +174,13 @@ G (the owner: "G.").
   - **Noted:** Iceberg 1.12 now keeps a deletion vector's key in its entry (`BaseDVFileWriter`), so M53's gap is
     Java 1.10's. Reading keyed deletion vectors stays out of M54 (ADR-0171's revision).
   - **Results:** 171 checks pass in the clear (155 before), and 174 with `ENCRYPTED=1` (158 before).
+- **The exit review's fixes** (`docs/m54-exit-review.md`):
+  - **I1, a KEK's stamp:** a decimal within `i64` or the table's keys do not open; its age compared without overflow.
+  - **M1, who may call the KMS API:** identity policies for `kms:Encrypt` and `kms:Decrypt` on the key's ARN.
+  - **M2:** a table with wrapped keys has every new file encrypted, at the table's key length, even before its entries
+    hold keys.
+  - **M3:** a KEK due to be replaced while its KMS key is being removed leaves the table at planning
+    (`KEK_NOT_REPLACED`).
+  - **M4:** the KMS API's plaintext keys held in `SecretBytes`.
+  - **N1, N2:** a KMS-shaped error for a body too large; a 24-byte KEK's own status.
+  - Version 0.8.0.

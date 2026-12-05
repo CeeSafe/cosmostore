@@ -143,7 +143,56 @@ fn kmsArnOf(region: Slice<u8>, name: Slice<u8>) -> Result<Vector<u8>, AllocError
     return Ok(out);
 }
 
-/// KMS's `Encrypt` and `Decrypt` (ADR-0173 §1): any key of the server's credentials may call, as for SSE-KMS.
+/// The text of member `name` of `j`, moved out to be wiped; empty when there is none.
+fn takeKmsText(j: borrow mut Json, name: StringView) -> SecretBytes {
+    match (j) {
+        Json.Object(members) => {
+            for (i in 0..members.length) {
+                if (members[i].key.view() != name.bytes()) { continue; }
+                match (borrow mut members[i].value) {
+                    Json.Text(t) => { return SecretBytes { bytes: replace(mut t, Vector<u8>.create()) }; }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return noSecretBytes();
+}
+
+/// Whether the caller may use KMS key `name` for `action` (`kms:Encrypt`, `kms:Decrypt`), as S3 Tables decides an
+/// identity (ADR-0088 §2; the M54 exit review's M1): the account's own keys may; a user, or a role's session, needs its
+/// policies to allow the action on the key's ARN; a revoked key may not.
+fn kmsAllowed(
+    app: borrow S3App,
+    req: borrow S3Request,
+    auth: borrow Authenticated,
+    body: Slice<u8>,
+    action: StringView,
+    region: Slice<u8>,
+    name: Slice<u8>,
+) -> Result<bool, S3Fail> {
+    let who = match (borrow auth.session) {
+        Some(s) => sessionRequester(app, auth.key, null, s)?,
+        null => requesterOf(auth.key, null),
+    };
+    if (who.key.isNull()) { return Ok(false); }
+    let caller = tablesCallerOf(app, req, borrow who, body)?;
+    if (caller.revoked) { return Ok(false); }
+    let account = !caller.role && caller.user.length == 0;
+    if (account) { return Ok(true); }
+    // The key as identity policies keep a KMS key's ARN: `kms:<name>`, any region and account.
+    var resource = copyBytes("kms:".bytes())?;
+    resource.extend(name)?;
+    let _ = region;
+    return Ok(match (identityVerdict(borrow caller, borrow caller.facts, action, resource.view())) {
+        PolicyDecision.Allow => true,
+        _ => false,
+    });
+}
+
+/// KMS's `Encrypt` and `Decrypt` (ADR-0173 §1): the account's keys may call; a user or a role's session as its
+/// policies allow `kms:Encrypt` or `kms:Decrypt` on the key (the M54 exit review's M1).
 async fn serveKms(
     app: borrow S3App,
     req: borrow S3Request,
@@ -151,7 +200,21 @@ async fn serveKms(
     requestId: Slice<u8>,
 ) -> Result<void, S3Fail> {
     let unsigned = Authenticated { payload: PayloadMode.Unsigned, signer: null, key: null, session: null };
-    let body = await readSmallBody(unsigned, exchange, KMS_MAX_BODY)?;
+    // Held as a secret: an Encrypt's body carries the key it wraps (the M54 exit review's M4).
+    let body = SecretBytes {
+        bytes: match (await readSmallBody(unsigned, exchange, KMS_MAX_BODY)) {
+            Ok(b) => b,
+            Err(_) => {
+                return await kmsError(
+                    exchange,
+                    400,
+                    "ValidationException",
+                    "The request's body is too large.",
+                    requestId,
+                );
+            }
+        },
+    };
     var hash = Vector<u8>.create();
     appendHexBytes(mut hash, Sha256.of(body.view())[..])?;
     if (req.isAnonymous()) {
@@ -164,8 +227,14 @@ async fn serveKms(
         );
     }
     let now = Clock.unixMillis() / 1000;
-    match (req.authenticate(app.credentials.get().view(), app.stsKeys.get().view(), now, "kms", Some(hash.view()))) {
-        Ok(_) => {}
+    let auth = match (req.authenticate(
+        app.credentials.get().view(),
+        app.stsKeys.get().view(),
+        now,
+        "kms",
+        Some(hash.view()),
+    )) {
+        Ok(a) => a,
         Err(code) => {
             let name = match (code) {
                 S3Code.InvalidAccessKeyId => "UnrecognizedClientException",
@@ -174,7 +243,7 @@ async fn serveKms(
             };
             return await kmsError(exchange, 400, name, s3Message(code), requestId);
         }
-    }
+    };
     let target = headerOf(req, "x-amz-target") ?? "".bytes();
     let encrypt = target == "TrentService.Encrypt".bytes();
     let decrypt = target == "TrentService.Decrypt".bytes();
@@ -187,7 +256,7 @@ async fn serveKms(
             requestId,
         );
     }
-    let json = match (parseJson(body.view())?) {
+    var json = match (parseJson(body.view())?) {
         Some(j) => j,
         null => { return await kmsError(exchange, 400, "SerializationException", "The body is not JSON.", requestId); }
     };
@@ -228,13 +297,17 @@ async fn serveKms(
         let name = kmsKeyNameOf(keyText) ?? {
             return await kmsError(exchange, 400, "NotFoundException", "No such key.", requestId);
         };
+        if (!(kmsAllowed(app, req, borrow auth, body.view(), "kms:Encrypt", region, name.view())?)) {
+            return await kmsError(exchange, 400, "AccessDeniedException", "Not allowed on this key.", requestId);
+        }
         let key = kmsKeyOf(keys, name.view(), true) ?? {
             return await kmsError(exchange, 400, "NotFoundException", "No such key.", requestId);
         };
-        let plainText = jsonMemberText(borrow json, "Plaintext") ?? "".bytes();
+        // The key to wrap taken out of the parsed body, to be wiped (the M54 exit review's M4).
+        let plainText = takeKmsText(mut json, "Plaintext");
         var plain = SecretBytes { bytes: Vector<u8>.create() };
         if (!(decodeBase64(
-            plainText,
+            plainText.view(),
             mut plain.bytes,
         )?) || plain.bytes.length == 0 || plain.bytes.length > KMS_MAX_PLAINTEXT) {
             return await kmsError(
@@ -285,16 +358,25 @@ async fn serveKms(
             }
             null => {}
         }
+        if (!(kmsAllowed(app, req, borrow auth, body.view(), "kms:Decrypt", region, name)?)) {
+            return await kmsError(exchange, 400, "AccessDeniedException", "Not allowed on this key.", requestId);
+        }
         let key = kmsKeyOf(keys, name, false) ?? {
             return await kmsError(exchange, 400, "NotFoundException", "No such key.", requestId);
         };
         let plain = kmsOpen(key, blob.view(), borrow context)? ?? {
             return await kmsError(exchange, 400, "InvalidCiphertextException", "The blob does not open.", requestId);
         };
-        var text = Vector<u8>.create();
-        appendBase64(mut text, plain.view())?;
-        jsonSet(mut answer, "Plaintext", Json.Text(text))?;
-        jsonSet(mut answer, "KeyId", Json.Text(kmsArnOf(region, name)?))?;
+        // The answer written straight into a secret, so the key it carries is wiped (the M54 exit review's M4).
+        var out = SecretBytes { bytes: copyBytes("{\"Plaintext\":\"".bytes())? };
+        appendBase64(mut out.bytes, plain.view())?;
+        out.bytes.extend("\",\"KeyId\":".bytes())?;
+        writeJsonText(mut out.bytes, kmsArnOf(region, name)?.view())?;
+        out.bytes.extend(",\"EncryptionAlgorithm\":\"SYMMETRIC_DEFAULT\"}".bytes())?;
+        exchange.header("content-type", "application/x-amz-json-1.1".bytes())?;
+        exchange.header("x-amzn-requestid", requestId)?;
+        await exchange.send(statusOf(200), out.view())?;
+        return Ok();
     }
     jsonSet(mut answer, "EncryptionAlgorithm", jsonString(KMS_ALGORITHM.bytes())?)?;
     var out = SecretBytes { bytes: Vector<u8>.create() };

@@ -887,6 +887,13 @@ aws iam put-user-policy --user-name dev --policy-name self-only --policy-documen
 check "listed" "$(aws iam list-users --query 'Users[?UserName==`dev`].UserName' --output text 2>&1)" dev
 sleep 3
 dev() { ( export AWS_ACCESS_KEY_ID="$devid" AWS_SECRET_ACCESS_KEY="$devsecret"; "$@" ); }
+# KMS for a user (ADR-0173 §1, the M54 exit review's M1): refused without a policy that allows it on the key.
+check "a user's KMS Decrypt, not allowed" "$(dev aws kms decrypt --ciphertext-blob fileb://kek.blob 2>&1 | sed -n 's/.*error occurred (\([A-Za-z0-9]*\)).*/\1/p' | head -1)" AccessDeniedException
+aws iam put-user-policy --user-name dev --policy-name kms-orders --policy-document '{"Version":"2012-10-17","Statement":{"Effect":"Allow","Action":"kms:Decrypt","Resource":"arn:aws:kms:us-east-1:000000000000:key/orders"}}' > /dev/null 2>&1
+sleep 3
+check "a user's KMS Decrypt, allowed on its key" "$(dev aws kms decrypt --ciphertext-blob fileb://kek.blob --query Plaintext --output text 2>/dev/null | base64 --decode | cmp -s - kek.bin && echo same)" same
+check "a user's KMS Encrypt, not allowed" "$(dev aws kms encrypt --key-id orders --plaintext fileb://kek.bin 2>&1 | sed -n 's/.*error occurred (\([A-Za-z0-9]*\)).*/\1/p' | head -1)" AccessDeniedException
+aws iam delete-user-policy --user-name dev --policy-name kms-orders > /dev/null 2>&1
 check "its key lists what its policy allows" "$(dev aws s3api list-objects-v2 --bucket smoke --max-keys 1 --query KeyCount --output text 2>&1)" 1
 check "and no more" "$(dev code s3api put-object --bucket smoke --key iam.txt --body sse.txt)" AccessDenied
 check "nor lists the users with a policy on itself" "$(dev code iam list-users)" AccessDenied

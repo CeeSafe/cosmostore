@@ -257,19 +257,31 @@ fn planCompaction(
         }
     };
     let snapshot = jsonMemberI64(borrow m, "current-snapshot-id") ?? -1;
+    if (snapshot < 0) { return Ok(null); }
     // A table whose keys its engine wraps with a KMS (ADR-0167, ADR-0173 §2): read when its key is one of this
     // server's KMS keys and its keys open; else left as it is, its status saying why.
     var wrapped: WrappedKeys? = null;
     if (engineEncrypted(borrow m)) {
-        wrapped = match (wrappedKeysOf(borrow m, snapshot, sealing.kms)?) {
+        var reason: u8 = 0;
+        wrapped = match (wrappedKeysOf(borrow m, snapshot, sealing.kms, mut reason)?) {
             Some(w) => Some(w),
             null => {
-                writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", WRAPPED_KEYS_NOT_HELD, nowMs)?;
+                let why = if (reason == WRAPPED_KEK_LENGTH) ENGINE_KEY_LENGTH else WRAPPED_KEYS_NOT_HELD;
+                writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", why, nowMs)?;
                 return Ok(null);
             }
         };
+        // A KEK due to be replaced that cannot be (the M54 exit review's M3): left before any work is done.
+        match (wrapped.asBorrow()) {
+            Some(w) => {
+                if (kekNotReplaceable(w, sealing.kms, nowMs)) {
+                    writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", KEK_NOT_REPLACED, nowMs)?;
+                    return Ok(null);
+                }
+            }
+            null => {}
+        }
     }
-    if (snapshot < 0) { return Ok(null); }
     // A v3 table is compacted only once its row lineage is kept (ADR-0122 §3); until then, as it is.
     if ((jsonMemberI64(borrow m, "format-version") ?? 1) > COMPACTION_MAX_FORMAT) { return Ok(null); }
     let listPath = match (snapshotListPath(borrow m, snapshot)) {
@@ -338,6 +350,16 @@ fn planCompaction(
     if (holdsKeyMetadata(borrow list, manifests.view())) {
         let length = engineKeyLengthOf(borrow m) ?? 0;
         if (length == 0 || !keyLengthWritten(length)) {
+            writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", ENGINE_KEY_LENGTH, nowMs)?;
+            return Ok(null);
+        }
+        engineKeyLength = length;
+    }
+    // A table with wrapped keys has every file it gains encrypted, even when no entry it holds has a key yet (the M54
+    // exit review's M2).
+    if (wrapped.isSome() && engineKeyLength == 0) {
+        let length = engineKeyLengthOf(borrow m) ?? 0;
+        if (!keyLengthWritten(length)) {
             writeJobStatus(store, hidden.view(), id.view(), COMPACTION, "Failed", ENGINE_KEY_LENGTH, nowMs)?;
             return Ok(null);
         }
@@ -2871,8 +2893,7 @@ fn commitWritten(
         Some(w) => {
             let tableKeys = plan.keys.share();
             let k = tableKeys.keys();
-            let length = if (plan.engineKeyLength > 0) plan.engineKeyLength else 16;
-            let wl = wrapList(listBytes.view(), length, w, k.kms, nowMs)? ?? { return Ok(false); };
+            let wl = wrapList(listBytes.view(), plan.engineKeyLength, w, k.kms, nowMs)? ?? { return Ok(false); };
             listKeyId = Some(wl.keyId);
             newKeys = wl.entries;
             wl.bytes

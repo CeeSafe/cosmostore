@@ -8297,3 +8297,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **Found and fixed:** the catalog refused a KEK wrapped by the table's own KMS key (an M51 gap); 1.12 reads a file
     length in every key, so compaction writes one in such tables.
 - **Results:** 171 checks in the clear, 174 with `ENCRYPTED=1`.
+
+### 5 Dec 2026: M54 slice 6: the exit review's fixes; version 0.8.0 (ADR-0173)
+
+- **The review** (`docs/m54-exit-review.md`): 1 important finding, 4 minor and 4 nits.
+  - **Fixed:**
+    - a KEK stamp past `i64` would have overflowed and panicked the run: such a table is now left with its status;
+    - the KMS API applies identity policies (`kms:Encrypt`, `kms:Decrypt` on the key's ARN) to users and sessions;
+    - a table with wrapped keys never gets files in the clear;
+    - a KEK that cannot be replaced is found at planning;
+    - the KMS API's plaintext keys are wiped.
+  - **Tests:** the stamps, a retiring key with an old and a young KEK, key lengths; the S3 smoke's user refused and
+    allowed by policy.
+- Version 0.8.0.
