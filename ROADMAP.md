@@ -8408,3 +8408,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **H:** keyed deletion vectors, as Iceberg 1.12 writes them; the feature to take if not A.
   - **J:** replication of encrypted tables.
 - **For the owner:** which item is M56.
+
+### 5 Dec 2026: M56 started (the owner's choice, H): ADR-0177 proposed, keyed deletion vectors
+
+- **The owner:** "H."
+- **Found in Iceberg 1.12's sources:** a deletion vector's Puffin file is an `AGS1` stream; its `file_size_in_bytes`
+  and its key's length are the stored length; its blob's offset and length are in the plaintext.
+- **ADR-0177's defaults:**
+  - keyed deletion vectors read and applied in merges;
+  - v3 rewrites in tables with wrapped keys write them keyed, as 1.12 does; still off in 1.10-encrypted v3 tables;
+  - five slices;
+  - version 0.10.0.
+- **For the owner:** go with these defaults, or change them.

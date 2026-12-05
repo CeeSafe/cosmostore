@@ -1,6 +1,7 @@
 # ADR-0176: M56 proposed
 
-**Status:** proposed, 5 Dec 2026, after M55 was closed (the owner: "Go ahead and propose M56").
+**Status:** decided, 5 Dec 2026: M56 is H, keyed deletion vectors (the owner: "H."), designed in ADR-0177. Proposed
+the same day, after M55 was closed (the owner: "Go ahead and propose M56").
 
 ## Context
 
