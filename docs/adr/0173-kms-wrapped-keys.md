@@ -1,6 +1,7 @@
 # ADR-0173: KMS-wrapped keys (M54)
 
-**Status:** proposed, 5 Dec 2026. M54 is ADR-0172's item G (the owner: "G.").
+**Status:** proposed, 5 Dec 2026; its defaults taken by the owner ("go with these defaults"). M54 is ADR-0172's item
+G (the owner: "G.").
 
 ## Context
 
@@ -35,7 +36,7 @@
 1. **cosmostore serves AWS KMS's `Encrypt` and `Decrypt`** over the keys of `--kms-key-file` (ADR-0169 §1, narrowed
    to what Iceberg calls).
    - **The protocol:** KMS's JSON 1.1 (`X-Amz-Target: TrentService.Encrypt` / `.Decrypt`), SigV4 for service `kms`,
-     at the S3 port's root, told apart by its target as STS is. An engine sets `client.kms.endpoint` to it.
+     at the S3 port's root, told apart by its target as STS is. An engine sets `kms.endpoint` to it (`AwsProperties.KMS_ENDPOINT`).
    - **Who may call:** any key of the server's credentials, as for SSE-KMS.
    - **A key's name:** its ARN (`arn:aws:kms:<region>:000000000000:key/<name>`) or its bare name.
    - **The ciphertext blob is cosmostore's own,** opaque as KMS's: a version byte, the key's name, a 12-byte nonce,
@@ -98,3 +99,27 @@
   all. One that uses another KMS gets them left, with a status saying so.
 - **This server becomes a KMS** for its own keys: the `--kms-key-file` keys are then what every such table's keys hang
   from, as they already are for SSE-KMS. Losing that file loses those tables, as it loses SSE-KMS objects today.
+
+## As built
+
+- **Slice 1** (`tools/iceberg_java12`, `tools/wrapped_java_fixture.sh`, `src/s3/wrapped_java_fixtures.cee`,
+  `src/s3/table_wrapped_keys.cee`): Iceberg 1.12's formats pinned against its own bytes.
+  - **The module:** `tools/iceberg_java12`, Iceberg 1.12.0 and Parquet 1.17.1, beside the 1.10 one. Its
+    `WrappedTables` wraps a table's operations as an engine wires 1.12's encryption: the manager made by
+    `EncryptionUtil.createEncryptionManager` from the table's current `encryption-keys` and properties, made again
+    whenever the metadata changes, so that it knows each commit's new keys.
+  - **The fixture:** an in-memory catalog's v3 table with `encryption.key-id`, one append by Java's engine. Its KMS is
+    the fixture's own, so that the KEK is known.
+  - **Found:**
+    - **1.12's `StandardKeyMetadata` has a third field,** `file_length` (a union of null and long). A manifest list's
+      key metadata states the list's stored length, which Java opens the stream by. `parseKeyMetadata` takes it
+      (1.10's records end after the AAD prefix; a record with the field and no length ends in a 0), `keyMetadataFileLength`
+      reads it, and `keyMetadataWithLength` writes it.
+    - **Sealing** is Iceberg's `Ciphers`: a 12-byte nonce, the ciphertext, a 16-byte tag. A manifest list's key
+      metadata is sealed under the KEK with the KEK's `KEY_TIMESTAMP` text as AAD.
+    - **`encryption-keys`** after one append: the KEK (`encrypted-by-id` the table's key id, a `KEY_TIMESTAMP`) and
+      the manifest list's key (`encrypted-by-id` the KEK's id, no properties); the snapshot's `key-id` names the
+      latter.
+  - **Tests:** Java's manifest list key opened through its KEK and timestamp is the one Java opens, and the manifest
+    list it opens is the one Java reads; not under another KEK, timestamp or key id; sealing here opens only with its
+    AAD, a new nonce each time, under 16- and 32-byte keys.

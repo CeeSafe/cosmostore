@@ -1,0 +1,97 @@
+// KMS-wrapped keys as Iceberg Java 1.12 writes them (ADR-0173 slice 1), against its own bytes
+// (wrapped_java_fixtures.cee): its manifest list's key opened through its KEK, and its manifest list through that key.
+
+/// Java's table metadata, parsed.
+fn wrappedJavaMetadata() -> Json => parseJson(fixtureBytes(WRAPPED_JAVA_METADATA[..]).view())!!;
+
+/// The current snapshot's `key-id`, and the id of the KEK that key names.
+struct SnapshotKeyIds {
+    key: Vector<u8>;
+    kek: Vector<u8>;
+}
+
+fn snapshotKeyIds(m: borrow Json) -> SnapshotKeyIds {
+    let current = jsonMemberI64(m, "current-snapshot-id")!;
+    var key = Vector<u8>.create();
+    for (s in memberItems(m, "snapshots")!.view()) {
+        if (jsonMemberI64(s, "snapshot-id") == Some(current)) { key = copyBytes(jsonMemberText(s, "key-id")!)!; }
+    }
+    let wrapped = wrappedKeyOf(m, key.view())!!;
+    return SnapshotKeyIds { key: key, kek: copyBytes(wrapped.encryptedBy.view())! };
+}
+
+/// The manifest list's key, opened through Java's KEK with its timestamp, is the one Java opens; under it, the manifest
+/// list as stored is the one Java reads.
+@test
+fn javaManifestListKeyOpens() -> Result<void, TestFailure> {
+    let m = wrappedJavaMetadata();
+    let ids = snapshotKeyIds(borrow m);
+    let kek = fixtureBytes(WRAPPED_JAVA_KEK[..]);
+    Check.equalU64(16, kek.length as u64)?;
+    // The KEK: encrypted by the table's key, with a timestamp.
+    let wrapping = wrappedKeyOf(borrow m, ids.kek.view())! ?? { return Err(TestFailure.create("the KEK")); };
+    Check.equalBytes("tablekey".bytes(), wrapping.encryptedBy.view())?;
+    Check.isTrue(wrapping.timestamp.isSome(), "its KEY_TIMESTAMP")?;
+    let key = manifestListKeyOf(borrow m, ids.key.view(), ids.kek.view(), kek.view())! ?? {
+        return Err(TestFailure.create("the manifest list's key opens"));
+    };
+    let java = parseKeyMetadata(fixtureBytes(WRAPPED_JAVA_LIST_KEY[..]).view())!!;
+    Check.equalBytes(java.key.view(), key.key.view())?;
+    Check.equalBytes(java.aadPrefix.view(), key.aadPrefix.view())?;
+    let stored = fixtureBytes(WRAPPED_JAVA_LIST[..]);
+    // Its key metadata states the list's stored length (1.12's third field), which Java opens the stream by.
+    let opened = fixtureBytes(WRAPPED_JAVA_LIST_KEY[..]);
+    Check.equalI64(truncate<i64>(stored.length), keyMetadataFileLength(opened.view()) ?? -1)?;
+    let again = keyMetadataWithLength(key.key.view(), key.aadPrefix.view(), stored.length as u64)!;
+    Check.equalBytes(opened.view(), again.view())?;
+    Check.equalText("AGS1", StringView.fromUtf8(stored.view()[0..4]) ?? "")?;
+    let list = openGcmStream(stored.view(), borrow key, 16777216)! ?? {
+        return Err(TestFailure.create("the manifest list opens"));
+    };
+    Check.equalBytes(fixtureBytes(WRAPPED_JAVA_LIST_PLAIN[..]).view(), list.view())?;
+    // An Avro file of one manifest: its entry with its own key.
+    let read = readAvro(list.view())!;
+    Check.equalU64(1, read.records.length as u64)?;
+    Check.isTrue(keyMetadataIn(borrow read.records[0]).isSome(), "its manifest's key")?;
+    return Ok();
+}
+
+/// Not opened: under another KEK, with another timestamp, naming another KEK, or a key id that is not there.
+@test
+fn javaManifestListKeyRefused() -> Result<void, TestFailure> {
+    let m = wrappedJavaMetadata();
+    let ids = snapshotKeyIds(borrow m);
+    var kek = fixtureBytes(WRAPPED_JAVA_KEK[..]);
+    let wrapping = wrappedKeyOf(borrow m, ids.kek.view())!!;
+    let key = wrappedKeyOf(borrow m, ids.key.view())!!;
+    let timestamp = wrapping.timestamp!;
+    Check.isTrue(openSealed(key.sealed.view(), kek.view(), timestamp.view())!.isSome(), "as written")?;
+    Check.isTrue(openSealed(key.sealed.view(), kek.view(), "1".bytes())!.isNull(), "another timestamp")?;
+    Check.isTrue(manifestListKeyOf(borrow m, ids.key.view(), ids.key.view(), kek.view())!.isNull(), "another KEK id")?;
+    Check.isTrue(manifestListKeyOf(borrow m, "nokey".bytes(), ids.kek.view(), kek.view())!.isNull(), "no such key")?;
+    kek[0] = kek[0] ^ 1;
+    Check.isTrue(manifestListKeyOf(borrow m, ids.key.view(), ids.kek.view(), kek.view())!.isNull(), "another KEK")?;
+    return Ok();
+}
+
+/// Sealed here as Iceberg's `Ciphers` seal, under 16- and 32-byte keys: opened again with the same AAD only, and each
+/// sealing new.
+@test
+fn sealedKeysOpen() -> Result<void, TestFailure> {
+    for (length in [16usize, 32]) {
+        let key = newFileKey(length)!!;
+        let plain = keyMetadataOf(key.key.view(), key.aadPrefix.view())!;
+        let a = sealWith(plain.view(), key.key.view(), "1796467285900".bytes())!!;
+        let b = sealWith(plain.view(), key.key.view(), "1796467285900".bytes())!!;
+        Check.equalU64((plain.length + 28) as u64, a.length as u64)?;
+        Check.isTrue(a.view() != b.view(), "a new nonce each time")?;
+        let opened = openSealed(a.view(), key.key.view(), "1796467285900".bytes())!!;
+        Check.equalBytes(plain.view(), opened.view())?;
+        Check.isTrue(openSealed(a.view(), key.key.view(), "1796467285901".bytes())!.isNull(), "another AAD")?;
+    }
+    // A 24-byte key is not one sealed here.
+    var key24 = Vector<u8>.create();
+    key24.resize(24, 1)!;
+    Check.isTrue(sealWith("x".bytes(), key24.view(), "".bytes())!.isNull(), "24 bytes")?;
+    return Ok();
+}

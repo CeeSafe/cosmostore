@@ -1,0 +1,90 @@
+// KMS-wrapped keys as Iceberg Java 1.12 writes them (ADR-0173): a table's `encryption-keys` hold key-encryption keys
+// (KEKs), each wrapped by the KMS under the table's `encryption.key-id` and stamped with its `KEY_TIMESTAMP`, and each
+// manifest list's key metadata, sealed under a KEK with that timestamp as its AAD. A snapshot's `key-id` names its
+// manifest list's key. Sealing is Iceberg's `Ciphers`: a 12-byte nonce, the AES-GCM ciphertext, a 16-byte tag.
+import web_core;
+
+/// The property a KEK's creation time is kept in, in milliseconds as decimal text: the AAD of what it seals.
+const KEY_TIMESTAMP_PROPERTY: StringView = "KEY_TIMESTAMP";
+/// How long a KEK is used for new keys, as Java's manager reuses one: 730 days.
+const KEK_LIFESPAN_MS: i64 = 63072000000;
+/// The most bytes a key's sealed metadata may hold: a key metadata of a 32-byte key and a 16-byte prefix is 52.
+const SEALED_KEY_MAX_BYTES: usize = 1024;
+
+/// One of a table's `encryption-keys`: its id, its sealed or wrapped bytes (decoded), what it is encrypted by, and its
+/// `KEY_TIMESTAMP` when it has one (a KEK's).
+struct WrappedKey {
+    id: Vector<u8>;
+    sealed: Vector<u8>;
+    encryptedBy: Vector<u8>;
+    timestamp: Vector<u8>?;
+}
+
+/// `sealed`, as Iceberg's `Ciphers` seal (nonce, ciphertext, tag), opened under `key` (16 or 32 bytes) with `aad`;
+/// null when it does not open.
+fn openSealed(sealed: Slice<u8>, key: Slice<u8>, aad: Slice<u8>) -> Result<SecretBytes?, AllocError> {
+    if (sealed.length < GCM_NONCE + GCM_TAG || sealed.length > SEALED_KEY_MAX_BYTES + GCM_NONCE + GCM_TAG) {
+        return Ok(null);
+    }
+    let k = FileKey { key: copyBytes(key)?, aadPrefix: Vector<u8>.create() };
+    let cipher = fileCipher(borrow k) ?? { return Ok(null); };
+    var nonce = [0u8; 12];
+    for (i in 0..12) { nonce[i] = sealed[i]; }
+    var tag = [0u8; 16];
+    for (i in 0..16) { tag[i] = sealed[sealed.length - GCM_TAG + i]; }
+    var out = SecretBytes { bytes: copyBytes(sealed[GCM_NONCE..sealed.length - GCM_TAG])? };
+    if (!cipher.open(nonce, aad, mut out.bytes.viewMut()[..], tag)) { return Ok(null); }
+    return Ok(Some(out));
+}
+
+/// `plain` sealed as Iceberg's `Ciphers` seal it, under `key` with `aad`, its nonce from the system's random source;
+/// null when the key is of a length not written here or the random source fails.
+fn sealWith(plain: Slice<u8>, key: Slice<u8>, aad: Slice<u8>) -> Result<Vector<u8>?, AllocError> {
+    let k = FileKey { key: copyBytes(key)?, aadPrefix: Vector<u8>.create() };
+    let cipher = fileCipher(borrow k) ?? { return Ok(null); };
+    var nonce = [0u8; 12];
+    if (Random.fill(mut nonce[..]).isErr()) { return Ok(null); }
+    var out = Vector<u8>.create();
+    out.extend(nonce[..])?;
+    let start = out.length;
+    out.extend(plain)?;
+    let tag = cipher.seal(nonce, aad, mut out.viewMut()[start..]);
+    out.extend(tag[..])?;
+    return Ok(Some(out));
+}
+
+/// The key of `encryption-keys` in `m` whose id is `id`; null when there is none, or it does not parse.
+fn wrappedKeyOf(m: borrow Json, id: Slice<u8>) -> Result<WrappedKey?, AllocError> {
+    let keys = memberItems(m, "encryption-keys") ?? { return Ok(null); };
+    for (k in 0..keys.length) {
+        let entry = borrow keys[k];
+        if (jsonMemberText(entry, "key-id") != Some(id)) { continue; }
+        let text = jsonMemberText(entry, "encrypted-key-metadata") ?? { return Ok(null); };
+        var sealed = Vector<u8>.create();
+        if (!(decodeBase64(text, mut sealed)?)) { return Ok(null); }
+        let by = jsonMemberText(entry, "encrypted-by-id") ?? { return Ok(null); };
+        let timestamp = match (jsonMember(entry, "properties")) {
+            Some(p) => match (jsonMemberText(p, KEY_TIMESTAMP_PROPERTY)) {
+                Some(t) => Some(copyBytes(t)?),
+                null => null,
+            },
+            null => null,
+        };
+        return Ok(
+            Some(WrappedKey { id: copyBytes(id)?, sealed: sealed, encryptedBy: copyBytes(by)?, timestamp: timestamp }),
+        );
+    }
+    return Ok(null);
+}
+
+/// The key of a manifest list whose key id is `id`, in table metadata `m`, its KEK given in the clear (`kek`, already
+/// unwrapped): the key's sealed metadata opened under the KEK with the KEK's `KEY_TIMESTAMP` as AAD, and parsed. Null
+/// when a key is missing, its KEK is not the one it names or has no timestamp, or a tag fails.
+fn manifestListKeyOf(m: borrow Json, id: Slice<u8>, kekId: Slice<u8>, kek: Slice<u8>) -> Result<FileKey?, AllocError> {
+    let key = wrappedKeyOf(m, id)? ?? { return Ok(null); };
+    if (key.encryptedBy.view() != kekId) { return Ok(null); }
+    let wrapping = wrappedKeyOf(m, kekId)? ?? { return Ok(null); };
+    let timestamp = wrapping.timestamp ?? { return Ok(null); };
+    let metadata = openSealed(key.sealed.view(), kek, timestamp.view())? ?? { return Ok(null); };
+    return parseKeyMetadata(metadata.view());
+}

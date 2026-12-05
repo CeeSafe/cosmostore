@@ -8272,3 +8272,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - six slices;
   - version 0.8.0.
 - **For the owner:** go with these defaults, or change them.
+
+### 5 Dec 2026: M54 slice 1: Iceberg 1.12's wrapped keys pinned (ADR-0173)
+
+- **The owner:** "go with these defaults".
+- **Slice 1:** a Maven module on Iceberg 1.12.0 (`tools/iceberg_java12`) beside the 1.10 one, and a fixture of a table
+  its engine encrypts with wrapped keys. The manifest list's key, sealed under the KEK with its timestamp as AAD,
+  opens here, and the manifest list under it is the one Java reads. 1.12's key metadata adds the file's stored
+  length, now read and written.

@@ -135,25 +135,73 @@ struct AvroBytesRead {
 /// A `StandardKeyMetadata`'s key and AAD prefix; null when it is not one read here (another version, a key not 16,
 /// 24 or 32 bytes, bytes left over).
 fn parseKeyMetadata(b: Slice<u8>) -> Result<FileKey?, AllocError> {
-    if (b.length < 2 || b[0] != KEY_METADATA_V1) { return Ok(null); }
-    let key = avroBytesAt(b, 1) ?? { return Ok(null); };
-    let keyLength = key.end - key.start;
-    if (keyLength != 16 && keyLength != 24 && keyLength != 32) { return Ok(null); }
-    // The AAD prefix: a union of null (index 0) and bytes (index 1).
-    let branch = avroLongAt(b, key.end) ?? { return Ok(null); };
-    var aad = Vector<u8>.create();
-    var end = branch.end;
-    if (branch.value == 1) {
-        let prefix = avroBytesAt(b, branch.end) ?? { return Ok(null); };
-        aad.extend(b[prefix.start..prefix.end])?;
-        end = prefix.end;
-    } else if (branch.value != 0) {
-        return Ok(null);
-    }
-    if (end != b.length) { return Ok(null); }
+    let end = keyMetadataEnd(b) ?? { return Ok(null); };
+    if (end.fileLengthEnd != b.length) { return Ok(null); }
     var k = Vector<u8>.create();
-    k.extend(b[key.start..key.end])?;
+    k.extend(b[end.keyStart..end.keyEnd])?;
+    var aad = Vector<u8>.create();
+    aad.extend(b[end.prefixStart..end.prefixEnd])?;
     return Ok(Some(FileKey { key: k, aadPrefix: aad }));
+}
+
+/// The file length a `StandardKeyMetadata` states (Iceberg 1.12 states its file's stored length, ADR-0173); null when
+/// it states none, or does not parse.
+fn keyMetadataFileLength(b: Slice<u8>) -> i64? {
+    let end = keyMetadataEnd(b) ?? { return null; };
+    if (end.fileLengthEnd != b.length) { return null; }
+    return end.fileLength;
+}
+
+/// Where a `StandardKeyMetadata`'s fields lie: its key, its AAD prefix (empty when null), and its file length when it
+/// has one (Iceberg 1.12's third field; 1.10's records end after the prefix).
+struct KeyMetadataFields {
+    keyStart: usize;
+    keyEnd: usize;
+    prefixStart: usize;
+    prefixEnd: usize;
+    fileLength: i64?;
+    fileLengthEnd: usize;
+}
+
+fn keyMetadataEnd(b: Slice<u8>) -> KeyMetadataFields? {
+    if (b.length < 2 || b[0] != KEY_METADATA_V1) { return null; }
+    let key = avroBytesAt(b, 1) ?? { return null; };
+    let keyLength = key.end - key.start;
+    if (keyLength != 16 && keyLength != 24 && keyLength != 32) { return null; }
+    // The AAD prefix: a union of null (index 0) and bytes (index 1).
+    let branch = avroLongAt(b, key.end) ?? { return null; };
+    var prefixStart = branch.end;
+    var prefixEnd = branch.end;
+    if (branch.value == 1) {
+        let prefix = avroBytesAt(b, branch.end) ?? { return null; };
+        prefixStart = prefix.start;
+        prefixEnd = prefix.end;
+    } else if (branch.value != 0) {
+        return null;
+    }
+    // The file length: a union of null and long, when the record has the field.
+    var fileLength: i64? = null;
+    var end = prefixEnd;
+    if (end < b.length) {
+        let lengthBranch = avroLongAt(b, end) ?? { return null; };
+        end = lengthBranch.end;
+        if (lengthBranch.value == 1) {
+            let n = avroLongAt(b, end) ?? { return null; };
+            if (n.value < 0) { return null; }
+            fileLength = Some(n.value);
+            end = n.end;
+        } else if (lengthBranch.value != 0) {
+            return null;
+        }
+    }
+    return Some(KeyMetadataFields {
+        keyStart: key.start,
+        keyEnd: key.end,
+        prefixStart: prefixStart,
+        prefixEnd: prefixEnd,
+        fileLength: fileLength,
+        fileLengthEnd: end,
+    });
 }
 
 /// A `StandardKeyMetadata` of `key` and `aadPrefix`, as Iceberg Java encodes it.
@@ -165,6 +213,14 @@ fn keyMetadataOf(key: Slice<u8>, aadPrefix: Slice<u8>) -> Result<Vector<u8>, All
     pushAvroLong(mut out, 1)?;
     pushAvroLong(mut out, truncate<i64>(aadPrefix.length))?;
     out.extend(aadPrefix)?;
+    return Ok(out);
+}
+
+/// `keyMetadataOf`, with the file's stored length, as Iceberg 1.12 states a manifest list's (ADR-0173).
+fn keyMetadataWithLength(key: Slice<u8>, aadPrefix: Slice<u8>, fileLength: u64) -> Result<Vector<u8>, AllocError> {
+    var out = keyMetadataOf(key, aadPrefix)?;
+    pushAvroLong(mut out, 1)?;
+    pushAvroLong(mut out, truncate<i64>(fileLength))?;
     return Ok(out);
 }
 
