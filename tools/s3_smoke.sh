@@ -667,6 +667,19 @@ cmp -s got.bin want.bin && pass "SSE-KMS range" || fail "SSE-KMS range"
 check "SSE-KMS's ETag is not the MD5" "$([ "$(aws s3api head-object --bucket smoke --key sse/kms --query ETag --output text)" = "\"$(md5 -q sse.txt 2>/dev/null || md5sum sse.txt | cut -d' ' -f1)\"" ] && echo md5 || echo other)" other
 check "SSE-KMS, a key there is not" "$(code s3api put-object --bucket smoke --key sse/kms3 --body sse.txt --server-side-encryption aws:kms --ssekms-key-id nobody)" InvalidArgument
 check "SSE-KMS:DSSE" "$(code s3api put-object --bucket smoke --key sse/kms3 --body sse.txt --server-side-encryption aws:kms:dsse)" NotImplemented
+# KMS's Encrypt and Decrypt (ADR-0173 §1), as Iceberg's KMS client wraps a table's keys: under a --kms-key-file key.
+printf 'a key-encryption key of 32 bytes' > kek.bin
+aws kms encrypt --key-id orders --plaintext fileb://kek.bin --query CiphertextBlob --output text 2> /dev/null | base64 --decode > kek.blob
+check "KMS Encrypt: a blob, not the key" "$([ -s kek.blob ] && ! cmp -s kek.bin kek.blob && echo blob)" blob
+aws kms decrypt --ciphertext-blob fileb://kek.blob --query Plaintext --output text 2> /dev/null | base64 --decode > kek.back
+cmp -s kek.bin kek.back && pass "KMS Decrypt: the key again" || fail "KMS Decrypt: the key again"
+check "KMS Decrypt names the key's ARN" "$(aws kms decrypt --ciphertext-blob fileb://kek.blob --query KeyId --output text)" "arn:aws:kms:us-east-1:000000000000:key/orders"
+check "KMS Decrypt under another key" "$(code kms decrypt --ciphertext-blob fileb://kek.blob --key-id app-default)" IncorrectKeyException
+check "KMS Encrypt under a key there is not" "$(code kms encrypt --key-id nobody --plaintext fileb://kek.bin)" NotFoundException
+aws kms encrypt --key-id orders --plaintext fileb://kek.bin --encryption-context table=t1 --query CiphertextBlob --output text 2> /dev/null | base64 --decode > ctx.blob
+check "KMS Decrypt without the context it was sealed with" "$(code kms decrypt --ciphertext-blob fileb://ctx.blob)" InvalidCiphertextException
+check "KMS Decrypt with it" "$(aws kms decrypt --ciphertext-blob fileb://ctx.blob --encryption-context table=t1 --query Plaintext --output text | base64 --decode | cmp -s - kek.bin && echo same)" same
+check "a KMS call not served" "$(code kms list-keys)" UnknownOperationException
 # SSE-KMS's encryption context (ADR-0090 §6): base64 JSON, kept under the data key's seal and returned.
 ctx=$(printf '{"team":"blue"}' | base64)
 # PutObject's answer carries the context, as botocore models it (HeadObject's and GetObject's do not).

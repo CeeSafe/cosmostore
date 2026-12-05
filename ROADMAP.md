@@ -8280,3 +8280,9 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   its engine encrypts with wrapped keys. The manifest list's key, sealed under the KEK with its timestamp as AAD,
   opens here, and the manifest list under it is the one Java reads. 1.12's key metadata adds the file's stored
   length, now read and written.
+
+### 5 Dec 2026: M54 slice 2: KMS's Encrypt and Decrypt (ADR-0173)
+
+- **Slice 2:** `serve` answers KMS's `Encrypt` and `Decrypt` over its `--kms-key-file` keys, as Iceberg's
+  `AwsKeyManagementClient` calls them, with blobs of its own that open only under their key and encryption context.
+  The AWS CLI's `kms encrypt` and `decrypt` are in the S3 smoke.

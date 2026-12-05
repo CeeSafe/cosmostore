@@ -123,3 +123,16 @@ G (the owner: "G.").
   - **Tests:** Java's manifest list key opened through its KEK and timestamp is the one Java opens, and the manifest
     list it opens is the one Java reads; not under another KEK, timestamp or key id; sealing here opens only with its
     AAD, a new nonce each time, under 16- and 32-byte keys.
+- **Slice 2** (`src/s3/kms.cee`, routed in `server.cee`): KMS's `Encrypt` and `Decrypt` over `--kms-key-file`'s keys.
+  - **Routing:** a POST to the root signed for service `kms`, beside STS and IAM; any other target is
+    `UnknownOperationException`.
+  - **The blob:** version 1, the key's name (its length in one byte), a 12-byte nonce, the AES-256-GCM ciphertext and
+    tag. Its AAD is the key's name and the encryption context's members in their keys' order, each part's length
+    before it, so that a context's order does not matter and no two contexts give the same AAD.
+  - **Keys:** named by ARN or bare name, as SSE-KMS names them. A key being removed opens what it sealed but seals
+    nothing new. `Decrypt` with a `KeyId` other than the blob's is `IncorrectKeyException`.
+  - **Answers and errors** in KMS's JSON 1.1 shape (`__type`, `message`; `CiphertextBlob`, `Plaintext`, `KeyId` as an
+    ARN, `EncryptionAlgorithm`). Only `SYMMETRIC_DEFAULT`; a plaintext of 1 to 4096 bytes.
+  - **Tests:** a blob opens under its key and context only, in any member order, not with a byte changed; a key being
+    removed only opens. **The S3 smoke**, through the AWS CLI: encrypt and decrypt, the key's ARN, another key, a key
+    there is not, a context, and a call not served.

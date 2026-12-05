@@ -1,0 +1,306 @@
+// AWS KMS's `Encrypt` and `Decrypt` over the keys of `serve --kms-key-file` (ADR-0173 §1): what Iceberg's
+// `AwsKeyManagementClient` calls to wrap and unwrap a table's key-encryption keys, so that an engine wraps them with a
+// key this server holds, and compaction can open them. KMS's JSON 1.1 protocol (`X-Amz-Target: TrentService.<op>`),
+// signed for service `kms`, at the root of the S3 port.
+//
+// A ciphertext blob is this server's own, opaque as KMS's: its version, its key's name, a 12-byte nonce, and the
+// AES-256-GCM ciphertext and tag. Its AAD is the key's name and the request's encryption context, so that a blob
+// opens only under its key and with its context.
+import web_core;
+import web_transport;
+import web_http;
+import web_server;
+
+const KMS_BLOB_V1: u8 = 1;
+/// KMS's own bound on what `Encrypt` takes.
+const KMS_MAX_PLAINTEXT: usize = 4096;
+/// The largest request body: a blob of KMS_MAX_PLAINTEXT, in base64, and an encryption context.
+const KMS_MAX_BODY: usize = 65536;
+/// The one algorithm taken, KMS's default for a symmetric key.
+const KMS_ALGORITHM: StringView = "SYMMETRIC_DEFAULT";
+
+/// A KMS error, as KMS's JSON protocol names it: `__type` and `message`.
+async fn kmsError(
+    exchange: borrow mut Exchange,
+    status: u16,
+    code: StringView,
+    message: StringView,
+    requestId: Slice<u8>,
+) -> Result<void, S3Fail> {
+    var body = jsonObject();
+    jsonSet(mut body, "__type", jsonString(code.bytes())?)?;
+    jsonSet(mut body, "message", jsonString(message.bytes())?)?;
+    var text = Vector<u8>.create();
+    writeJson(mut text, borrow body)?;
+    exchange.header("content-type", "application/x-amz-json-1.1".bytes())?;
+    exchange.header("x-amzn-requestid", requestId)?;
+    await exchange.send(statusOf(status), text.view())?;
+    return Ok();
+}
+
+/// A blob's AAD: the key's name, then each member of the encryption context in its keys' order, each part's length
+/// before it (4 bytes, little-endian), so that no two contexts give the same bytes.
+fn kmsAad(name: Slice<u8>, context: borrow Json?) -> Result<Vector<u8>?, AllocError> {
+    var out = Vector<u8>.create();
+    out.pushLE(truncate<u32>(name.length))?;
+    out.extend(name)?;
+    match (context) {
+        Some(c) => {
+            match (c) {
+                Json.Object(members) => {
+                    var order = Vector<usize>.create();
+                    for (i in 0..members.length) {
+                        match (borrow members[i].value) {
+                            Json.Text(_) => {}
+                            _ => { return Ok(null); }
+                        }
+                        order.push(i)?;
+                    }
+                    order.sortBy((a, b) => compareBytes(members[a].key.view(), members[b].key.view()));
+                    for (i in order.view()) {
+                        let value = match (borrow members[i].value) {
+                            Json.Text(t) => t.view(),
+                            _ => { return Ok(null); }
+                        };
+                        out.pushLE(truncate<u32>(members[i].key.length))?;
+                        out.extend(members[i].key.view())?;
+                        out.pushLE(truncate<u32>(value.length))?;
+                        out.extend(value)?;
+                    }
+                }
+                Json.Null => {}
+                _ => { return Ok(null); }
+            }
+        }
+        null => {}
+    }
+    return Ok(Some(out));
+}
+
+/// `plain` sealed under master key `key` named `name`, with `context`: the blob. Null when the random source fails or
+/// the context is not one of strings.
+fn kmsSeal(
+    key: borrow MasterKey,
+    name: Slice<u8>,
+    plain: Slice<u8>,
+    context: borrow Json?,
+) -> Result<Vector<u8>?, AllocError> {
+    let aad = kmsAad(name, context)? ?? { return Ok(null); };
+    let material = key.material();
+    let cipher = Aes256Gcm.create(material.b[..]) ?? { return Ok(null); };
+    var nonce = [0u8; 12];
+    if (Random.fill(mut nonce[..]).isErr()) { return Ok(null); }
+    var out = Vector<u8>.create();
+    out.push(KMS_BLOB_V1)?;
+    out.push(truncate<u8>(name.length))?;
+    out.extend(name)?;
+    out.extend(nonce[..])?;
+    let start = out.length;
+    out.extend(plain)?;
+    let tag = cipher.seal(nonce, aad.view(), mut out.viewMut()[start..]);
+    out.extend(tag[..])?;
+    return Ok(Some(out));
+}
+
+/// The name of the key a blob was sealed under; null when it is not one of this server's blobs.
+fn kmsBlobName(blob: Slice<u8>) -> Slice<u8>? {
+    if (blob.length < 2 || blob[0] != KMS_BLOB_V1) { return null; }
+    let n = blob[1] as usize;
+    if (n == 0 || blob.length < 2 + n + 12 + 16) { return null; }
+    return blob[2..2 + n];
+}
+
+/// A blob opened under `key`, with `context`; null when it does not open (another key, context, or a byte changed).
+fn kmsOpen(key: borrow MasterKey, blob: Slice<u8>, context: borrow Json?) -> Result<SecretBytes?, AllocError> {
+    let name = kmsBlobName(blob) ?? { return Ok(null); };
+    let aad = kmsAad(name, context)? ?? { return Ok(null); };
+    let material = key.material();
+    let cipher = Aes256Gcm.create(material.b[..]) ?? { return Ok(null); };
+    let at = 2 + name.length;
+    var nonce = [0u8; 12];
+    for (i in 0..12) { nonce[i] = blob[at + i]; }
+    var tag = [0u8; 16];
+    for (i in 0..16) { tag[i] = blob[blob.length - 16 + i]; }
+    var out = SecretBytes { bytes: copyBytes(blob[at + 12..blob.length - 16])? };
+    if (!cipher.open(nonce, aad.view(), mut out.bytes.viewMut()[..], tag)) { return Ok(null); }
+    return Ok(Some(out));
+}
+
+/// The key of `keys` named `name`; with `sealing`, not one being removed (it opens, but seals nothing new).
+fn kmsKeyOf<region a>(keys: Slice<a, MasterKey>, name: Slice<u8>, sealing: bool) -> (borrow(a) MasterKey)? {
+    for (i in 0..keys.length) {
+        if (keys[i].id.view() == name && !(sealing && keys[i].retiring)) { return Some(borrow keys[i]); }
+    }
+    return null;
+}
+
+/// A key's ARN, as KMS names it in its answers, in the request's region.
+fn kmsArnOf(region: Slice<u8>, name: Slice<u8>) -> Result<Vector<u8>, AllocError> {
+    var out = copyBytes("arn:aws:kms:".bytes())?;
+    out.extend(region)?;
+    out.extend(":000000000000:key/".bytes())?;
+    out.extend(name)?;
+    return Ok(out);
+}
+
+/// KMS's `Encrypt` and `Decrypt` (ADR-0173 §1): any key of the server's credentials may call, as for SSE-KMS.
+async fn serveKms(
+    app: borrow S3App,
+    req: borrow S3Request,
+    exchange: borrow mut Exchange,
+    requestId: Slice<u8>,
+) -> Result<void, S3Fail> {
+    let unsigned = Authenticated { payload: PayloadMode.Unsigned, signer: null, key: null, session: null };
+    let body = await readSmallBody(unsigned, exchange, KMS_MAX_BODY)?;
+    var hash = Vector<u8>.create();
+    appendHexBytes(mut hash, Sha256.of(body.view())[..])?;
+    if (req.isAnonymous()) {
+        return await kmsError(
+            exchange,
+            400,
+            "MissingAuthenticationTokenException",
+            "Request is missing a signature.",
+            requestId,
+        );
+    }
+    let now = Clock.unixMillis() / 1000;
+    match (req.authenticate(app.credentials.get().view(), app.stsKeys.get().view(), now, "kms", Some(hash.view()))) {
+        Ok(_) => {}
+        Err(code) => {
+            let name = match (code) {
+                S3Code.InvalidAccessKeyId => "UnrecognizedClientException",
+                S3Code.SignatureDoesNotMatch => "InvalidSignatureException",
+                _ => "AccessDeniedException",
+            };
+            return await kmsError(exchange, 400, name, s3Message(code), requestId);
+        }
+    }
+    let target = headerOf(req, "x-amz-target") ?? "".bytes();
+    let encrypt = target == "TrentService.Encrypt".bytes();
+    let decrypt = target == "TrentService.Decrypt".bytes();
+    if (!encrypt && !decrypt) {
+        return await kmsError(
+            exchange,
+            400,
+            "UnknownOperationException",
+            "Only Encrypt and Decrypt are served here.",
+            requestId,
+        );
+    }
+    let json = match (parseJson(body.view())?) {
+        Some(j) => j,
+        null => { return await kmsError(exchange, 400, "SerializationException", "The body is not JSON.", requestId); }
+    };
+    match (jsonMemberText(borrow json, "EncryptionAlgorithm")) {
+        Some(a) => {
+            if (a != KMS_ALGORITHM.bytes()) {
+                return await kmsError(
+                    exchange,
+                    400,
+                    "ValidationException",
+                    "Only SYMMETRIC_DEFAULT is taken.",
+                    requestId,
+                );
+            }
+        }
+        null => {}
+    }
+    let context = match (jsonMember(borrow json, "EncryptionContext")) {
+        Some(c) => Some(cloneJson(c)?),
+        null => null,
+    };
+    if ((kmsAad("".bytes(), borrow context)?).isNull()) {
+        return await kmsError(
+            exchange,
+            400,
+            "ValidationException",
+            "The encryption context is not of strings.",
+            requestId,
+        );
+    }
+    let region = scopeField(req, 2) ?? "us-east-1".bytes();
+    let keys = app.kmsKeys.get().view();
+    var answer = jsonObject();
+    if (encrypt) {
+        let keyText = jsonMemberText(borrow json, "KeyId") ?? {
+            return await kmsError(exchange, 400, "ValidationException", "KeyId is required.", requestId);
+        };
+        let name = kmsKeyNameOf(keyText) ?? {
+            return await kmsError(exchange, 400, "NotFoundException", "No such key.", requestId);
+        };
+        let key = kmsKeyOf(keys, name.view(), true) ?? {
+            return await kmsError(exchange, 400, "NotFoundException", "No such key.", requestId);
+        };
+        let plainText = jsonMemberText(borrow json, "Plaintext") ?? "".bytes();
+        var plain = SecretBytes { bytes: Vector<u8>.create() };
+        if (!(decodeBase64(
+            plainText,
+            mut plain.bytes,
+        )?) || plain.bytes.length == 0 || plain.bytes.length > KMS_MAX_PLAINTEXT) {
+            return await kmsError(
+                exchange,
+                400,
+                "ValidationException",
+                "Plaintext must be 1 to 4096 bytes.",
+                requestId,
+            );
+        }
+        let blob = kmsSeal(key, name.view(), plain.view(), borrow context)? ?? {
+            return await kmsError(exchange, 500, "KMSInternalException", "The key could not seal.", requestId);
+        };
+        var text = Vector<u8>.create();
+        appendBase64(mut text, blob.view())?;
+        jsonSet(mut answer, "CiphertextBlob", Json.Text(text))?;
+        jsonSet(mut answer, "KeyId", Json.Text(kmsArnOf(region, name.view())?))?;
+    } else {
+        let blobText = jsonMemberText(borrow json, "CiphertextBlob") ?? "".bytes();
+        var blob = Vector<u8>.create();
+        if (!(decodeBase64(blobText, mut blob)?)) {
+            return await kmsError(exchange, 400, "InvalidCiphertextException", "The blob is not base64.", requestId);
+        }
+        let name = kmsBlobName(blob.view()) ?? {
+            return await kmsError(
+                exchange,
+                400,
+                "InvalidCiphertextException",
+                "Not a blob of this server's.",
+                requestId,
+            );
+        };
+        // A key the request names must be the blob's.
+        match (jsonMemberText(borrow json, "KeyId")) {
+            Some(t) => {
+                let asked = kmsKeyNameOf(t) ?? {
+                    return await kmsError(exchange, 400, "NotFoundException", "No such key.", requestId);
+                };
+                if (asked.view() != name) {
+                    return await kmsError(
+                        exchange,
+                        400,
+                        "IncorrectKeyException",
+                        "The blob is not under that key.",
+                        requestId,
+                    );
+                }
+            }
+            null => {}
+        }
+        let key = kmsKeyOf(keys, name, false) ?? {
+            return await kmsError(exchange, 400, "NotFoundException", "No such key.", requestId);
+        };
+        let plain = kmsOpen(key, blob.view(), borrow context)? ?? {
+            return await kmsError(exchange, 400, "InvalidCiphertextException", "The blob does not open.", requestId);
+        };
+        var text = Vector<u8>.create();
+        appendBase64(mut text, plain.view())?;
+        jsonSet(mut answer, "Plaintext", Json.Text(text))?;
+        jsonSet(mut answer, "KeyId", Json.Text(kmsArnOf(region, name)?))?;
+    }
+    jsonSet(mut answer, "EncryptionAlgorithm", jsonString(KMS_ALGORITHM.bytes())?)?;
+    var out = SecretBytes { bytes: Vector<u8>.create() };
+    writeJson(mut out.bytes, borrow answer)?;
+    exchange.header("content-type", "application/x-amz-json-1.1".bytes())?;
+    exchange.header("x-amzn-requestid", requestId)?;
+    await exchange.send(statusOf(200), out.view())?;
+    return Ok();
+}
