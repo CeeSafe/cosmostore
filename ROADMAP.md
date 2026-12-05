@@ -8327,3 +8327,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Still not done:** other maintenance jobs on tables with wrapped keys; keyed deletion vectors (Iceberg 1.12 writes
   them); Java reading a KEK this server rotated.
 - **Next:** the owner's choice of M55.
+
+### 5 Dec 2026: M55 proposed: ADR-0174, the recommendation restore drills on a timer
+
+- **The owner:** "Go ahead and propose M55".
+- **The items:**
+  - **A, restore drills on a timer (recommended).**
+  - **B:** a second route for the alerts.
+  - **C:** `ExistingObjectReplication`.
+  - **D:** a Glue Data Catalog.
+  - **H:** keyed deletion vectors, as Iceberg 1.12 writes them.
+  - **I:** snapshot management and unreferenced file removal of encrypted tables; the feature to take if not A, as
+    such a table otherwise keeps every file compaction replaced.
+- **For the owner:** which item is M55.
