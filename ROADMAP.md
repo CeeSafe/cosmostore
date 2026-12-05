@@ -8396,3 +8396,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Still not done:** replication of encrypted tables; keyed deletion vectors (Iceberg 1.12's); replaced data files
   freed only once a later commit rewrites the manifests naming them, as for plain tables.
 - **Next:** the owner's choice of M56.
+
+### 5 Dec 2026: M56 proposed: ADR-0176, the recommendation restore drills on a timer
+
+- **The owner:** "Go ahead and propose M56".
+- **The items:**
+  - **A, restore drills on a timer (recommended).**
+  - **B:** a second route for the alerts.
+  - **C:** `ExistingObjectReplication`.
+  - **D:** a Glue Data Catalog.
+  - **H:** keyed deletion vectors, as Iceberg 1.12 writes them; the feature to take if not A.
+  - **J:** replication of encrypted tables.
+- **For the owner:** which item is M56.
