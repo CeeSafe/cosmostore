@@ -1,6 +1,8 @@
 # ADR-0169: compacting engine-encrypted tables (M52)
 
-**Status:** proposed, 4 Dec 2026. M52 is ADR-0168's item E (the owner: "E.").
+**Status:** accepted, 5 Dec 2026 (the owner: "Yes, I accept ADR-0169 and close M52."), as built below and after
+the M52 exit review (`docs/m52-exit-review.md`). Proposed 4 Dec 2026; its defaults taken by the owner ("go with these
+defaults"). M52 is ADR-0168's item E (the owner: "E.").
 
 ## Context
 

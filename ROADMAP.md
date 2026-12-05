@@ -8133,3 +8133,19 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **For the owner:**
   - `v0.6.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository.
   - Then ADR-0169's acceptance.
+
+### 5 Dec 2026: M52 closed (ADR-0169 accepted)
+
+- **The owner:** "Yes, I accept ADR-0169 and close M52."
+- **Delivered:**
+  - **A table Iceberg Java 1.10 encrypts is compacted here.** Its `AGS1` manifests and AES_GCM_V1 Parquet files are
+    read with the keys in their entries; the merged file and every manifest written are encrypted under new keys.
+  - **Keys of 16 and 32 bytes**, the 16-byte ones with CeeSafe 0.95.50's `Aes128Gcm` (G47). A table with 24-byte
+    keys, a partition with encrypted delete files, and a table with wrapped keys (M51) are left alone, with a status.
+  - **The check:** in CI, Iceberg Java's own engine writes encrypted tables, and after compaction reads the same rows
+    and row ids from one merged file of several row groups.
+- **Release:** `v0.6.0` (`bdef1f7`, `sha256:3e639ed0…`), tagged once CI is green. The boxes run 0.4.0; 0.5.0 and 0.6.0
+  go there only by the owner's choice, through the deployment repository.
+- **Still not done:** a table whose keys are wrapped by a KMS (Iceberg 1.10's REST catalog calls none), and the
+  joins and delete rewrites of an encrypted table.
+- **Next:** the owner's choice of M53.

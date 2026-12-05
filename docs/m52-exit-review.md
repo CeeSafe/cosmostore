@@ -55,7 +55,5 @@ and parquet-java 1.16's own sources. It found 1 important bug, 4 minor findings 
     reads every row with its row id.
   - `engenc32`: the same under 32-byte keys.
 
-**For the owner:**
-- `v0.6.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository; the boxes hold no
-  tables.
-- Then ADR-0169's acceptance.
+**Accepted** (5 Dec 2026, the owner: "Yes, I accept ADR-0169 and close M52."). `v0.6.0` is tagged after CI. Its
+deploy to the boxes is the owner's call, through the deployment repository, since they hold no tables.
