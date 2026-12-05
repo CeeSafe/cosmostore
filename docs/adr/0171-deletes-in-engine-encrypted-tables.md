@@ -1,0 +1,81 @@
+# ADR-0171: deletes in engine-encrypted tables (M53)
+
+**Status:** proposed, 5 Dec 2026. M53 is ADR-0170's item F (the owner: "F.").
+
+## Context
+
+- **M52 (ADR-0169)** compacts a table Iceberg Java 1.10 encrypts, but only by merging:
+  - a delete file with `key_metadata` is not read (`deleteFileOf`), so its partition is left as it is;
+  - delete rewrites (ADR-0120) and joins (row groups copied without decoding) are off in such a table, since both
+    would write in the clear.
+- **What Iceberg 1.10's sources show** (`iceberg-core` 1.10.0):
+  - **Parquet delete files are encrypted as data files are.** `PositionDeleteWriter` and `EqualityDeleteWriter`
+    take the output's key and set it in the entry (`withEncryptionKeyMetadata`): Parquet AES_GCM_V1, the key in the
+    entry's `key_metadata`, which M52 already reads.
+  - **Which deletes a table has:** a v2 table has Parquet position deletes; a v3 table must use deletion vectors for
+    them (`MergingSnapshotProducer.validateNewDeleteFile`). Both may have Parquet equality deletes. Encryption is
+    allowed in both versions, and a v2 manifest list has `key_metadata` too.
+  - **A deletion vector is written encrypted but its key is not kept.** `BaseDVFileWriter` writes its Puffin file
+    through `Puffin.write(EncryptedOutputFile)`, so as an `AGS1` stream. But `createDV` sets no key metadata in the
+    entry, and records the plaintext's size. Its reader opens a file without a key as plain, so Java cannot read its
+    own deletion vectors in an encrypted table. Slice 1 checks this with Java's engine before anything relies on it.
+- **What compaction has:** M52's keyed Parquet reader and sealer, row group by row group; ADR-0114's application of
+  deletes in a merge; ADR-0120's rewrite of a partition's position deletes; ADR-0165's deletion vectors.
+
+## Decision (proposed)
+
+1. **Encrypted Parquet delete files are read.** A position or equality delete file with `key_metadata`, within
+   `DELETE_FILE_MAX_BYTES`, is read whole and opened with its key (`openKeyedParquet`), then read as a plain one. A
+   merge applies it as ADR-0114 applies any delete, and the merged file is written encrypted, as in M52.
+   - A key that does not open, or of a length not read here (24), leaves the partition as it is, with a status.
+2. **Deletion vectors in an encrypted table:**
+   - **one with `key_metadata`** (none yet, but a later Java's fix would add it) is read as an `AGS1` stream with
+     that key, its blob's offset and length in the plaintext, within `DELETE_FILE_MAX_BYTES`;
+   - **one without** whose bytes are an `AGS1` stream, as Java 1.10 writes them, leaves its partition as it is, with
+     a status that names the cause: no reader, Java's included, has its key;
+   - **one without whose bytes are a plain Puffin file** is read as today.
+3. **Delete rewrites run in an encrypted table** (ADR-0120): a partition's position delete files, in a v2 table, are
+   rewritten as one Parquet file sealed under a new key (`sealRowGroup`), its key in its entry. In a v3 table the
+   rewrite writes deletion vectors, so it stays off there until a Java writes a keyed one that Java reads; its
+   status says so.
+4. **Joins run in an encrypted table:** a row group is copied without decoding its pages. Each module (page
+   headers, pages, dictionary, column and offset indexes) is opened with its input's key and AAD and sealed under
+   the output's key, with the output's ordinals. Where a join would not run in a plain table, it does not here.
+5. **Unchanged:** a table with wrapped keys (M51), the 128 MiB bound on an encrypted input, and the manifest list
+   written plain.
+6. **The checks:**
+   - **Tests:** an encrypted position delete and an equality delete applied in a merge, compared with the same
+     table in the clear; a rewrite sealed and read back; a join re-sealed whose output is, decrypted, the plain
+     join's; a key that does not open; a deletion vector without a key left with its status.
+   - **The Iceberg Java check:** Java's own engine encrypts a v2 table (position and equality deletes) and a v3 one
+     (equality deletes), and deletes rows. After compaction, Java reads the rows left, with their row ids in v3,
+     and the table's storage holds nothing in the clear but manifest lists and metadata.
+   - **Slice 1's finding** on deletion vectors is checked in CI: Java's engine writes one in an encrypted v3 table,
+     and compaction leaves its partition with the status.
+7. **The release:** version 0.7.0. The boxes hold no tables, so its deploy is the owner's call.
+
+## Slices
+
+1. Java's delete files pinned: `tools/enc_java_fixture` writes an encrypted position delete, an equality delete and
+   a deletion vector as Java's engine writes them, and checks whether Java reads each back. Their bytes become
+   fixtures; this ADR is revised if Java's behaviour differs from §2.
+2. Encrypted delete files read and applied in merges (§1, §2), with their statuses.
+3. Delete rewrites sealed (§3).
+4. Joins re-sealed (§4).
+5. The Iceberg Java check (§6).
+6. The exit review, its fixes, and `v0.7.0`.
+
+## For the owner to decide
+
+- **Deletion vectors without a key** (§2): leave their partitions with a status (the default), or report it to
+  Iceberg as a bug in its 1.10 writer as well. Reading them without a key is not possible, since the key exists
+  only in the writer's memory.
+- **Joins** (§4): in M53 (the default), or left for later, as they are only faster, not needed.
+- Or go with these defaults.
+
+## Consequences
+
+- **A v2 table its engine encrypts** is compacted here as a plain one is: deletes applied, position deletes
+  rewritten, row groups joined.
+- **A v3 one** has its equality deletes applied; its deletion vectors wait for a Java that keeps their keys.
+- **Still not done:** KMS-wrapped keys (ADR-0170's G).

@@ -1,6 +1,7 @@
 # ADR-0170: M53 proposed
 
-**Status:** proposed, 5 Dec 2026, after M52 was closed (the owner: "Go ahead and propose M53").
+**Status:** decided, 5 Dec 2026: M53 is F, deletes in engine-encrypted tables (the owner: "F."), designed in
+ADR-0171. Proposed the same day, after M52 was closed (the owner: "Go ahead and propose M53").
 
 ## Context
 

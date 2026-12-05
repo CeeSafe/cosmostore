@@ -8162,3 +8162,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     not A.
   - **G:** KMS-wrapped keys, waiting for an engine that writes them.
 - **For the owner:** which item is M53.
+
+### 5 Dec 2026: M53 started (the owner's choice, F): ADR-0171 proposed, deletes in engine-encrypted tables
+
+- **The owner:** "F."
+- **Found in Iceberg 1.10's sources:** its Parquet delete files are encrypted with their keys in their entries, but
+  its deletion vectors are written as `AGS1` streams with no key kept, so Java cannot read its own in an encrypted
+  table. Slice 1 checks this with Java's engine.
+- **ADR-0171's defaults:**
+  - encrypted Parquet position and equality deletes read and applied in merges;
+  - a deletion vector without a key leaves its partition, with a status; one with a key is read;
+  - delete rewrites sealed in v2 tables, still off in v3 ones;
+  - joins re-sealed module by module;
+  - six slices;
+  - version 0.7.0.
+- **For the owner:** go with these defaults, or change them.
