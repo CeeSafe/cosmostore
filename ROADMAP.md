@@ -8363,3 +8363,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   KEKs nothing names.
 - **Found:** a compacted table's replaced data files stay referenced, as deleted entries of the kept manifests, as in
   a plain table; removal frees the expired snapshots' lists and rewritten manifests.
+
+### 5 Dec 2026: M55 slice 3: the Java checks of encrypted tables' maintenance (ADR-0175)
+
+- **Slice 3:** after compaction, Iceberg 1.10's and 1.12's encrypted tables have their old snapshots expired and their
+  expired lists removed; the 1.12 table has fewer keys and keeps its KEK; Java reads the same rows and row ids from
+  both.
+- **Results:** 182 checks in the clear, 185 with `ENCRYPTED=1`.

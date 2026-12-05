@@ -87,3 +87,10 @@ I (the owner: "I.").
     before), the expired snapshot's list and old manifest go, the merged file opens. A 1.12 table: the expired
     snapshot's list key goes, the KEK stays and the kept keys open; removal without the KMS key is refused, with it the
     expired list goes. Key pruning by age and use. M51's test now expects snapshot management to expire such a table.
+- **Slice 3** (`tools/iceberg_java_check.py`): both Java checks' encrypted tables maintained after their compaction.
+  - `engenc` (1.10) and `wrapped` (1.12) set to keep one snapshot and expire the rest after an hour; unreferenced file
+    removal enabled on the bucket after (1 + 1 days).
+  - **Checked:** each expires to one snapshot; `wrapped` has fewer keys and the same KEK; each table's expired
+    manifest lists are removed and its removal is `Successful`; every data file left is `PARE` and every manifest an
+    `AGS1` stream; Java reads the same rows and row ids from each, the 1.12 table through its keys.
+  - **Results:** 182 checks pass in the clear (171 before), and 185 with `ENCRYPTED=1` (174 before).

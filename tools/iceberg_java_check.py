@@ -442,6 +442,9 @@ def heads(table_name):
     return out
 
 
+compacted_rows = {}
+
+
 def encrypted_table(name, files, rows):
     """A table Java's engine encrypts: written, checked in the store, compacted, and read back by Java."""
     tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name=name,
@@ -482,6 +485,7 @@ def encrypted_table(name, files, rows):
           [b"AGS1"])
     check("%s after: no object but data files, manifests, lists and metadata" % name, after["other"], [])
     check("%s after: compaction wrote files" % name, len(after["data"]) > len(before["data"]), True)
+    compacted_rows[name] = (sorted(read_rows), sorted(read_ids))
     return read
 
 
@@ -627,6 +631,55 @@ after_w = heads("wrapped")
 check("wrapped after: every data file encrypted (PARE)", sorted(set(after_w["data"])), [b"PARE"])
 check("wrapped after: every manifest an AES-GCM stream", sorted(set(after_w["manifest"])), [b"AGS1"])
 check("wrapped after: no object but data files, manifests, lists and metadata", after_w["other"], [])
+
+# Maintenance of encrypted tables (ADR-0175): after their compaction, `engenc` (Iceberg 1.10's, keys in its entries) and
+# `wrapped` (1.12's, wrapped keys) have their old snapshots expired, the 1.12 table's keys of those snapshots removed
+# with them, and their unreferenced files removed: manifests read with their keys, and each 1.12 list with its own.
+def snapshot_count(name):
+    status, loaded = rest("GET", "/v1/%s/namespaces/javans/tables/%s" % (prefix, name))
+    return len((loaded or {}).get("metadata", {}).get("snapshots", []))
+
+
+def lists_of(name):
+    return sorted(k for k in table_objects(name) if "/metadata/snap-" in k)
+
+
+for name in ("engenc", "wrapped"):
+    tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name=name,
+        type="icebergSnapshotManagement",
+        value={"status": "enabled", "settings": {"icebergSnapshotManagement": {"minSnapshotsToKeep": 1,
+                                                                                "maxSnapshotAgeHours": 1}}})
+for name in ("engenc", "wrapped"):
+    end = time.time() + 4 * day
+    while time.time() < end and snapshot_count(name) != 1:
+        time.sleep(0.5)
+    check("%s: snapshot management expired its old snapshots" % name, snapshot_count(name), 1)
+expired_w, _, _ = java12("wrapped-read")
+check("wrapped: the expired snapshots' keys removed, the KEK kept",
+      (int(expired_w.get("keys", "0")) < int(read_w.get("keys", "0")), expired_w.get("keks")),
+      (True, read_w.get("keks")))
+lists_before = {name: lists_of(name) for name in ("engenc", "wrapped")}
+tables.put_table_bucket_maintenance_configuration(tableBucketARN=arn, type="icebergUnreferencedFileRemoval",
+    value={"status": "enabled", "settings": {"icebergUnreferencedFileRemoval": {"unreferencedDays": 1,
+                                                                                 "nonCurrentDays": 1}}})
+for name in ("engenc", "wrapped"):
+    end = time.time() + 4 * day
+    while time.time() < end and len(lists_of(name)) != 1:
+        time.sleep(0.5)
+    check("%s: unreferenced file removal removed the expired snapshots' lists" % name,
+          (len(lists_before[name]) > 1, len(lists_of(name))), (True, 1))
+    removal = tables.get_table_maintenance_job_status(tableBucketARN=arn, namespace="javans",
+                                                      name=name)["status"].get("icebergUnreferencedFileRemoval", {})
+    check("%s: unreferenced file removal Successful" % name, removal.get("status"), "Successful")
+    kept = heads(name)
+    check("%s after removal: every data file encrypted, every manifest a stream" % name,
+          (sorted(set(kept["data"])), sorted(set(kept["manifest"]))), ([b"PARE"], [b"AGS1"]))
+engenc_after, engenc_rows, engenc_ids = java("engenc-read")
+check("engenc after maintenance: Java reads the same rows and row ids",
+      (sorted(engenc_rows), sorted(engenc_ids)), compacted_rows["engenc"])
+wrapped_after, wrapped_rows, wrapped_ids = java12("wrapped-read")
+check("wrapped after maintenance: Java reads the same rows and row ids through its keys",
+      (sorted(wrapped_rows), sorted(wrapped_ids)), (sorted(read_w_rows), sorted(read_w_ids)))
 
 if encrypted:
     # Every file of the warehouse sealed under the table's KMS key: data, deletes, manifests, lists and metadata,
