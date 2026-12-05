@@ -8177,3 +8177,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - six slices;
   - version 0.7.0.
 - **For the owner:** go with these defaults, or change them.
+
+### 5 Dec 2026: M53 slice 1: the delete files Iceberg Java's engine writes in a table it encrypts (ADR-0171)
+
+- **The owner:** "go with these defaults".
+- **Slice 1** (`EncDeleteProbe.java`, `enc_java_delete_fixtures.cee`): Java's engine writes, in encrypted v2 and v3
+  tables, a position delete file, an equality delete file and a deletion vector, and reads them back.
+  - **v2:** both delete files are Parquet AES_GCM_V1 with their keys in their entries. Spark's way of reading (each
+    file opened with its key) reads the six rows left; Iceberg's generic reader cannot, as it opens a delete file
+    without its key.
+  - **v3:** the deletion vector is an `AGS1` stream with no key kept anywhere, its stated size its plaintext's: Java
+    does not read its own table back.
+  - **Tests:** Java's encrypted deletes open with their keys and read as plain ones; the deletion vector is a stream.

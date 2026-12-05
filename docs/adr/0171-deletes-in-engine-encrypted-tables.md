@@ -1,6 +1,7 @@
 # ADR-0171: deletes in engine-encrypted tables (M53)
 
-**Status:** proposed, 5 Dec 2026. M53 is ADR-0170's item F (the owner: "F.").
+**Status:** proposed, 5 Dec 2026; its defaults taken by the owner ("go with these defaults"). M53 is ADR-0170's item
+F (the owner: "F.").
 
 ## Context
 
@@ -18,7 +19,8 @@
   - **A deletion vector is written encrypted but its key is not kept.** `BaseDVFileWriter` writes its Puffin file
     through `Puffin.write(EncryptedOutputFile)`, so as an `AGS1` stream. But `createDV` sets no key metadata in the
     entry, and records the plaintext's size. Its reader opens a file without a key as plain, so Java cannot read its
-    own deletion vectors in an encrypted table. Slice 1 checks this with Java's engine before anything relies on it.
+    own deletion vectors in an encrypted table. Slice 1 checks this with Java's engine before anything relies on it
+    (it does: see "As built").
 - **What compaction has:** M52's keyed Parquet reader and sealer, row group by row group; ADR-0114's application of
   deletes in a merge; ADR-0120's rewrite of a partition's position deletes; ADR-0165's deletion vectors.
 
@@ -79,3 +81,37 @@
   rewritten, row groups joined.
 - **A v3 one** has its equality deletes applied; its deletion vectors wait for a Java that keeps their keys.
 - **Still not done:** KMS-wrapped keys (ADR-0170's G).
+
+## Revision, taken in slice 2 (5 Dec 2026)
+
+- **§2, a deletion vector with `key_metadata`: not read, its partition left.** No writer makes one yet, Java 1.10's
+  included (slice 1). So how one would state its size (the stream's stored length, or its plaintext's as Java states
+  a key-less one) and where its blob lies cannot be checked against anything. Reading one on a guess could apply
+  the wrong positions. Its partition is left as it is until a writer makes one, which a later milestone checks.
+- **The status of a run that leaves a partition for a deletion vector that does not read,** in a table its engine
+  encrypts, is `Successful` with `VECTORS_WITHOUT_KEYS` as its `failureMessage`: the run did what it could, and the
+  message says why the rest was left.
+
+## As built
+
+- **Slice 1** (`tools/enc_java_fixture/org/apache/iceberg/data/EncDeleteProbe.java`, run by
+  `tools/enc_java_fixture.sh`; `src/s3/enc_java_delete_fixtures.cee`): Iceberg Java 1.10's engine writes delete
+  files in tables it encrypts (an in-memory catalog's, wrapped as the Java check wraps its own,
+  `EngineEncryptedTables`), through its own writer factories (`GenericFileWriterFactory`, `BaseDVFileWriter`), and
+  reads them back. Its findings, kept at the head of the fixtures file:
+  - **v2:** the position and the equality delete files are Parquet AES_GCM_V1 (`PARE`), each with a 36-byte
+    `key_metadata`, their `file_size_in_bytes` their stored size. §1 holds.
+  - **Iceberg's generic reader cannot read them.** `IcebergGenerics` opens a delete file by its path alone
+    (`GenericDeleteFilter.getInputFile`), so without its key: "Trying to read file with encrypted footer. No keys
+    available". Spark's readers open every file a task names with its key (`BaseReader`'s `bulkDecrypt` over
+    `referencedFiles`), so they do. Read that way (a delete filter that opens each delete file with its key), Java
+    reads the six rows left of ten: position deletes 1 and 3, equality deletes 105 and 107. Slice 5's Java check
+    reads as Spark does.
+  - **v3:** the deletion vector is an `AGS1` stream of 458 bytes, its entry without `key_metadata` and its
+    `file_size_in_bytes` 422 (the Puffin plaintext's). Java does not read the table back, with its key or without
+    ("Invalid bitmap data length"). §2 holds: no reader has the key, which was only in the writer's memory.
+  - **Here already:** such a deletion vector's stated size is not its stored one, so `deleteFileOf` does not read it
+    and its partition is left as it is. Slice 2 gives that its status.
+  - **Tests** (`src/s3/table_deletes_encrypted_tests.cee`): Java's encrypted position deletes and equality deletes
+    open with their entries' keys and read as plain ones (not without their keys, nor under another file's); the data
+    file they name opens with its own; the deletion vector is an `AGS1` stream, not a Puffin file.
