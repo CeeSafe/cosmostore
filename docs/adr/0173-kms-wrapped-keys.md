@@ -1,7 +1,8 @@
 # ADR-0173: KMS-wrapped keys (M54)
 
-**Status:** proposed, 5 Dec 2026; its defaults taken by the owner ("go with these defaults"). M54 is ADR-0172's item
-G (the owner: "G.").
+**Status:** accepted, 5 Dec 2026 (the owner: "I accept ADR-0173 and close M54."), as built below and after the M54
+exit review (`docs/m54-exit-review.md`). Proposed the same day; its defaults taken by the owner ("go with these
+defaults"), §1's callers revised by the review. M54 is ADR-0172's item G (the owner: "G.").
 
 ## Context
 

@@ -8310,3 +8310,20 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **Tests:** the stamps, a retiring key with an old and a young KEK, key lengths; the S3 smoke's user refused and
     allowed by policy.
 - Version 0.8.0.
+
+### 5 Dec 2026: M54 closed (ADR-0173 accepted)
+
+- **The owner:** "I accept ADR-0173 and close M54."
+- **Delivered:**
+  - **A KMS for the server's own keys:** `Encrypt` and `Decrypt` over `--kms-key-file`, the account's keys allowed and
+    users and sessions by their policies.
+  - **Tables with KMS-wrapped keys compacted as Iceberg 1.12 writes them:** the KEK unwrapped here, a new manifest
+    list under a new key sealed under it (or under a new KEK after 730 days), every key stating its file's length.
+  - **The check:** in CI, Iceberg 1.12's engine with its own KMS client pointed at this server writes such a table;
+    after compaction Java reads the same rows and row ids through the new keys.
+- **Release:** `v0.8.0` (`837b5e4`, `sha256:1f10608e…`), tagged once CI is green; its publish was rerun after the
+  registry's "unknown blob". The boxes run 0.4.0; 0.5.0 to 0.8.0 go there only by the owner's choice, through the
+  deployment repository.
+- **Still not done:** other maintenance jobs on tables with wrapped keys; keyed deletion vectors (Iceberg 1.12 writes
+  them); Java reading a KEK this server rotated.
+- **Next:** the owner's choice of M55.

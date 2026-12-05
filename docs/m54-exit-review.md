@@ -49,7 +49,6 @@ code M54 does not touch; slice 2's run, of the same tree plus the KMS API, passe
 - **Found while checking M1's fix:** identity policies took no `kms:` actions, nor a KMS key's ARN, so no user could be
   allowed; both are taken now. The smoke waits 3 seconds after putting the user's policy, as its other IAM checks do.
 
-**For the owner:**
-- `v0.8.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository; the boxes hold no
-  tables.
-- Then ADR-0173's acceptance.
+**Accepted** (5 Dec 2026, the owner: "I accept ADR-0173 and close M54."). `v0.8.0` is tagged after CI and published
+(`sha256:1f10608e…`). Its deploy to the boxes is the owner's call, through the deployment repository, since they hold no
+tables.
