@@ -623,8 +623,8 @@ check("wrapped before: every manifest an AES-GCM stream", sorted(set(before_w["m
 status_w = wait_compaction("wrapped")
 check("wrapped: compaction succeeded", (status_w.get("status"), status_w.get("failureMessage", "")), ("Successful", ""))
 read_w, read_w_rows, read_w_ids = java12("wrapped-read")
-check("wrapped after: one data file, every manifest with a key", (read_w.get("files"), read_w.get("manifests-keyed")),
-      ("1", "true"))
+check("wrapped after: one data file, every manifest with a key, its deletes applied and gone",
+      (read_w.get("files"), read_w.get("manifests-keyed"), read_w.get("delete-files")), ("1", "true", "0"))
 check("wrapped after: Java reads the same rows through the new keys", sorted(read_w_ids), want_w)
 check("wrapped after: each row its row id, as before", sorted(read_w_rows), sorted(wrote_w_rows))
 check("wrapped after: the key-encryption key Java made, used again", read_w.get("keks"), wrote_w.get("keks"))

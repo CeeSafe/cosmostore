@@ -8427,3 +8427,12 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Slices 1 to 4:** Java 1.12's keyed deletion vector pinned; compaction reads and applies keyed deletion vectors;
   a v3 table with wrapped keys has its delete rewrites write them keyed, as 1.12 does; the 1.12 Java check deletes
   rows with a deletion vector, and Java reads the rows left after compaction.
+
+### 6 Dec 2026: M56 slice 5: the exit review's fixes; version 0.10.0 (ADR-0177)
+
+- **The review** (`docs/m56-exit-review.md`): nothing that brings deleted rows back or deletes rows that should stay;
+  1 minor finding of code, 1 of evidence, 5 nits.
+  - **Fixed:** the removed size counts a keyed deletion vector at its blob; the Java check asks that no delete file is
+    left; comments; key bytes reserved.
+  - **Kept:** Java reading a deletion vector written here (no rewrite arises in the check's table).
+- Version 0.10.0.

@@ -91,3 +91,9 @@
   deletes the `wrapped` table's first file's rows 2 and 4 with a deletion vector, its key in its entry. Compaction
   applies it; Java reads the 26 rows left with their row ids, through the new keys. The check counts Puffin files apart
   and requires each an `AGS1` stream. **Results:** 186 checks pass in the clear (184 before), 189 with `ENCRYPTED=1`.
+- **The exit review's fixes** (`docs/m56-exit-review.md`): `removed-files-size` counts a keyed deletion vector at its
+  blob's length, as Iceberg does (M1, tested); the Java check asks that no delete file is left (N3); comments (N4); the
+  key metadata's vector reserved so no copy of a key is left (N5). **Kept:** Java reading a deletion vector written
+  here (M2: no rewrite arises in the check's table; the format matches 1.12's sources and this server's reader); one
+  Puffin file opened once per vector (N1); a rewrite's unopened deletion vector leaving its partition without a status
+  (N2). Version 0.10.0.
