@@ -1,0 +1,221 @@
+// Snapshot management and unreferenced file removal of tables their engine encrypts (ADR-0175): the compaction
+// fixture's encrypted table compacted, its old snapshot expired, and its unreferenced files removed, its manifests read
+// with their keys.
+
+/// An hour of the tests' clock, and a day of it.
+const ENC_MAINT_HOUR_MS: i64 = 1000;
+const ENC_MAINT_DAY_MS: i64 = 24000;
+
+/// The compaction fixture's table after a run, its snapshots expired at `nowMs`: the old snapshot gone, the
+/// compaction's kept.
+fn expireCompacted(dir: StringView, nowMs: i64, tableKeys: borrow TableKeys) -> Result<void, TestFailure> {
+    var s = ObjectStore.open(dir, storeConfig())!;
+    Check.isTrue(
+        manageSnapshots(mut s, "compact".bytes(), "ns".bytes(), "t".bytes(), nowMs, ENC_MAINT_HOUR_MS, tableKeys)!,
+        "snapshot management ran",
+    )?;
+    let status = maintenanceDocument(
+        borrow s,
+        COMPACT_HIDDEN.bytes(),
+        jobStatusKey(COMPACT_ID.bytes(), SNAPSHOT_MANAGEMENT)!.view(),
+    )!;
+    Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
+    return Ok();
+}
+
+/// The table's objects under one of its directories (`/data/`, `/metadata/`).
+fn tableObjects(dir: StringView, under: StringView) -> Vector<Vector<u8>> {
+    let s = ObjectStore.open(dir, storeConfig())!;
+    var prefix = copyBytes(COMPACT_ID.bytes())!;
+    prefix.extend(under.bytes())!;
+    let listed = s.listObjects(COMPACT_HIDDEN, StringView.fromUtf8(prefix.view()) ?? "", "", "".bytes(), false, 1000)!;
+    var out = Vector<Vector<u8>>.create();
+    for (k in 0..listed.keys.length) { out.push(copyBytes(listed.keys[k].view())!)!; }
+    return out;
+}
+
+/// The removal's status.
+fn removalStatus(dir: StringView) -> Json {
+    let s = ObjectStore.open(dir, storeConfig())!;
+    return maintenanceDocument(
+        borrow s,
+        COMPACT_HIDDEN.bytes(),
+        jobStatusKey(COMPACT_ID.bytes(), UNREFERENCED_REMOVAL)!.view(),
+    )!;
+}
+
+/// An Iceberg 1.10 table its engine encrypts (keys in its entries, its manifests AES-GCM streams), compacted: once its
+/// old snapshot expires, unreferenced file removal reads its manifests with their keys (it stopped at the first one
+/// before, ADR-0175 §1), notes what the expired snapshot alone named (its manifest list and the manifest compaction
+/// rewrote), and removes them once their days are up. The data files stay: the kept snapshot's manifests still name
+/// the replaced ones, as deleted entries, as in a plain table. The merged file still opens.
+@test
+async fn unreferencedRemovalOfEncryptedTables() -> Result<void, TestFailure> {
+    let dir = await Async.blocking(() => encryptedRemovalStore());
+    let d = dir.view();
+    // The store's clock: its objects are stamped with it, and removal goes by their stamps.
+    let now = Clock.unixMillis();
+    await Async.blocking(() => expireCompacted(d, now, borrow noTableKeys()!))?;
+    let before = await Async.blocking(() => tableObjects(d, "/metadata/"));
+    let store = await Async.blocking(() => ObjectStore.open(d, storeConfig()))!;
+    {
+        let locked = AsyncMutex<ObjectStore>.create(store)!;
+        let shared = Arc<AsyncMutex<ObjectStore>>.create(locked)!;
+        let t = compactTableName();
+        let none = await Async.blocking(() => noTableKeys())!;
+        // Noted, then, 13 days on (3 + 10, the defaults), removed.
+        await removeUnreferenced(borrow shared, borrow t, 10000000, ENC_MAINT_DAY_MS, borrow none)!;
+        await removeUnreferenced(
+            borrow shared,
+            borrow t,
+            10000000 + 14 * ENC_MAINT_DAY_MS,
+            ENC_MAINT_DAY_MS,
+            borrow none,
+        )!;
+    }
+    await Async.blocking(() => checkRemoved(d, borrow before))?;
+    await Async.blocking(() => removeTree(d));
+    return Ok();
+}
+
+fn encryptedRemovalStore() -> String {
+    let dir = scratchDirectory("maint-encrypted-removal");
+    encryptedCompactStore(dir.bytes(), 16);
+    compactionWorkload(dir.bytes(), storeConfig());
+    return dir;
+}
+
+fn checkRemoved(dir: StringView, before: borrow Vector<Vector<u8>>) -> Result<void, TestFailure> {
+    let status = removalStatus(dir);
+    Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
+    Check.isTrue(jsonMemberText(borrow status, "failureMessage").isNull(), "no failure")?;
+    // The expired snapshot's manifest list and the manifest compaction rewrote: gone.
+    let after = tableObjects(dir, "/metadata/");
+    Check.isTrue(after.length < before.length, "metadata objects removed")?;
+    for (k in after.view()) {
+        Check.isTrue(findBytes(k.view(), "snap-1.avro".bytes(), 0).isNull(), "the expired snapshot's list gone")?;
+    }
+    // The data files stay, the merged one live and opening.
+    Check.isTrue(tableObjects(dir, "/data/").length == 3, "the data files stay")?;
+    let s = ObjectStore.open(dir, storeConfig())!;
+    let live = liveFiles(borrow s)?;
+    Check.isTrue(live.paths.length == 1, "one live file")?;
+    let key = parseKeyMetadata(live.keys[0].view())!!;
+    Check.isTrue(decryptParquet(live.bytes[0].view(), borrow key)!.isSome(), "it opens")?;
+    return Ok();
+}
+
+fn checkNoted(dir: StringView) -> Result<void, TestFailure> {
+    let status = removalStatus(dir);
+    match (jsonMemberText(borrow status, "failureMessage")) {
+        Some(f) => { return Err(TestFailure.create(StringView.fromUtf8(f) ?? "a failure")); }
+        null => {}
+    }
+    let s = ObjectStore.open(dir, storeConfig())!;
+    let notes = maintenanceDocument(
+        borrow s,
+        COMPACT_HIDDEN.bytes(),
+        unreferencedNotesKey(COMPACT_ID.bytes())!.view(),
+    )!;
+    var text = Vector<u8>.create();
+    writeJson(mut text, borrow notes)!;
+    if (text.length < 10) { return Err(TestFailure.create(StringView.fromUtf8(text.view()) ?? "notes")); }
+    return Ok();
+}
+
+/// A table Iceberg 1.12 encrypts with wrapped keys (the compaction fixture's, ADR-0173), compacted: snapshot management
+/// expires its old snapshot and removes that snapshot's list key, keeping the KEK that wraps the new one; unreferenced
+/// file removal opens each kept snapshot's list with its own key and removes what the expired one alone named. Without
+/// the KMS key, the removal reads nothing and deletes nothing, its status saying why.
+@test
+async fn maintenanceOfTablesWithWrappedKeys() -> Result<void, TestFailure> {
+    let dir = await Async.blocking(() => wrappedMaintenanceStore());
+    let d = dir.view();
+    let now = Clock.unixMillis();
+    await Async.blocking(() => expireCompacted(d, now, borrow sealedTableKeys()))?;
+    await Async.blocking(() => checkWrappedKeysPruned(d))?;
+    let before = await Async.blocking(() => tableObjects(d, "/metadata/"));
+    let store = await Async.blocking(() => ObjectStore.open(d, storeConfig()))!;
+    {
+        let locked = AsyncMutex<ObjectStore>.create(store)!;
+        let shared = Arc<AsyncMutex<ObjectStore>>.create(locked)!;
+        let t = compactTableName();
+        // Without the KMS key: refused, nothing deleted.
+        let none = await Async.blocking(() => noTableKeys())!;
+        await removeUnreferenced(borrow shared, borrow t, now, ENC_MAINT_DAY_MS, borrow none)!;
+        await Async.blocking(() => checkRemovalRefused(d))?;
+        let keys = await Async.blocking(() => sealedTableKeys());
+        await removeUnreferenced(borrow shared, borrow t, now, ENC_MAINT_DAY_MS, borrow keys)!;
+        await removeUnreferenced(borrow shared, borrow t, now + 14 * ENC_MAINT_DAY_MS, ENC_MAINT_DAY_MS, borrow keys)!;
+    }
+    await Async.blocking(() => checkWrappedRemoved(d, borrow before))?;
+    await Async.blocking(() => removeTree(d));
+    return Ok();
+}
+
+fn wrappedMaintenanceStore() -> String {
+    let dir = scratchDirectory("maint-wrapped");
+    wrappedCompactStore(dir.bytes(), "1000");
+    let _ = compactionWorkloadAt(dir.bytes(), storeConfig(), borrow sealedTableKeys(), 50000);
+    return dir;
+}
+
+/// After expiry: one snapshot, its list key kept with the KEK that wraps it; the expired snapshot's list key gone.
+fn checkWrappedKeysPruned(dir: StringView) -> Result<void, TestFailure> {
+    let s = ObjectStore.open(dir, storeConfig())!;
+    let rec = readRecord(borrow s, COMPACT_HIDDEN.bytes(), ".s3tables/tables/ns/t".bytes())!!;
+    let m = readMetadata(borrow s, COMPACT_HIDDEN.bytes(), jsonMemberText(borrow rec.json, "metadataLocation")!)!;
+    Check.isTrue(arrayLength(borrow m, "snapshots") == 1, "one snapshot")?;
+    let keys = memberItems(borrow m, "encryption-keys")!;
+    Check.isTrue(keys.length == 2, "the KEK and the kept list's key")?;
+    for (k in keys.view()) {
+        Check.isTrue(jsonMemberText(k, "key-id") != Some("list1".bytes()), "the expired list's key gone")?;
+    }
+    let current = jsonMemberI64(borrow m, "current-snapshot-id")!;
+    let held = sealedTableKeys();
+    let w = held.keys();
+    var reason: u8 = 0;
+    Check.isTrue(wrappedKeysOf(borrow m, current, w.kms, mut reason)!.isSome(), "the kept snapshot's keys open")?;
+    return Ok();
+}
+
+fn checkRemovalRefused(dir: StringView) -> Result<void, TestFailure> {
+    let status = removalStatus(dir);
+    Check.equalBytes("Failed".bytes(), jsonMemberText(borrow status, "status")!)?;
+    let message = jsonMemberText(borrow status, "failureMessage") ?? "".bytes();
+    Check.isTrue(findBytes(message, "not held here".bytes(), 0).isSome(), "the status says why")?;
+    return Ok();
+}
+
+fn checkWrappedRemoved(dir: StringView, before: borrow Vector<Vector<u8>>) -> Result<void, TestFailure> {
+    let status = removalStatus(dir);
+    Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
+    let after = tableObjects(dir, "/metadata/");
+    Check.isTrue(after.length < before.length, "metadata objects removed")?;
+    for (k in after.view()) {
+        Check.isTrue(findBytes(k.view(), "snap-1.avro".bytes(), 0).isNull(), "the expired snapshot's list gone")?;
+    }
+    return Ok();
+}
+
+/// Keys pruned with expired snapshots (ADR-0175 §2): a list key no snapshot names, gone; a KEK nothing names, gone once
+/// 730 days old and kept before; a key of another kind, kept.
+@test
+fn encryptionKeysPruned() -> Result<void, TestFailure> {
+    let text =
+        "{\"snapshots\":[{\"snapshot-id\":2,\"key-id\":\"l2\"}],\"encryption-keys\":[{\"key-id\":\"old\",\"encrypted-key-metadata\":\"AA==\",\"encrypted-by-id\":\"t\",\"properties\":{\"KEY_TIMESTAMP\":\"0\"}},{\"key-id\":\"kek\",\"encrypted-key-metadata\":\"AA==\",\"encrypted-by-id\":\"t\",\"properties\":{\"KEY_TIMESTAMP\":\"1000\"}},{\"key-id\":\"l1\",\"encrypted-key-metadata\":\"AA==\",\"encrypted-by-id\":\"old\"},{\"key-id\":\"l2\",\"encrypted-key-metadata\":\"AA==\",\"encrypted-by-id\":\"kek\"},{\"key-id\":\"other\",\"encrypted-key-metadata\":\"AA==\"}]}";
+    // Young: l1 goes (no snapshot names it); `old`, which only l1 named, is young and stays.
+    var young = parseJson(text.bytes())!!;
+    pruneEncryptionKeys(mut young, 5000)!;
+    Check.equalU64(4, arrayLength(borrow young, "encryption-keys") as u64)?;
+    // 730 days on: `old` goes too; `kek` wraps l2, which the snapshot names, so it stays; `other` stays.
+    var later = parseJson(text.bytes())!!;
+    pruneEncryptionKeys(mut later, KEK_LIFESPAN_MS + 2000)!;
+    let keys = memberItems(borrow later, "encryption-keys")!;
+    Check.equalU64(3, keys.length as u64)?;
+    for (k in keys.view()) {
+        let id = jsonMemberText(k, "key-id")!;
+        Check.isTrue(id != "old".bytes() && id != "l1".bytes(), "l1 and old gone")?;
+    }
+    return Ok();
+}

@@ -102,6 +102,10 @@ struct References {
     /// The manifest lists and manifests to read, in the hidden bucket, and whether each is a list.
     toRead: Vector<Vector<u8>>;
     toReadIsList: Vector<bool>;
+    /// Each one's key when its engine encrypted it (ADR-0175 §1): its `key_metadata` (empty when plain), and the
+    /// length its stream must be (-1 when none is stated).
+    toReadKeys: Vector<SecretBytes>;
+    toReadStated: Vector<i64>;
     /// Every key queued to read, so each is read once.
     queued: Vector<Vector<u8>>;
     /// Other tables whose files this one references: their ids.
@@ -117,6 +121,8 @@ fn newReferences(hidden: Slice<u8>, id: Slice<u8>) -> Result<References, AllocEr
         keys: Vector<Vector<u8>>.create(),
         toRead: Vector<Vector<u8>>.create(),
         toReadIsList: Vector<bool>.create(),
+        toReadKeys: Vector<SecretBytes>.create(),
+        toReadStated: Vector<i64>.create(),
         queued: Vector<Vector<u8>>.create(),
         others: Vector<Vector<u8>>.create(),
         failure: Vector<u8>.create(),
@@ -135,7 +141,18 @@ fn failRun(r: borrow mut References, why: StringView, path: Slice<u8>) -> Result
 
 /// A reference: placed, and kept (`read`: 0 a file, 1 a manifest list to read, 2 a manifest to read). A path this run
 /// cannot place ends it; one into another table's prefix is kept and names that table.
-fn refer(r: borrow mut References, path: Slice<u8>, read: u8) -> Result<void, AllocError> {
+fn refer(r: borrow mut References, path: Slice<u8>, read: u8) -> Result<void, AllocError> =>
+    referKeyed(r, path, read, "".bytes(), -1);
+
+/// `refer`, of a manifest list or manifest its engine encrypted (ADR-0175 §1): read with `keyMetadata`, its stream
+/// of length `stated` when that is not -1.
+fn referKeyed(
+    r: borrow mut References,
+    path: Slice<u8>,
+    read: u8,
+    keyMetadata: Slice<u8>,
+    stated: i64,
+) -> Result<void, AllocError> {
     match (refPlace(path, r.hidden.view())) {
         RefPlace.Elsewhere => { return Ok(); } // another bucket's: no file of this table bucket
         RefPlace.Unknown => { return failRun(r, "A reference is not one this run can place", path); }
@@ -158,6 +175,8 @@ fn refer(r: borrow mut References, path: Slice<u8>, read: u8) -> Result<void, Al
     if (read > 0 && sortedInsert(mut r.queued, key)?) {
         r.toRead.push(copyBytes(key)?)?;
         r.toReadIsList.push(read == 1)?;
+        r.toReadKeys.push(secretBytesOf(keyMetadata)?)?;
+        r.toReadStated.push(stated)?;
     }
     return Ok();
 }
@@ -191,14 +210,19 @@ fn referPathsOf(
 /// What the metadata itself references: its file, the metadata log, statistics files, and each snapshot's manifest
 /// list (formats 2 and 3) or manifests (format 1's inline `manifests`). A snapshot with neither, or metadata of a
 /// format above 3, ends the run. A v3 table's deletion vectors are its delete manifests' files (ADR-0122).
-fn metadataReferences(m: borrow Json, location: Slice<u8>, r: borrow mut References) -> Result<void, AllocError> {
+/// A table with wrapped keys has each snapshot's manifest list opened with its own key, unwrapped with this server's
+/// KMS keys `kms` (ADR-0175 §1); one that does not open ends the run.
+fn metadataReferences(
+    m: borrow Json,
+    location: Slice<u8>,
+    r: borrow mut References,
+    kms: Slice<MasterKey>,
+) -> Result<void, AllocError> {
     let format = jsonMemberI64(m, "format-version") ?? 0;
     if (format < 1 || format > 3) {
         return failRun(r, "The table's metadata is of a format not read here", "".bytes());
     }
-    // A table its engine encrypts: its manifests are not read here, so none of its files is known unreferenced
-    // (ADR-0167 §2).
-    if (engineEncrypted(m)) { return failRun(r, ENGINE_ENCRYPTED, "".bytes()); }
+    let wrapped = engineEncrypted(m);
     refer(r, location, 0)?;
     referPathsOf(r, m, "metadata-log", "metadata-file")?;
     referPathsOf(r, m, "statistics", "statistics-path")?;
@@ -213,7 +237,23 @@ fn metadataReferences(m: borrow Json, location: Slice<u8>, r: borrow mut Referen
     for (i in 0..snaps.length) {
         let s = borrow snaps[i];
         match (jsonMemberText(s, "manifest-list")) {
-            Some(p) => { refer(r, p, 1)?; }
+            Some(p) => {
+                // A snapshot whose list is under a wrapped key (ADR-0175 §1): opened with it.
+                let keyed = wrapped && jsonMemberText(s, "key-id").isSome();
+                if (keyed) {
+                    let id = jsonMemberI64(s, "snapshot-id") ?? { return failRun(r, WRAPPED_KEYS_NOT_HELD, p); };
+                    var reason: u8 = 0;
+                    match (wrappedKeysOf(m, id, kms, mut reason)?) {
+                        Some(w) => {
+                            let stated = keyMetadataFileLength(w.listKeyMetadata.view()) ?? -1;
+                            referKeyed(r, p, 1, w.listKeyMetadata.view(), stated)?;
+                        }
+                        null => { return failRun(r, WRAPPED_KEYS_NOT_HELD, p); }
+                    }
+                } else {
+                    refer(r, p, 1)?;
+                }
+            }
             null => {
                 let manifests = memberItems(s, "manifests") ??
                     { return failRun(r, "A snapshot names neither a manifest list nor manifests", "".bytes()); };
@@ -239,11 +279,28 @@ fn manifestReferences(bytes: Slice<u8>, r: borrow mut References, isList: bool) 
             null => null,
         };
         match (path) {
-            Some(p) => { refer(r, p, if (isList) 2 else 0)?; }
+            Some(p) => {
+                if (isList) {
+                    // A manifest its engine encrypted: its key and stored length, in its list entry (ADR-0175 §1).
+                    let key = keyMetadataIn(rec) ?? "".bytes();
+                    let stated = if (key.length > 0) jsonMemberI64(rec, "manifest_length") ?? -1 else -1;
+                    referKeyed(r, p, 2, key, stated)?;
+                } else {
+                    refer(r, p, 0)?;
+                }
+            }
             null => { return Err(AvroError.Malformed); } // a record that names nothing: not a manifest read here
         }
     }
     return Ok();
+}
+
+/// An encrypted manifest list's or manifest's plaintext: opened as an AES-GCM stream with `keyMetadata`, its stored
+/// length `stated` when that is not -1; null when it does not open.
+fn openKeyedStream(stored: Slice<u8>, keyMetadata: Slice<u8>, stated: i64) -> Result<Vector<u8>?, AllocError> {
+    if (stated >= 0 && truncate<i64>(stored.length) != stated) { return Ok(null); }
+    let key = parseKeyMetadata(keyMetadata)? ?? { return Ok(null); };
+    return openGcmStream(stored, borrow key, MANIFEST_MAX_BYTES);
 }
 
 // ---- A run ----
@@ -590,7 +647,10 @@ async fn readUnreferenced(
     if (run.failure.length > 0) {
         if (refs.failure.extend(run.failure.view()).isErr()) { return Ok(null); }
     } else {
-        if (metadataReferences(borrow run.metadata, run.location.view(), mut refs).isErr()) { return Ok(null); }
+        let held = tableKeys.keys();
+        if (metadataReferences(borrow run.metadata, run.location.view(), mut refs, held.kms).isErr()) {
+            return Ok(null);
+        }
     }
     // Each manifest list, then each manifest it names (or a format 1 snapshot names): read under the store, decoded
     // outside it.
@@ -601,6 +661,11 @@ async fn readUnreferenced(
             Err(_) => { return Ok(null); }
         };
         let isList = refs.toReadIsList[at];
+        let keyed = match (secretBytesOf(refs.toReadKeys[at].view())) {
+            Ok(k) => k,
+            Err(_) => { return Ok(null); }
+        };
+        let stated = refs.toReadStated[at];
         at += 1;
         var bytes: Vector<u8>? = null;
         var unreadable = false;
@@ -622,7 +687,7 @@ async fn readUnreferenced(
                 }
             };
         }
-        let b = match (bytes) {
+        let stored = match (bytes) {
             Some(b) => b,
             null => {
                 let why =
@@ -630,6 +695,16 @@ async fn readUnreferenced(
                 if (failRun(mut refs, why, key.view()).isErr()) { return Ok(null); }
                 continue;
             }
+        };
+        // One its engine encrypted, opened with its key, at its stated length (ADR-0175 §1); one that does not open
+        // fails the run, with nothing deleted.
+        let b = if (keyed.isEmpty()) stored else match (openKeyedStream(stored.view(), keyed.view(), stated)) {
+            Ok(Some(p)) => p,
+            Ok(null) => {
+                if (failRun(mut refs, "A manifest could not be read", key.view()).isErr()) { return Ok(null); }
+                continue;
+            }
+            Err(_) => { return Ok(null); }
         };
         let bv = b.view();
         let r = borrow mut refs;

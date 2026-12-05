@@ -1,6 +1,7 @@
 # ADR-0175: maintenance of encrypted tables (M55)
 
-**Status:** proposed, 5 Dec 2026. M55 is ADR-0174's item I (the owner: "I.").
+**Status:** proposed, 5 Dec 2026; its defaults taken by the owner ("go with these defaults"). M55 is ADR-0174's item
+I (the owner: "I.").
 
 ## Context
 
@@ -64,3 +65,25 @@
 
 - **An encrypted table is maintained here as a plain one is:** compacted, its old snapshots expired, its unreferenced
   files removed. Replication still leaves it.
+
+## As built
+
+- **Slices 1 and 2** (`src/s3/table_unreferenced.cee`, `table_maintenance.cee`, `table_wrapped_keys.cee`), built
+  together.
+  - **Unreferenced file removal:** each queued manifest list or manifest carries its key and stated length
+    (`referKeyed`); a manifest named by a list entry with `key_metadata` is opened as an `AGS1` stream at the entry's
+    `manifest_length` (`openKeyedStream`), and in a table with `encryption-keys` each snapshot with a `key-id` has its
+    list opened with that snapshot's own key (`wrappedKeysOf`, per snapshot). A key that does not open ends the run
+    with `WRAPPED_KEYS_NOT_HELD`, nothing deleted.
+  - **Snapshot management** no longer leaves a table with `encryption-keys` (it reads no file), and prunes keys in the
+    commit that removes snapshots (`pruneEncryptionKeys`): a key sealed under a KEK (a key with `KEY_TIMESTAMP`) that
+    no snapshot left names; then a KEK that no key left names and that is 730 days old at the run's time. A key of any
+    other kind is kept.
+  - **Found:** a compacted table's replaced data files stay referenced after its old snapshots expire: the kept
+    snapshot's manifests still name them, as deleted entries, and removal counts every entry, as it does for a plain
+    table (ADR-0086). What removal frees is what only the expired snapshots named: their manifest lists and the
+    manifests compaction rewrote.
+  - **Tests:** a 1.10 table compacted, expired and swept: its run succeeds (it stopped at the first encrypted manifest
+    before), the expired snapshot's list and old manifest go, the merged file opens. A 1.12 table: the expired
+    snapshot's list key goes, the KEK stays and the kept keys open; removal without the KMS key is refused, with it the
+    expired list goes. Key pruning by age and use. M51's test now expects snapshot management to expire such a table.

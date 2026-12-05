@@ -8354,3 +8354,12 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - four slices;
   - version 0.9.0.
 - **For the owner:** go with these defaults, or change them.
+
+### 5 Dec 2026: M55 slices 1 and 2: encrypted tables' snapshots expired and unreferenced files removed (ADR-0175)
+
+- **The owner:** "go with these defaults".
+- **Slices 1 and 2:** unreferenced file removal opens encrypted manifests with their keys, and a 1.12 table's lists
+  each with its own; snapshot management expires 1.12 tables and removes the keys only expired snapshots used, and old
+  KEKs nothing names.
+- **Found:** a compacted table's replaced data files stay referenced, as deleted entries of the kept manifests, as in
+  a plain table; removal frees the expired snapshots' lists and rewritten manifests.
