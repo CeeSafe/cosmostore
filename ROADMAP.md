@@ -8256,3 +8256,19 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **G:** KMS-wrapped keys, waiting for an engine that writes them.
 - **Apart from M54:** whether to report Iceberg 1.10's two gaps upstream, the owner's to send.
 - **For the owner:** which item is M54.
+
+### 5 Dec 2026: M54 started (the owner's choice, G): ADR-0173 proposed, KMS-wrapped keys
+
+- **The owner:** "G."
+- **Found:** Iceberg 1.12.0 writes wrapped keys whenever its engine encrypts: an encrypted manifest list, its key
+  sealed under a key-encryption key, the KEK wrapped through KMS `Encrypt`, all in `encryption-keys`. Its REST
+  catalog still wires no encryption itself.
+- **ADR-0173's defaults:**
+  - cosmostore serves KMS `Encrypt` and `Decrypt` over its `--kms-key-file` keys;
+  - compaction unwraps a table's keys when its `encryption.key-id` is a key here, and writes and commits new ones as
+    1.12 does;
+  - compaction only;
+  - a second Java check module on 1.12;
+  - six slices;
+  - version 0.8.0.
+- **For the owner:** go with these defaults, or change them.
