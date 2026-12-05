@@ -22,13 +22,28 @@ fn putCompactObject(s: borrow mut ObjectStore, path: Slice<u8>, bytes: Slice<u8>
 /// encrypted as an engine makes it: each data file Parquet AES_GCM_V1 under a key of its own, the data manifest an
 /// AES-GCM stream under another, each key in the entry that names the file; the table's keys `keyLength` bytes
 /// (`encryption.data-key-length`).
-fn encryptedCompactStore(dir: Slice<u8>, keyLength: usize) => encryptedCompactStoreWith(dir, keyLength, false, false);
+fn encryptedCompactStore(dir: Slice<u8>, keyLength: usize) => encryptedCompactStoreWith(dir, keyLength, false, 0);
+
+/// The fixture's deletes, for `encryptedCompactStoreWith`: none; its position and equality delete files sealed under
+/// keys of their own, in their entries (ADR-0171 §1); sealed, with another key in their entries (one that does not
+/// open them); or its position delete file replaced by Iceberg Java 1.10's deletion vector in an encrypted table, an
+/// AES-GCM stream with no key in its entry (ADR-0171 §2).
+const NO_DELETES: usize = 0;
+const KEYED_DELETES: usize = 1;
+const WRONG_KEY_DELETES: usize = 2;
+const KEYLESS_VECTOR: usize = 3;
 
 /// `encryptedCompactStore`, with `plainSecond` its second data file left plain (no key: an engine that encrypts only
-/// what it writes now), and with `keyedDeletes` the fixture's position and equality delete files in its partition,
-/// each with a `key_metadata` (their manifest plain).
-fn encryptedCompactStoreWith(dir: Slice<u8>, keyLength: usize, plainSecond: bool, keyedDeletes: bool) {
-    fixtureCompactStoreWith(
+/// what it writes now), and with the fixture's position and equality delete files in its partition as `deletes` says
+/// (their manifest plain).
+fn encryptedCompactStoreWith(dir: Slice<u8>, keyLength: usize, plainSecond: bool, deletes: usize) =>
+    encryptedCompactStoreFull(dir, keyLength, plainSecond, deletes, 0);
+
+/// `encryptedCompactStoreWith`, with c and other position deletes by `positions`, as `fixtureCompactStoreFull`: 1 is
+/// the delete rewrite's table (ADR-0120), its data files and delete files all encrypted (ADR-0171 §3).
+fn encryptedCompactStoreFull(dir: Slice<u8>, keyLength: usize, plainSecond: bool, deletes: usize, positions: i32) {
+    let keyedDeletes = deletes != NO_DELETES;
+    fixtureCompactStoreFull(
         dir,
         storeConfig(),
         fixtureBytes(PAGES_FLAT_IDS[..]),
@@ -37,6 +52,7 @@ fn encryptedCompactStoreWith(dir: Slice<u8>, keyLength: usize, plainSecond: bool
         23,
         keyedDeletes,
         false,
+        positions,
     );
     var s = ObjectStore.open(StringView.fromUtf8(dir) ?? "", storeConfig())!;
     let listPath = compactPath("metadata/snap-1.avro");
@@ -68,17 +84,34 @@ fn encryptedCompactStoreWith(dir: Slice<u8>, keyLength: usize, plainSecond: bool
     // The delete files' entries given keys, in their manifest (plain), as an engine that encrypts would name them.
     if (keyedDeletes) {
         let deletePath = copyBytes(jsonMemberText(borrow list.records[1], "manifest_path")!)!;
-        let deletes = readWarehouseAvro(borrow s, COMPACT_HIDDEN.bytes(), deletePath.view())!!;
+        let deleteManifest = readWarehouseAvro(borrow s, COMPACT_HIDDEN.bytes(), deletePath.view())!!;
         var deleteEntries = Vector<Json>.create();
-        for (e in 0..deletes.records.length) {
-            var entry = cloneJson(borrow deletes.records[e])!;
+        for (e in 0..deleteManifest.records.length) {
+            var entry = cloneJson(borrow deleteManifest.records[e])!;
             var file = cloneJson(jsonMember(borrow entry, "data_file")!)!;
-            let key = newFileKey(16)!!;
-            jsonSet(mut file, "key_metadata", Json.Text(keyMetadataOf(key.key.view(), key.aadPrefix.view())!))!;
+            let path = copyBytes(jsonMemberText(borrow file, "file_path")!)!;
+            let position = recordInt(borrow file, "content", 0) == DELETE_CONTENT_POSITION;
+            if (deletes == KEYLESS_VECTOR) {
+                if (position) {
+                    // Java's deletion vector: stored 458 bytes, stated 422, a Puffin file's format and no key.
+                    let vector = fixtureBytes(ENC_JAVA_DV[..]);
+                    putCompactObject(mut s, path.view(), vector.view());
+                    jsonSet(mut file, "file_format", Json.Text(copyBytes("PUFFIN".bytes())!))!;
+                    jsonSet(mut file, "file_size_in_bytes", jsonInteger(422)!)!;
+                }
+            } else {
+                let plain = compactObject(borrow s, path.view())!;
+                let key = newFileKey(16)!!;
+                let sealed = encryptParquet(plain.view(), borrow key)!!;
+                putCompactObject(mut s, path.view(), sealed.view());
+                jsonSet(mut file, "file_size_in_bytes", jsonInteger(truncate<i64>(sealed.length))!)!;
+                let named = if (deletes == WRONG_KEY_DELETES) newFileKey(16)!! else key;
+                jsonSet(mut file, "key_metadata", Json.Text(keyMetadataOf(named.key.view(), named.aadPrefix.view())!))!;
+            }
             jsonSet(mut entry, "data_file", file)!;
             deleteEntries.push(entry)!;
         }
-        let bytes = writeAvro(deletes.metadata.view(), deleteEntries.view())!!;
+        let bytes = writeAvro(deleteManifest.metadata.view(), deleteEntries.view())!!;
         putCompactObject(mut s, deletePath.view(), bytes.view());
     }
     var records = Vector<Json>.create();
@@ -165,7 +198,11 @@ fn liveFiles(s: borrow ObjectStore) -> Result<LiveFiles, TestFailure> {
             let file = jsonMember(entry, "data_file")!;
             let filePath = jsonMemberText(file, "file_path")!;
             let bytes = compactObject(s, filePath) ?? { return Err(TestFailure.create("a live file is there")); };
-            Check.equalU64(truncate<u64>(jsonMemberI64(file, "file_size_in_bytes")!), bytes.length as u64)?;
+            // Each at its stated size, but for Java's deletion vector of an encrypted table (its plaintext's).
+            let puffin = jsonMemberText(file, "file_format") == Some("PUFFIN".bytes());
+            if (!puffin) {
+                Check.equalU64(truncate<u64>(jsonMemberI64(file, "file_size_in_bytes")!), bytes.length as u64)?;
+            }
             out.paths.push(copyBytes(filePath)!)!;
             out.bytes.push(bytes)!;
             out.keys.push(copyBytes(keyMetadataIn(file) ?? "".bytes())!)!;
@@ -211,7 +248,7 @@ fn compactionOfEngineEncryptedTables() -> Result<void, TestFailure> {
             if (run == 0) "compact-engine-encrypted-16" else if (run == 1) "compact-engine-encrypted-32"
                 else "compact-engine-encrypted-mixed",
         );
-        encryptedCompactStoreWith(dir.bytes(), length, run == 2, false);
+        encryptedCompactStoreWith(dir.bytes(), length, run == 2, NO_DELETES);
         compactionWorkload(dir.bytes(), storeConfig());
         checkEncryptedCompaction(dir.view(), length, plainMerged.view())?;
         removeTree(dir.view());
@@ -262,12 +299,64 @@ fn compactionLeavesKeysNotWrittenHere() -> Result<void, TestFailure> {
     return Ok();
 }
 
-/// A partition whose delete file has a key (one its engine encrypted) stays as it is: its deletes are not read here,
-/// and its files not merged without them (the review's M3). The run succeeds.
+/// A table its engine encrypts, with encrypted position and equality delete files (ADR-0171 §1): they are read with
+/// the keys in their entries and applied, and the merged file, decrypted, is the one the same table in the clear is
+/// compacted into, with its deletes.
 @test
-fn compactionLeavesPartitionsOfKeyedDeletes() -> Result<void, TestFailure> {
+fn compactionAppliesKeyedDeletes() -> Result<void, TestFailure> {
+    let plainDir = scratchDirectory("compact-engine-deletes-plain");
+    fixtureCompactStoreWith(
+        plainDir.bytes(),
+        storeConfig(),
+        fixtureBytes(PAGES_FLAT_IDS[..]),
+        23,
+        fixtureBytes(PAGES_FLAT_IDS_RENAMED[..]),
+        23,
+        true,
+        false,
+    );
+    compactionWorkload(plainDir.bytes(), storeConfig());
+    let plainStore = ObjectStore.open(plainDir.view(), storeConfig())!;
+    let plain = liveFiles(borrow plainStore)?;
+    let plainMerged = mergedOf(borrow plain) ?? { return Err(TestFailure.create("the plain table merged")); };
     let dir = scratchDirectory("compact-engine-keyed-deletes");
-    encryptedCompactStoreWith(dir.bytes(), 16, false, true);
+    encryptedCompactStoreWith(dir.bytes(), 16, false, KEYED_DELETES);
+    compactionWorkload(dir.bytes(), storeConfig());
+    let s = ObjectStore.open(dir.view(), storeConfig())!;
+    let status = maintenanceDocument(
+        borrow s,
+        COMPACT_HIDDEN.bytes(),
+        jobStatusKey(COMPACT_ID.bytes(), COMPACTION)!.view(),
+    )!;
+    Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
+    Check.isTrue(jsonMemberText(borrow status, "failureMessage").isNull(), "nothing to say")?;
+    let live = liveFiles(borrow s)?;
+    Check.equalU64(plain.paths.length as u64, live.paths.length as u64)?;
+    Check.isTrue(live.manifestsEncrypted, "every manifest an AES-GCM stream")?;
+    let at = mergedOf(borrow live) ?? { return Err(TestFailure.create("merged")); };
+    let merged = live.bytes[at].view();
+    Check.isTrue(parquetEncrypted(merged[merged.length - 8..]), "PARE")?;
+    let key = parseKeyMetadata(live.keys[at].view())!!;
+    let opened = decryptParquet(merged, borrow key)! ?? { return Err(TestFailure.create("the merged file opens")); };
+    Check.equalBytes(plain.bytes[plainMerged].view(), opened.view())?;
+    removeTree(plainDir.view());
+    removeTree(dir.view());
+    return Ok();
+}
+
+/// The delete rewrite's table (ADR-0120), encrypted by its engine (a v2 table): its position deletes are read with
+/// their keys and rewritten as one file, sealed under a new key in its entry (ADR-0171 §3). Decrypted, that file is
+/// the one the same table in the clear is rewritten into: c's positions 0 and 2.
+@test
+fn compactionRewritesKeyedDeletes() -> Result<void, TestFailure> {
+    let plainDir = scratchDirectory("compact-engine-rewrite-plain");
+    rewriteStore(plainDir.bytes(), storeConfig());
+    compactionWorkload(plainDir.bytes(), storeConfig());
+    let plainStore = ObjectStore.open(plainDir.view(), storeConfig())!;
+    let plain = liveFiles(borrow plainStore)?;
+    let plainRewritten = rewrittenOf(borrow plain) ?? { return Err(TestFailure.create("the plain rewrite")); };
+    let dir = scratchDirectory("compact-engine-rewrite");
+    encryptedCompactStoreFull(dir.bytes(), 16, false, KEYED_DELETES, 1);
     compactionWorkload(dir.bytes(), storeConfig());
     let s = ObjectStore.open(dir.view(), storeConfig())!;
     let status = maintenanceDocument(
@@ -277,11 +366,71 @@ fn compactionLeavesPartitionsOfKeyedDeletes() -> Result<void, TestFailure> {
     )!;
     Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
     let live = liveFiles(borrow s)?;
-    // Its two data files and two delete files, as they were.
-    Check.equalU64(4, live.paths.length as u64)?;
-    for (p in live.paths.view()) {
-        Check.isTrue(findBytes(p.view(), "compacted-".bytes(), 0).isNull(), "none merged")?;
+    Check.equalU64(plain.paths.length as u64, live.paths.length as u64)?;
+    Check.isTrue(live.manifestsEncrypted, "every manifest an AES-GCM stream")?;
+    let at = rewrittenOf(borrow live) ?? { return Err(TestFailure.create("rewritten")); };
+    let rewritten = live.bytes[at].view();
+    Check.isTrue(rewritten[0..4] == "PARE".bytes() && parquetEncrypted(rewritten[rewritten.length - 8..]), "PARE")?;
+    let key = parseKeyMetadata(live.keys[at].view())! ?? { return Err(TestFailure.create("its key in its entry")); };
+    Check.equalU64(16, key.key.length as u64)?;
+    let opened = decryptParquet(rewritten, borrow key)! ?? { return Err(TestFailure.create("it opens")); };
+    Check.equalBytes(plain.bytes[plainRewritten].view(), opened.view())?;
+    let read = readPositionDeletes(opened.view())! ?? { return Err(TestFailure.create("it reads")); };
+    Check.equalU64(1, read.paths.length as u64)?;
+    Check.equalI64(0, read.positions[0][0])?;
+    Check.equalI64(2, read.positions[0][1])?;
+    // Every other live file is encrypted too: nothing the run wrote is in the clear.
+    for (k in 0..live.paths.length) {
+        let named = live.paths[k].view();
+        let orc = named.length > 9 && named[named.length - 9..] == "c.parquet".bytes();
+        Check.isTrue(live.keys[k].length > 0 || orc, "a key in each entry")?;
     }
+    removeTree(plainDir.view());
     removeTree(dir.view());
+    return Ok();
+}
+
+/// The rewritten position delete file among a run's live files: its index.
+fn rewrittenOf(live: borrow LiveFiles) -> usize? {
+    for (i in 0..live.paths.length) {
+        if (findBytes(live.paths[i].view(), "compacted-deletes-".bytes(), 0).isSome()) { return Some(i); }
+    }
+    return null;
+}
+
+/// The merged file among a run's live files: its index.
+fn mergedOf(live: borrow LiveFiles) -> usize? {
+    for (i in 0..live.paths.length) {
+        if (findBytes(live.paths[i].view(), "compacted-".bytes(), 0).isSome()) { return Some(i); }
+    }
+    return null;
+}
+
+/// A partition whose encrypted delete file does not open with the key in its entry, or that holds Iceberg Java 1.10's
+/// deletion vector of an encrypted table (no key kept), stays as it is: its files are not merged without those
+/// deletes. The run succeeds; for the deletion vector, its status says why (ADR-0171 §2).
+@test
+fn compactionLeavesPartitionsOfUnreadDeletes() -> Result<void, TestFailure> {
+    for (deletes in [WRONG_KEY_DELETES, KEYLESS_VECTOR]) {
+        let dir = scratchDirectory(
+            if (deletes == WRONG_KEY_DELETES) "compact-engine-wrong-key-deletes" else "compact-engine-keyless-vector",
+        );
+        encryptedCompactStoreWith(dir.bytes(), 16, false, deletes);
+        compactionWorkload(dir.bytes(), storeConfig());
+        let s = ObjectStore.open(dir.view(), storeConfig())!;
+        let status = maintenanceDocument(
+            borrow s,
+            COMPACT_HIDDEN.bytes(),
+            jobStatusKey(COMPACT_ID.bytes(), COMPACTION)!.view(),
+        )!;
+        Check.equalBytes("Successful".bytes(), jsonMemberText(borrow status, "status")!)?;
+        let said = jsonMemberText(borrow status, "failureMessage") ?? "".bytes();
+        Check.equalBytes(if (deletes == KEYLESS_VECTOR) VECTORS_WITHOUT_KEYS.bytes() else "".bytes(), said)?;
+        let live = liveFiles(borrow s)?;
+        // Its two data files and two delete files, as they were.
+        Check.equalU64(4, live.paths.length as u64)?;
+        Check.isTrue(mergedOf(borrow live).isNull(), "none merged")?;
+        removeTree(dir.view());
+    }
     return Ok();
 }

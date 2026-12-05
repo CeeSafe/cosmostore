@@ -115,3 +115,32 @@ F (the owner: "F.").
   - **Tests** (`src/s3/table_deletes_encrypted_tests.cee`): Java's encrypted position deletes and equality deletes
     open with their entries' keys and read as plain ones (not without their keys, nor under another file's); the data
     file they name opens with its own; the deletion vector is an `AGS1` stream, not a Puffin file.
+- **Slice 2** (`deleteFileOf`, `mergeBin`; `src/s3/table_compaction_encrypted.cee`): encrypted Parquet delete files
+  read and applied in merges.
+  - **Which:** a position or equality delete file whose entry has `key_metadata` with a key of 16 or 32 bytes. Its
+    stored size must be its stated one, and it is at most `DELETE_FILE_MAX_BYTES`, as a plain one. A key of 24
+    bytes, or `key_metadata` that does not parse, leaves its partition as it is.
+  - **Reading:** it is read whole, as a plain Parquet delete file already is, then opened with its key
+    (`openKeyedParquet`). One that does not open leaves its bin, so its partition's files are not merged without
+    it.
+  - **Deletion vectors:** one with `key_metadata` is not read (the revision above). In a table its engine
+    encrypts, a deletion vector without one that does not read leaves its partition, and the run's status, still
+    `Successful`, says why (`VECTORS_WITHOUT_KEYS`).
+  - **Tests:**
+    - The compaction fixture's table, encrypted, its position and equality delete files sealed under keys of
+      their own: compacted, the merged file decrypts to the one the same table in the clear is compacted into,
+      with the same live files.
+    - Its delete files under another key than their entries', and its position delete file replaced by Java's
+      deletion vector (slice 1's bytes, its stated size 422): the partition is left as it is, and for the
+      deletion vector the status says why.
+- **Slice 3** (`src/s3/table_delete_rewrite.cee`): position deletes rewritten in a v2 table its engine encrypts.
+  - **Reading:** each keyed delete file opened with its key, as in a merge.
+  - **Writing:** the rewritten file is sealed under a new key of the table's length, row group by row group
+    (`flushGroup` with the rewrite's sealer, so each group's ordinal is stored, in the clear too) and with an
+    encrypted footer. Its entry, copied from the first file it replaces, takes the new key in place of that
+    file's.
+  - **v3:** rewrites are not made in such a table, as they would write deletion vectors. No status is written for
+    that: nothing is left undone that changes what a reader reads.
+  - **Test:** the delete rewrite's table (ADR-0120), its data and delete files encrypted: the rewritten file is
+    `PARE`, its 16-byte key in its entry, and it decrypts to the file the same table in the clear is rewritten
+    into (c's positions 0 and 2).

@@ -8189,3 +8189,14 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **v3:** the deletion vector is an `AGS1` stream with no key kept anywhere, its stated size its plaintext's: Java
     does not read its own table back.
   - **Tests:** Java's encrypted deletes open with their keys and read as plain ones; the deletion vector is a stream.
+
+### 5 Dec 2026: M53 slices 2 and 3: encrypted deletes applied and rewritten (ADR-0171)
+
+- **Slice 2:** a table its engine encrypts has its encrypted Parquet position and equality deletes read with the keys
+  in their entries and applied in merges, the merged file encrypted. A delete file that does not open leaves its
+  partition. A deletion vector with a key is not read, since no writer makes one yet (a revision of §2). A
+  partition left for Java's key-less deletion vectors is named in the run's status.
+- **Slice 3:** in such a v2 table, position deletes are rewritten (ADR-0120) as one file sealed under a new key in
+  its entry. Not in v3, where a rewrite writes deletion vectors.
+- **Tests:** a merge with encrypted deletes and a sealed rewrite, each decrypted and compared byte for byte with the
+  same table's in the clear; delete files under the wrong key and Java's deletion vector left with their partitions.

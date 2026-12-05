@@ -212,6 +212,11 @@ struct DeleteRewriteCopy {
     writer: SealedWriter;
     codec: i64;
     level: u32;
+    /// In a table its engine encrypts (ADR-0171 §3): each reader's file's `key_metadata` (empty when plain), and the
+    /// new key the rewritten file is sealed under, with its `key_metadata`.
+    keys: Vector<SecretBytes>;
+    sealKey: FileKey?;
+    keyMetadata: SecretBytes;
 }
 
 /// Rewrite `r`'s files pinned as planned; null when one changed since (it waits for the next run).
@@ -229,8 +234,10 @@ fn prepareDeleteRewrite(
     var sizes = Vector<u64>.create();
     var sequences = Vector<i64>.create();
     var referenced = Vector<Vector<u8>>.create();
+    var keys = Vector<SecretBytes>.create();
     for (x in plan.deleteRewrites[r].files.view()) {
         let d = borrow plan.deletes[x];
+        keys.push(secretBytesOf(d.keyMetadata.view())?)?;
         match (store.headObject(bucket, catalogText(d.key.view()))) {
             Ok(info) => {
                 if (info.size != d.size || info.generation != d.generation) { return Ok(null); }
@@ -249,7 +256,18 @@ fn prepareDeleteRewrite(
         sequences.push(d.sequence)?;
         referenced.push(copyBytes(d.referenced.view())?)?;
     }
+    // A table its engine encrypts: the rewritten file under a new key of its length (ADR-0171 §3).
+    var sealKey: FileKey? = null;
+    var keyMetadata = noSecretBytes();
+    if (plan.engineKeyLength > 0) {
+        let k = newFileKey(plan.engineKeyLength)? ?? { return Ok(null); };
+        keyMetadata = SecretBytes { bytes: keyMetadataOf(k.key.view(), k.aadPrefix.view())? };
+        sealKey = Some(k);
+    }
     return Ok(Some(DeleteRewriteCopy {
+        keys: keys,
+        sealKey: sealKey,
+        keyMetadata: keyMetadata,
         partitionKey: copyBytes(plan.deleteRewrites[r].partitionKey.view())?,
         writes: plan.formatVersion < 3,
         readers: readers,
@@ -271,6 +289,8 @@ struct DeleteRewriteWritten {
     seal: Vector<u8>;
     /// In a v3 table: the deletion vectors its Puffin file holds (ADR-0165 §1).
     vectors: Vector<PlacedVector>;
+    /// Its `key_metadata` when it was written encrypted for the table's engine (ADR-0171 §3): empty when plain.
+    keyMetadata: SecretBytes;
 }
 
 /// The rows kept, by path: each path's positions, sorted and without duplicates once `finish`ed.
@@ -312,8 +332,12 @@ fn writeDeleteRewrite(
     }
     for (f in 0..c.readers.length) {
         let isVector = c.referenced[f].length > 0;
-        let bytes = readPlainPrepared(mut c.readers[f])? ?? { return Ok(null); };
-        if (bytes.length as u64 != c.sizes[f]) { return Ok(null); }
+        let stored = readPlainPrepared(mut c.readers[f])? ?? { return Ok(null); };
+        if (stored.length as u64 != c.sizes[f]) { return Ok(null); }
+        // One its engine encrypted, opened with its key (ADR-0171 §3); one that does not open leaves the partition.
+        let bytes = if (c.keys[f].isEmpty()) stored else openKeyedParquet(stored.view(), c.keys[f].view())? ?? {
+            return Ok(null);
+        };
         var footer: DeleteFooter? = null;
         let deletes = if (c.referenced[f].length > 0) {
             // A deletion vector (v3): the positions of the one file it names.
@@ -383,7 +407,13 @@ fn writeDeleteRewrite(
     var groups = Vector<ThriftValue>.create();
     var written: u64 = 4;
     var groupRows: usize = 0;
-    if (order.length > 0 && c.writer.write(PARQUET_MAGIC.bytes()).isErr()) { return Ok(null); }
+    // Written encrypted under the rewrite's key, when it has one (ADR-0171 §3).
+    let sealer = match (c.sealKey.asBorrow()) {
+        Some(k) => Some(parquetSealer(k)? ?? { return Ok(null); }),
+        null => null,
+    };
+    let magic = if (sealer.isSome()) PARQUET_ENCRYPTED_MAGIC else PARQUET_MAGIC;
+    if (order.length > 0 && c.writer.write(magic.bytes()).isErr()) { return Ok(null); }
     for (o in 0..order.length) {
         let p = order[o];
         var previous: i64 = -1;
@@ -415,6 +445,7 @@ fn writeDeleteRewrite(
                     mut groups,
                     c.codec,
                     c.level,
+                    sealer.asBorrow(),
                 )?)) {
                     return Ok(null);
                 }
@@ -438,10 +469,19 @@ fn writeDeleteRewrite(
                 mut groups,
                 c.codec,
                 c.level,
+                sealer.asBorrow(),
             )?)) {
             return Ok(null);
         }
-        let tail = parquetTail(borrow t.meta, groups, rows)? ?? { return Ok(null); };
+        let tail = match (sealer.asBorrow()) {
+            Some(sl) => {
+                let footer = parquetFooterOf(borrow t.meta, groups, rows)? ?? { return Ok(null); };
+                var sealed = Vector<u8>.create();
+                if (!(sealedParquetTail(sl, borrow footer, mut sealed)?)) { return Ok(null); }
+                sealed
+            }
+            null => parquetTail(borrow t.meta, groups, rows)? ?? { return Ok(null); },
+        };
         if (c.writer.write(tail.view()).isErr()) { return Ok(null); }
         obj = match (c.writer.finish()) {
             Ok(o) => Some(o),
@@ -459,6 +499,8 @@ fn writeDeleteRewrite(
             nulls.push(metricPair(id, jsonInteger(0)?)?)?;
         }
     }
+    // The new key, when a file was written under it.
+    let keyMetadata = if (obj.isSome()) replace(mut c.keyMetadata, noSecretBytes()) else noSecretBytes();
     return Ok(Some(DeleteRewriteWritten {
         obj: obj,
         metrics: FileMetrics {
@@ -473,6 +515,7 @@ fn writeDeleteRewrite(
         sequence: most,
         seal: replace(mut c.writer.field, Vector<u8>.create()),
         vectors: Vector<PlacedVector>.create(),
+        keyMetadata: keyMetadata,
     }));
 }
 
@@ -529,6 +572,8 @@ fn writeVectors(
         sequence: most,
         seal: replace(mut c.writer.field, Vector<u8>.create()),
         vectors: vectors,
+        // Not in a table its engine encrypts, whose v3 rewrites are not made (ADR-0171 §3).
+        keyMetadata: noSecretBytes(),
     }));
 }
 
@@ -550,13 +595,27 @@ fn flushDeleteGroup(
     groups: borrow mut Vector<ThriftValue>,
     codec: i64,
     level: u32,
+    sealer: borrow ParquetSealer?,
 ) -> Result<bool, AllocError> {
-    let encoded = encodeRowGroupAt(*written, leaves, columns.view(), truncate<i64>(rows), codec, level)? ?? {
+    // As a merge's row group is written (its ordinal stored; sealed under the rewrite's key when it has one), without
+    // the metrics a delete file's entry takes from its rows instead.
+    var stats = Vector<LeafStats>.create();
+    let plans = Vector<LeafMetricsPlan>.create();
+    if (!(flushGroup(
+        writer,
+        written,
+        leaves,
+        columns,
+        truncate<i64>(rows),
+        groups,
+        plans.view(),
+        mut stats,
+        codec,
+        level,
+        sealer,
+    )?)) {
         return Ok(false);
-    };
-    if (writer.write(encoded.bytes.view()).isErr()) { return Ok(false); }
-    *written += encoded.bytes.length as u64;
-    groups.push(encoded.group)?;
+    }
     for (k in 0..columns.length) { columns[k] = emptyValues(); }
     return Ok(true);
 }
@@ -601,7 +660,7 @@ fn putDeleteRewrite(
                 path: path,
                 length: obj.size,
                 metrics: Some(cloneMetrics(borrow w.metrics)?),
-                keyMetadata: noSecretBytes(),
+                keyMetadata: secretBytesOf(w.keyMetadata.view())?,
             });
         }
         null => {}
