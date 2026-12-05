@@ -45,7 +45,5 @@ It found 4 minor findings and 4 nits.
 - `iceberg_java_check.sh` passes: 152 checks in the clear, 155 with `ENCRYPTED=1`. In `engdel2` and `engdel3`, the
   deletes the merge applied are removed with the files they named: no delete file is left.
 
-**For the owner:**
-- `v0.7.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository; the boxes hold no
-  tables.
-- Then ADR-0171's acceptance.
+**Accepted** (5 Dec 2026, the owner: "Ye, I accept ADR-0171 and close M53."). `v0.7.0` is tagged after CI. Its
+deploy to the boxes is the owner's call, through the deployment repository, since they hold no tables.

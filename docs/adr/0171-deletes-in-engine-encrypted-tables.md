@@ -1,7 +1,8 @@
 # ADR-0171: deletes in engine-encrypted tables (M53)
 
-**Status:** proposed, 5 Dec 2026; its defaults taken by the owner ("go with these defaults"). M53 is ADR-0170's item
-F (the owner: "F.").
+**Status:** accepted, 5 Dec 2026 (the owner: "Ye, I accept ADR-0171 and close M53."), as built below and after the
+M53 exit review (`docs/m53-exit-review.md`). Proposed the same day; its defaults taken by the owner ("go with these
+defaults"), §2 revised in slice 2. M53 is ADR-0170's item F (the owner: "F.").
 
 ## Context
 

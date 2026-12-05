@@ -8227,3 +8227,20 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     - the Java check's delete-key check, and a sealed join's column sizes.
   - **Tests:** keyed deletes with a broken page (neither merged nor joined), a mixed join, a 24-byte delete key.
 - Version 0.7.0.
+
+### 5 Dec 2026: M53 closed (ADR-0171 accepted)
+
+- **The owner:** "Ye, I accept ADR-0171 and close M53."
+- **Delivered:**
+  - **Deletes in a table Iceberg Java 1.10 encrypts:** its encrypted Parquet position and equality deletes read with
+    the keys in their entries and applied in merges; position deletes rewritten under new keys in v2; joins sealed
+    under new keys without decoding pages. Nothing compaction writes is in the clear.
+  - **Partitions left, with a status:** delete keys not read here or that do not open, and Java's deletion vectors in
+    encrypted tables, whose keys Java keeps nowhere.
+  - **The check:** in CI, Java's engine writes and deletes in encrypted v2 and v3 tables; after compaction Java,
+    reading as Spark does, reads the rows left with their row ids.
+- **Release:** `v0.7.0` (`db90bdc`, `sha256:06f5b3ad…`), tagged once CI is green. The boxes run 0.4.0; 0.5.0 to 0.7.0
+  go there only by the owner's choice, through the deployment repository.
+- **Still not done:** KMS-wrapped keys (ADR-0170's G); deletion vectors in encrypted tables, until a Java keeps their
+  keys.
+- **Next:** the owner's choice of M54.
