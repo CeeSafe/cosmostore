@@ -1,7 +1,8 @@
 # ADR-0179: replication of encrypted tables (M57)
 
-**Status:** proposed, 6 Dec 2026; its defaults taken by the owner ("go with the defaults"). M57 is ADR-0178's item J
-(the owner: "J.").
+**Status:** accepted, 6 Dec 2026 (the owner: "Yes, I accept ADR-0179 and close M57"), as revised and built below and
+after the M57 exit review (`docs/m57-exit-review.md`). Proposed the same day; its defaults taken by the owner ("go with
+the defaults"). M57 is ADR-0178's item J (the owner: "J.").
 
 ## Context
 

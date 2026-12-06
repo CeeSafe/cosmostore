@@ -37,7 +37,6 @@ no path leaves a replica file unreadable or its sizes inconsistent. 2 minor find
 - The 672 tests pass, and so do the S3, backup and stop smokes.
 - `iceberg_java_check.sh` passes: 192 checks in the clear, 195 with `ENCRYPTED=1`.
 
-**For the owner:**
-- `v0.11.0` is tagged after CI. Its deploy is the owner's call, through the deployment repository; the boxes hold no
-  tables.
-- Then ADR-0179's acceptance, with its revision.
+**Accepted** (6 Dec 2026, the owner: "Yes, I accept ADR-0179 and close M57"), with its revision. `v0.11.0` is tagged
+after CI and published (`sha256:4f0b98cd…`). Its deploy to the boxes is the owner's call, through the deployment
+repository, since they hold no tables.

@@ -8493,3 +8493,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     path), so no source block splices into it; a test of keyed deletion vectors replicated; two lists under one key id
     refused; the ADR's superseded paragraphs marked.
 - Version 0.11.0.
+
+### 6 Dec 2026: M57 closed (ADR-0179 accepted)
+
+- **The owner:** "Yes, I accept ADR-0179 and close M57".
+- **Delivered:**
+  - **Tables their engine encrypts are replicated,** Iceberg 1.10's and 1.12's: files copied as they are with their
+    keys; position deletes, deletion vectors, manifests and 1.12's lists rewritten under their source's keys, each
+    rewritten stream with an AAD prefix of its own; 1.12's stated lengths the replica's.
+  - **The check:** in CI, Java reads each Java check's encrypted table's replica with its source's rows and row ids.
+- **Release:** `v0.11.0` (`f9184a4`, `sha256:4f0b98cd…`), tagged once CI is green. The boxes run 0.4.0; 0.5.0 to
+  0.11.0 go there only by the owner's choice, through the deployment repository.
+- **Still not done:** Java reading a deletion vector written here (ADR-0178 K); 1.10's key-less deletion vectors, which
+  no reader opens and replication refuses; a replica with keys of its own.
+- **Next:** the owner's choice of M58.
