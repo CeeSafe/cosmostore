@@ -8598,7 +8598,7 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **CI** (`970bbf6`): `ci.yml` runs when `release.yml` calls it for a pushed tag, or by hand. Its macOS check job
   takes about 45 minutes, most of it the S3 smoke (12 min) and the cluster S3 smoke (10 min).
 
-### 6 Dec 2026: HTTP/2 over TLS (ADR-0183, proposed)
+### 6 Dec 2026: HTTP/2 over TLS (ADR-0183, accepted)
 
 - **The owner:** whether `~/dev/CeeSafeApps/httpserver` could lift the "HTTP/1.1 only" limit.
   - It is not needed. CeeSafe.Web's `HttpService`, which `serve` already runs, picks HTTP/2 per connection.
@@ -8614,7 +8614,7 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - the TLS smoke: 58 checks.
 - **Not done:** HTTP/3, and `--http2` by default. Both wait for the SDK matrix's TLS mode in CI.
 
-### 6 Dec 2026: HTTP/3 over QUIC (ADR-0184, proposed)
+### 6 Dec 2026: HTTP/3 over QUIC (ADR-0184, accepted)
 
 - **The owner:** "continue to still open http/3". Told of the cost (ngtcp2 and nghttp3 in every build, OpenSSL 3.5),
   they chose to build `serve --http3`.
@@ -8639,3 +8639,9 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   each datagram it received, and the client's datagrams after its Initial not arriving. That was the network path,
   not the server.
 - **Not done:** 0-RTT, HTTP/3 on a cluster's port, and QUIC's options as `serve` options.
+
+### 6 Dec 2026: ADRs 0183 and 0184 accepted
+
+- **The owner:** "I accept ADR-183 and ADR-0184". `serve --http2` and `serve --http3` stand as built (`de18a6a`).
+- **Still open, from the two ADRs:** `--http2` by default once CI runs the SDK matrix's TLS mode; 0-RTT; HTTP/2 and
+  HTTP/3 on a cluster's S3 port; QUIC's options as `serve` options.
