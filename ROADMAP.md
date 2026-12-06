@@ -8558,3 +8558,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Items:** A, restore drills on a timer (recommended); B, a second route for the alerts; C,
   `ExistingObjectReplication`; D, a Glue Data Catalog; L, a replica with keys of its own.
 - **Waiting for:** the owner's choice.
+
+### 6 Dec 2026: the compiler pinned to ceesafec 0.95.57
+
+- **The owner:** the repository to pin the latest release, 0.95.57, and AGENTS.md to describe CeeSafe as it now is.
+- **Moved together:** `ceesafe.toml`'s floor, CI's `CEESAFE_VERSION`, and `deploy/pins.env` with the release's Linux
+  archive's SHA-256. CeeSafe.Web stays at `b14efab`; `ceesafe.lock` is unchanged.
+- **AGENTS.md:** its CeeSafe section is the one 0.95.57's `ceesafec new` writes (`~x` on unsigned integers, tuples
+  as results, `@derive(Equal)`, closures called from fields, `out-of-memory = "panic"`, the MCP check over a package).
+- **Checked with it:** `check` with no warning, `fmt --check`, 672 tests, the S3, TLS, backup and stop smokes, and
+  the Java check (204 in the clear, 207 with `ENCRYPTED=1`). No code changed.
