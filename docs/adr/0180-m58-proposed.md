@@ -1,6 +1,7 @@
 # ADR-0180: M58 proposed
 
-**Status:** proposed, 6 Dec 2026, after M57 was closed (the owner: "proropose M58").
+**Status:** decided, 6 Dec 2026: M58 is K, Java reads a deletion vector written here (the owner: "K."), designed in
+ADR-0181. Proposed the same day, after M57 was closed (the owner: "proropose M58").
 
 ## Context
 

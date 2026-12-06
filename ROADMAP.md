@@ -8515,3 +8515,12 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   `ExistingObjectReplication`; D, a Glue Data Catalog; K, Java reads a deletion vector written here; L, a replica with
   keys of its own (new: ADR-0179's revision).
 - **Waiting for:** the owner's choice.
+
+### 6 Dec 2026: M58 started (the owner's choice, K): ADR-0181 proposed
+
+- **The owner:** "K.".
+- **Found in Iceberg 1.12's sources:** it encrypts v3 tables only, and a v3 table takes no new Parquet position
+  delete file, so ADR-0178's sketch (a v2 table with keyed position deletes) cannot be made.
+- **Proposed instead:** a table Java writes as v2 in the clear, with a Parquet position delete file, then upgrades to
+  v3, encrypts and appends to; compaction here turns the old delete into a keyed deletion vector, which Java reads.
+- **Waiting for:** the owner's go.

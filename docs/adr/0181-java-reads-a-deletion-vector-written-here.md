@@ -1,0 +1,63 @@
+# ADR-0181: Java reads a deletion vector written here (M58)
+
+**Status:** proposed, 6 Dec 2026, with its defaults. M58 is ADR-0180's item K (the owner: "K.").
+
+## Context
+
+- **M56 (ADR-0177)** made compaction write keyed deletion vectors in a v3 table with wrapped keys, as Iceberg 1.12
+  writes them. They match 1.12's sources field by field, and this server's reader opens them; **Java has not read one**
+  (the M56 exit review's M2).
+- **When compaction writes one** (`deleteRewritesOf`, ADR-0165 §1): only in a v3 partition that holds a Parquet
+  position delete file, which it turns into deletion vectors, merged with any the partition has. A partition with
+  deletion vectors alone is left as it is.
+- **What Iceberg 1.12 allows** (read in its 1.12.0 sources):
+  - **Encryption is for v3 tables only,** checked when a table is created (`EncryptionUtil.checkCompatibility`, from
+    `TableMetadata.newTableMetadata`); not when a property is set later.
+  - **A v3 table takes no new Parquet position delete file:** "Must use DVs for position deletes in V3"
+    (`MergingSnapshotProducer.validateDeleteFileForVersion`).
+  - So ADR-0178's sketch, a v2 table of Java's with *keyed* Parquet position deletes, cannot be made: 1.12 encrypts no
+    v2 table, and 1.10's keys lack the stated length 1.12 requires.
+- **What remains possible:** a table written by Java as v2, in the clear, with a Parquet position delete file; then
+  upgraded to v3 and given `encryption.key-id`, both of which 1.12 allows on an existing table; then one encrypted
+  commit, so that its current snapshot has wrapped keys. Compaction here then turns the old plain delete file into a
+  keyed deletion vector, which Java reads. This is also how a real table reaches that state: an existing table moved
+  to v3 and then encrypted.
+
+## Decision (proposed, with defaults)
+
+1. **The check's new table, `upgraded`,** in `tools/iceberg_java12` (WrappedCheck), all by Java 1.12:
+   - **v2, in the clear,** partitioned by a column `part`, `a` and `b`:
+     - partition `a`: one data file of 10 rows, and a Parquet position delete file of its rows 2 and 4;
+     - partition `b`: two data files of 10 rows each, which compaction merges, so that the run has a bin.
+   - **Upgraded to v3** (`format-version` 3), then **`encryption.key-id`** set to the check's KMS key `orders`.
+   - **One encrypted append** to partition `b` (10 rows), through `WrappedTables` as the `wrapped` table's: its list,
+     manifest and data file keyed, its snapshot naming a list key, the table's KEK wrapped by this server's KMS.
+   - **Before compaction,** Java reads its rows and row ids.
+2. **Compaction runs** on the table, as the check runs it for `wrapped`, and the check waits for its status.
+3. **After,** Java reads the table and the check asks:
+   - **its rows and row ids are those read before** (partition `a`'s rows 2 and 4 still deleted);
+   - **partition `a`'s delete is now a deletion vector:** one delete file, Puffin, with `key_metadata` (Java prints
+     its format and whether it is keyed), and no Parquet position delete file left;
+   - **its data file in partition `a` is untouched,** and partition `b`'s are merged.
+4. **No change to the server unless the check finds one.** A defect it finds is fixed here, with a unit test of its
+   own, in this milestone.
+5. **Release:** a version (`0.12.0`) only when the server changes; otherwise M58 closes on the check alone, the release
+   staying `0.11.0`.
+
+## Slices
+
+1. **The check** (§1 to §3), in the clear and with `ENCRYPTED=1`, in CI.
+2. **Any fix it needs** (§4).
+3. **The exit review** and its fixes; a version only under §5.
+
+## For the owner
+
+- **Go, with these defaults?** In particular §5: no release when the server does not change.
+
+## Consequences
+
+- **Every kind of file maintenance writes into an encrypted table here has been read by Java:** data files, Parquet
+  deletes, manifests and lists (M52 to M55), and now deletion vectors.
+- **The path from an existing table to an encrypted v3 one** (upgrade, then encryption) is checked end to end.
+- **Not covered:** a table whose `encryption.key-id` is set but which has no encrypted commit yet. Compaction treats
+  it as plain, as Java's files in it are; Java encrypts its next commit.
