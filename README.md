@@ -221,8 +221,9 @@ tools/cluster_chaos.sh               # faults and a linearizability check
 tools/perf_gate.sh BASE HEAD         # the p99 regression gate
 ```
 
-CI runs the checks, tests, smokes and p99 gate on every change. A `v<version>` tag builds a reproducible release
-(`deploy/build.sh`), runs the smokes inside the image, and publishes `ghcr.io/ceesafe/cosmostore:<version>`
+CI (`ci.yml`: the checks, tests, smokes and the p99 gate against the previous release) runs when a `v<version>` tag
+is pushed, or by hand; run the commands above before pushing. The tag's release waits for CI, builds a reproducible
+release (`deploy/build.sh`), runs the smokes inside the image, and publishes `ghcr.io/ceesafe/cosmostore:<version>`
 ([ADR-0159](docs/adr/0159-pinned-published-release.md)).
 
 ### Using the engine in-process

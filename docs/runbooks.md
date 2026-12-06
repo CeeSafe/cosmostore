@@ -389,8 +389,9 @@ smokes ran against; and every box names it by its version.
 
 - **Releasing:**
   1. move `version` in `ceesafe.toml` and `VERSION` in `src/main.cee` together; CI checks they agree;
-  2. once CI is green on that commit, tag it `v<version>` and push the tag (the release refuses a commit without a
-     successful CI run);
+  2. tag the commit `v<version>` and push the tag. CI runs only then: the release calls it (`ci.yml`, about 45
+     minutes) and publishes nothing unless it passes. To check a commit before tagging it, run `ci` by hand
+     (`gh workflow run ci --ref main`);
   3. `.github/workflows/release.yml` runs `deploy/build.sh`: the C emitted twice and compared, with ceesafec exactly
      as `deploy/pins.env` pins it and CeeSafe.Web at `ceesafe.toml`'s commit;
   4. it compiles the C and builds the runtime image once. It runs `cosmostore version`, the S3, stop and backup
