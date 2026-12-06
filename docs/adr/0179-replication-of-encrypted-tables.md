@@ -1,6 +1,7 @@
 # ADR-0179: replication of encrypted tables (M57)
 
-**Status:** proposed, 6 Dec 2026. M57 is ADR-0178's item J (the owner: "J.").
+**Status:** proposed, 6 Dec 2026; its defaults taken by the owner ("go with the defaults"). M57 is ADR-0178's item J
+(the owner: "J.").
 
 ## Context
 
@@ -71,3 +72,38 @@
 - **Every maintenance job takes tables their engine encrypts,** Iceberg 1.10's and 1.12's.
 - **A replica's keys are its own:** a reader given the replica's metadata cannot open the source's lists, nor the
   source's the replica's, though data files copied as they are share their keys.
+
+## Revision, taken in slice 1 (6 Dec 2026): the replica under its source's keys
+
+- **§2 and §3's "new keys" and "keys of its own" are revised:** a file rewritten is sealed again under the **same** key,
+  with new nonces; a 1.12 replica keeps its source's KEK and list key ids.
+- **Why:** replication runs at each commit and takes up a copy cut short, keeping every file the replica already has
+  and writing the replica's metadata from its source's each time. Under new keys, a file a live replica already names
+  would either be left under a key its new metadata no longer names, or written again under a new key while the live
+  metadata still names the old: either way a replica that does not read, between copies or for good. Under the
+  source's keys every copy, whole or taken up, agrees with every other.
+- **What changes for the replica:** where a 1.12 key states its file's length, the replica's states its own file's:
+  a rewritten file's or manifest's entry key, and each list key, its metadata sealed again under the same KEK with its
+  stamp as AAD. The replica's `encryption-keys` are its source's, those list keys' metadata excepted.
+- **What it gives up:** a replica's keys are not its own; a reader of a replica's metadata can open the source's files
+  that share its keys. Data files copied as they are shared their keys already (§1).
+
+## As built
+
+- **Slices 1 and 2** (`src/s3/replica_keys.cee`, `table_replication.cee`, `replica_files.cee`):
+  - **The copy's keys:** a 1.12 table's lists' keys unwrapped at the copy's start, per snapshot (`replicaListKeys`), a
+    table whose keys do not open failing with `REPLICA_KEYS_NOT_HELD`; each manifest's key and stated length taken from
+    its list entry; each file's from its manifest entry.
+  - **Rewrites:** a keyed position delete file opened, swapped and sealed again under its key (`keyedReplicaBytes`); a
+    keyed deletion vector's Puffin file the same, as an `AGS1` stream; a keyed manifest or list written again and
+    sealed as a stream under its key. Java 1.10's key-less deletion vector fails the copy with `REPLICA_KEYLESS_VECTOR`.
+  - **Lengths:** a rewritten entry's key that states a length states the replica's file's (`restateKeyLength`); each
+    1.12 list key sealed again stating the replica's list's (`restateListKeys`).
+  - **Tests:** Iceberg 1.10's encrypted table (data files, position and equality deletes keyed, its data manifest a
+    stream) replicated twice: the replica names only its own paths, every file opens with its key, its position delete
+    names the replica's data file. 1.12's wrapped table replicated twice: its list opens through the replica's keys and
+    its data files open. Java 1.10's key-less deletion vector fails the copy with its reason. M51's test now gives its
+    snapshot a key that does not open, and the copy fails as before.
+- **Slice 3** (`tools/iceberg_java_check.py`): `engenc` and `wrapped` replicated, by table, to a second table bucket;
+  Java reads each replica's rows and row ids as its source's (the 1.12 replica through its keys, its KEK its source's).
+  **Results:** 192 checks pass in the clear (186 before), 195 with `ENCRYPTED=1` (189 before).

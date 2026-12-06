@@ -576,9 +576,10 @@ check("engdv after: its 3 files and its deletion vector as they were", (dv_read.
 # server's KMS API under its key `orders` by Iceberg's own AwsKeyManagementClient, its manifest lists AES-GCM streams
 # whose keys are sealed under that KEK. Compaction unwraps the KEK here, merges, and commits a new manifest list under
 # a new key sealed under the same KEK. Java then reads the same rows and row ids through the new keys.
-def java12(phase):
+def java12(phase, bucket=None):
     run = subprocess.run(["java", "--enable-native-access=ALL-UNNAMED", "-cp", os.environ["JAVA12_CLASSPATH"],
-                          "WrappedCheck", endpoint, arn, phase], capture_output=True, text=True, timeout=300)
+                          "WrappedCheck", endpoint, bucket or arn, phase], capture_output=True, text=True,
+                         timeout=300)
     if run.returncode != 0:
         print(run.stdout[-3000:])
         print(run.stderr[-3000:])
@@ -696,6 +697,37 @@ check("engenc after maintenance: Java reads the same rows and row ids",
 wrapped_after, wrapped_rows, wrapped_ids = java12("wrapped-read")
 check("wrapped after maintenance: Java reads the same rows and row ids through its keys",
       (sorted(wrapped_rows), sorted(wrapped_ids)), (sorted(read_w_rows), sorted(read_w_ids)))
+
+# Replicas of encrypted tables (ADR-0179): `engenc` (Iceberg 1.10's) and `wrapped` (1.12's, with its deletes, its
+# deletion vector and its wrapped keys) replicated to another table bucket. Java reads each replica's rows and row ids as
+# its source's, through the keys its files are under.
+if encrypted:
+    enc_replica_arn = tables.create_table_bucket(name="java-enc-replica", encryptionConfiguration={
+        "sseAlgorithm": "aws:kms", "kmsKeyArn": KMS_KEY})["arn"]
+else:
+    enc_replica_arn = tables.create_table_bucket(name="java-enc-replica")["arn"]
+for name in ("engenc", "wrapped"):
+    table_arn = tables.get_table(tableBucketARN=arn, namespace="javans", name=name)["tableARN"]
+    tables.put_table_replication(tableArn=table_arn, configuration={
+        "role": "arn:aws:iam::000000000000:role/replicator",
+        "rules": [{"destinations": [{"destinationTableBucketARN": enc_replica_arn}]}]})
+    replica_status = {}
+    for _ in range(120):
+        replica_status = tables.get_table_replication_status(tableArn=table_arn)["destinations"][0]
+        if replica_status["replicationStatus"] in ("completed", "failed"):
+            break
+        time.sleep(1)
+    check("%s replicated" % name, (replica_status["replicationStatus"], replica_status.get("failureMessage")),
+          ("completed", None))
+engenc_replica, engenc_replica_rows, engenc_replica_ids = java("engenc-read", enc_replica_arn)
+check("engenc's replica: Java reads the same rows and row ids", (sorted(engenc_replica_rows), sorted(engenc_replica_ids)),
+      (sorted(engenc_rows), sorted(engenc_ids)))
+check("engenc's replica: every manifest with its key", engenc_replica.get("manifests-keyed"), "true")
+wrapped_replica, wrapped_replica_rows, wrapped_replica_ids = java12("wrapped-read", enc_replica_arn)
+check("wrapped's replica: Java reads the same rows and row ids through its keys",
+      (sorted(wrapped_replica_rows), sorted(wrapped_replica_ids)), (sorted(wrapped_rows), sorted(wrapped_ids)))
+check("wrapped's replica: its manifests keyed, its keys its source's KEK",
+      (wrapped_replica.get("manifests-keyed"), wrapped_replica.get("keks")), ("true", wrapped_after.get("keks")))
 
 if encrypted:
     # Every file of the warehouse sealed under the table's KMS key: data, deletes, manifests, lists and metadata,

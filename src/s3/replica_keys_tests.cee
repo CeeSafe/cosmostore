@@ -1,0 +1,241 @@
+// Replicas of tables their engine encrypts (ADR-0179): Iceberg 1.10's and 1.12's, replicated to `dst` and read through
+// the keys the source's files are under.
+
+/// The replication configuration naming `dst`, and its bucket, in a store `dir` already holds a table in.
+fn replicateToDst(dir: Slice<u8>) {
+    var s = ObjectStore.open(StringView.fromUtf8(dir) ?? "", storeConfig())!;
+    s.createBucket("dst--table-s3")!;
+    let config = parseJson(
+        "{\"configuration\":{\"role\":\"arn:aws:iam::000000000000:role/r\",\"rules\":[{\"destinations\":[{\"destinationTableBucketARN\":\"arn:aws:s3tables:us-east-1:000000000000:bucket/dst\"}]}]}}".bytes(),
+    )!!;
+    let _ = writeRecord(
+        mut s,
+        "compact--table-s3".bytes(),
+        REPLICATION_BUCKET_KEY.bytes(),
+        borrow config,
+        PutCondition.None,
+    )!;
+}
+
+/// What a replica holds, read through its keys: each live file's path, its bytes and its key, whether every manifest
+/// had a key, and its text (manifests' and lists' records, decoded) to look for the source's warehouse in.
+struct ReplicaRead {
+    paths: Vector<Vector<u8>>;
+    bytes: Vector<Vector<u8>>;
+    keys: Vector<Vector<u8>>;
+    contents: Vector<i64>;
+    manifestsKeyed: bool;
+    keyedManifests: u64;
+    text: Vector<u8>;
+}
+
+/// `dst`'s replica, its lists opened through `kms` when they have keys (1.12's).
+fn readReplica(s: borrow ObjectStore, kms: Slice<MasterKey>) -> Result<ReplicaRead, TestFailure> {
+    let none = Vector<MasterKey>.create();
+    let noKeys = WarehouseKeys { sse: none.view(), kms: none.view() };
+    let dst = "dst--table-s3".bytes();
+    let rec = readRecord(s, dst, catalogKey(CATALOG_TABLES, "ns".bytes(), "t".bytes())!.view())! ?? {
+        return Err(TestFailure.create("no replica"));
+    };
+    let m = readMetadataWith(s, dst, jsonMemberText(borrow rec.json, "metadataLocation")!, borrow noKeys)!;
+    var out = ReplicaRead {
+        paths: Vector<Vector<u8>>.create(),
+        bytes: Vector<Vector<u8>>.create(),
+        keys: Vector<Vector<u8>>.create(),
+        contents: Vector<i64>.create(),
+        manifestsKeyed: true,
+        keyedManifests: 0,
+        text: Vector<u8>.create(),
+    };
+    writeJson(mut out.text, borrow m)!;
+    let current = jsonMemberI64(borrow m, "current-snapshot-id")!;
+    let listPath = snapshotListPath(borrow m, current)!;
+    var reason: u8 = 0;
+    let list = match (wrappedKeysOf(borrow m, current, kms, mut reason)!) {
+        Some(w) => readKeyedAvro(
+            s,
+            dst,
+            listPath,
+            borrow noKeys,
+            Some(w.listKeyMetadata.view()),
+            keyMetadataFileLength(w.listKeyMetadata.view()),
+        )!!,
+        null => readWarehouseAvroWith(s, dst, listPath, borrow noKeys)!!,
+    };
+    for (entry in list.records.view()) {
+        writeJson(mut out.text, entry)!;
+        let key = keyMetadataIn(entry);
+        if (key.isNull()) { out.manifestsKeyed = false; } else { out.keyedManifests += 1; }
+        let manifest = readKeyedAvro(
+            s,
+            dst,
+            jsonMemberText(entry, "manifest_path")!,
+            borrow noKeys,
+            key,
+            jsonMemberI64(entry, "manifest_length"),
+        )!!;
+        for (record in manifest.records.view()) {
+            writeJson(mut out.text, record)!;
+            if (jsonMemberI64(record, "status") == Some(2i64)) { continue; }
+            let f = jsonMember(record, "data_file")!;
+            let path = jsonMemberText(f, "file_path")!;
+            let bytes = s.getObject("dst--table-s3", catalogText(refKey(path)))!;
+            Check.isTrue(jsonMemberI64(f, "file_size_in_bytes") == Some(truncate<i64>(bytes.length)), "its size")?;
+            out.paths.push(copyBytes(path)!)!;
+            out.bytes.push(bytes)!;
+            out.keys.push(copyBytes(keyMetadataIn(f) ?? "".bytes())!)!;
+            out.contents.push(jsonMemberI64(f, "content") ?? 0)!;
+        }
+    }
+    return Ok(out);
+}
+
+/// The replica's text names none of the source's warehouse.
+fn namesNoSource(r: borrow ReplicaRead) -> bool => findBytes(r.text.view(), "compact--table-s3".bytes(), 0).isNull();
+
+/// Iceberg 1.10's encrypted table (keys in its entries, its manifests AES-GCM streams), with its encrypted position and
+/// equality deletes, replicated (ADR-0179 §1, §2): its data files and equality delete copied as they are, keys and
+/// all; its position delete file and manifests rewritten to name the replica's paths, under the same keys; every
+/// file opening, and the position delete naming the replica's data file.
+@test
+async fn replicaOfEncryptedTable() -> Result<void, TestFailure> {
+    let dir = await Async.blocking(() => encryptedReplicaStore());
+    let d = dir.view();
+    let store = await Async.blocking(() => ObjectStore.open(d, storeConfig()))!;
+    {
+        let locked = AsyncMutex<ObjectStore>.create(store)!;
+        let shared = Arc<AsyncMutex<ObjectStore>>.create(locked)!;
+        let keys = await Async.blocking(() => noTableKeys())!;
+        await copyReplica(borrow shared, "compact".bytes(), COMPACT_ID.bytes(), "dst".bytes(), borrow keys)!;
+        // Again: a copy that finds its files there.
+        await copyReplica(borrow shared, "compact".bytes(), COMPACT_ID.bytes(), "dst".bytes(), borrow keys)!;
+    }
+    await Async.blocking(() => checkEncryptedReplica(d))?;
+    await Async.blocking(() => removeTree(d));
+    return Ok();
+}
+
+fn encryptedReplicaStore() -> String {
+    let dir = scratchDirectory("replica-encrypted");
+    encryptedCompactStoreWith(dir.bytes(), 16, false, KEYED_DELETES);
+    replicateToDst(dir.bytes());
+    return dir;
+}
+
+fn checkEncryptedReplica(dir: StringView) -> Result<void, TestFailure> {
+    let s = ObjectStore.open(dir, storeConfig())!;
+    let status = readRecord(
+        borrow s,
+        "compact--table-s3".bytes(),
+        replicationStatusKey(COMPACT_ID.bytes(), "dst".bytes())!.view(),
+    )!!;
+    Check.equalBytes("completed".bytes(), jsonMemberText(borrow status.json, "status")!)?;
+    let none = Vector<MasterKey>.create();
+    let r = readReplica(borrow s, none.view())?;
+    Check.isTrue(namesNoSource(borrow r), "the replica names its own paths")?;
+    // Its data manifest an AES-GCM stream with its key (the fixture's delete manifest is plain).
+    Check.equalU64(1, r.keyedManifests)?;
+    // Two data files, a position delete file and an equality delete file, each with its key.
+    Check.equalU64(4, r.paths.length as u64)?;
+    var deletes: u64 = 0;
+    for (i in 0..r.paths.length) {
+        Check.isTrue(r.keys[i].length > 0, "its key")?;
+        let key = parseKeyMetadata(r.keys[i].view())!!;
+        let opened = decryptParquet(r.bytes[i].view(), borrow key)! ?? { return Err(TestFailure.create("it opens")); };
+        if (r.contents[i] == 1) {
+            let d = readPositionDeletes(opened.view())!!;
+            for (p in d.paths.view()) {
+                Check.isTrue(
+                    startsWithBytes(p.view(), "s3://dst--table-s3/".bytes()),
+                    "a delete naming the replica's file",
+                )?;
+            }
+            deletes += 1;
+        }
+    }
+    Check.equalU64(1, deletes)?;
+    return Ok();
+}
+
+/// Iceberg 1.12's table with wrapped keys replicated (ADR-0179 §3): its list opened through its key and rewritten
+/// under the same, the list key sealed again under the same KEK stating the replica's list's length; the replica's
+/// keys open its list, its manifests are streams whose keys state their lengths, and its merged file opens.
+@test
+async fn replicaOfTableWithWrappedKeys() -> Result<void, TestFailure> {
+    let dir = await Async.blocking(() => wrappedReplicaStore());
+    let d = dir.view();
+    let store = await Async.blocking(() => ObjectStore.open(d, storeConfig()))!;
+    {
+        let locked = AsyncMutex<ObjectStore>.create(store)!;
+        let shared = Arc<AsyncMutex<ObjectStore>>.create(locked)!;
+        let keys = await Async.blocking(() => sealedTableKeys());
+        await copyReplica(borrow shared, "compact".bytes(), COMPACT_ID.bytes(), "dst".bytes(), borrow keys)!;
+        await copyReplica(borrow shared, "compact".bytes(), COMPACT_ID.bytes(), "dst".bytes(), borrow keys)!;
+    }
+    await Async.blocking(() => checkWrappedReplica(d))?;
+    await Async.blocking(() => removeTree(d));
+    return Ok();
+}
+
+fn wrappedReplicaStore() -> String {
+    let dir = scratchDirectory("replica-wrapped");
+    wrappedCompactStore(dir.bytes(), "1000");
+    replicateToDst(dir.bytes());
+    return dir;
+}
+
+fn checkWrappedReplica(dir: StringView) -> Result<void, TestFailure> {
+    let s = ObjectStore.open(dir, storeConfig())!;
+    let status = readRecord(
+        borrow s,
+        "compact--table-s3".bytes(),
+        replicationStatusKey(COMPACT_ID.bytes(), "dst".bytes())!.view(),
+    )!!;
+    Check.equalBytes("completed".bytes(), jsonMemberText(borrow status.json, "status")!)?;
+    let keys = sealedTableKeys();
+    let held = keys.keys();
+    let r = readReplica(borrow s, held.kms)?;
+    Check.isTrue(namesNoSource(borrow r), "the replica names its own paths")?;
+    Check.isTrue(r.manifestsKeyed, "every manifest an AES-GCM stream with its key")?;
+    Check.equalU64(2, r.paths.length as u64)?;
+    for (i in 0..r.paths.length) {
+        let key = parseKeyMetadata(r.keys[i].view())!!;
+        Check.isTrue(decryptParquet(r.bytes[i].view(), borrow key)!.isSome(), "each data file opens")?;
+    }
+    return Ok();
+}
+
+/// Java 1.10's deletion vector of an encrypted table, whose key no entry holds, fails the copy with its reason.
+@test
+async fn replicaRefusesKeylessDeletionVectors() -> Result<void, TestFailure> {
+    let dir = await Async.blocking(() => keylessReplicaStore());
+    let d = dir.view();
+    let store = await Async.blocking(() => ObjectStore.open(d, storeConfig()))!;
+    {
+        let locked = AsyncMutex<ObjectStore>.create(store)!;
+        let shared = Arc<AsyncMutex<ObjectStore>>.create(locked)!;
+        let keys = await Async.blocking(() => noTableKeys())!;
+        await copyReplica(borrow shared, "compact".bytes(), COMPACT_ID.bytes(), "dst".bytes(), borrow keys)!;
+    }
+    await Async.blocking(() => checkKeylessRefused(d))?;
+    await Async.blocking(() => removeTree(d));
+    return Ok();
+}
+
+fn keylessReplicaStore() -> String {
+    let dir = scratchDirectory("replica-keyless-vector");
+    encryptedCompactStoreWith(dir.bytes(), 16, false, KEYLESS_VECTOR);
+    replicateToDst(dir.bytes());
+    return dir;
+}
+
+fn checkKeylessRefused(dir: StringView) -> Result<void, TestFailure> {
+    let s = ObjectStore.open(dir, storeConfig())!;
+    let status = readRecord(
+        borrow s,
+        "compact--table-s3".bytes(),
+        replicationStatusKey(COMPACT_ID.bytes(), "dst".bytes())!.view(),
+    )!!;
+    Check.equalBytes(REPLICA_KEYLESS_VECTOR.bytes(), jsonMemberText(borrow status.json, "failure") ?? "".bytes())?;
+    return Ok();
+}

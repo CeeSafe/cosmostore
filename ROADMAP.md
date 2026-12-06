@@ -8475,3 +8475,13 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - four slices;
   - version 0.11.0.
 - **For the owner:** go with these defaults, or change them.
+
+### 6 Dec 2026: M57 slices 1 to 3: replicas of encrypted tables (ADR-0179)
+
+- **The owner:** "go with the defaults".
+- **Revised in slice 1:** a replica's rewritten files are sealed again under the source's keys, not new ones, so that a
+  copy taken up, or the next commit's copy, agrees with the replica already there; 1.12 keys that state lengths state
+  the replica's.
+- **Slices 1 to 3:** keyed position deletes, deletion vectors, manifests and 1.12 lists rewritten under their keys;
+  Java 1.10's key-less deletion vectors refused; both Java checks' encrypted tables replicated and read by Java as
+  their sources.

@@ -131,6 +131,31 @@ struct ReplicaCopy {
     /// Each file the copy wrote or found there, by its key in the replica's warehouse: still there at the finish
     /// (the M36 exit review's M2).
     replicaKeys: Vector<Vector<u8>>;
+    /// A table its engine encrypts (ADR-0179): each keyed manifest list's key (1.12's), and each keyed manifest's, by
+    /// the source path, with the stored length stated for it; and each 1.12 list's size in the replica.
+    listKeys: Vector<ReplicaKey>;
+    manifestKeys: Vector<ReplicaKey>;
+    listSizes: Vector<RewrittenSize>;
+}
+
+/// A source manifest list's or manifest's key (ADR-0179): its path, its key metadata, the length its stream is stated
+/// to be (-1 for none); for a list, the id of its key in `encryption-keys`, and its KEK and the KEK's stamp, to seal
+/// its metadata again for the replica's list.
+struct ReplicaKey {
+    path: Vector<u8>;
+    keyMetadata: SecretBytes;
+    stated: i64;
+    keyId: Vector<u8>;
+    kek: SecretBytes;
+    kekStamp: Vector<u8>;
+}
+
+/// The key of `path` among `keys`, when it has one.
+fn replicaKeyFor<region a>(keys: Slice<a, ReplicaKey>, path: Slice<u8>) -> (borrow(a) ReplicaKey)? {
+    for (i in 0..keys.length) {
+        if (keys[i].path.view() == path) { return Some(borrow keys[i]); }
+    }
+    return null;
 }
 
 fn failCopy(c: borrow mut ReplicaCopy, why: StringView) -> Result<void, AllocError> {
@@ -216,6 +241,9 @@ fn replicaSourceRead(
         failure: Vector<u8>.create(),
         given: Vector<u8>.create(),
         replicaKeys: Vector<Vector<u8>>.create(),
+        listKeys: Vector<ReplicaKey>.create(),
+        manifestKeys: Vector<ReplicaKey>.create(),
+        listSizes: Vector<RewrittenSize>.create(),
     };
     if (c.srcLocation.length == 0) {
         failCopy(mut c, "The table has no metadata yet.")?;
@@ -229,11 +257,12 @@ fn replicaSourceRead(
             return Ok(Some(c));
         }
     };
-    // A table its engine encrypts: its manifests, whose paths a replica's are written from, are not read here
-    // (ADR-0167 §2).
+    // A table with wrapped keys (Iceberg 1.12's): each snapshot's list opened through its own key (ADR-0179 §3).
     if (engineEncrypted(borrow c.metadata)) {
-        failCopy(mut c, ENGINE_ENCRYPTED)?;
-        return Ok(Some(c));
+        if (!(replicaListKeys(mut c, keys.kms)?)) {
+            failCopy(mut c, REPLICA_KEYS_NOT_HELD)?;
+            return Ok(Some(c));
+        }
     }
     // An id kept from an earlier copy cut short, if there was one.
     match (readRecord(store, srcHidden.view(), replicationStatusKey(srcId, dstBucket)?.view())?) {
@@ -379,6 +408,8 @@ struct ReplicaFile {
     path: Vector<u8>;
     /// 0: copied as it is; 1: a position delete file, rewritten; 2: a deletion vector's Puffin file, rewritten.
     kind: u8;
+    /// Its entry's `key_metadata` when its engine encrypted it (ADR-0179 §2); empty when plain.
+    keyMetadata: SecretBytes;
 }
 
 /// The key in the replica's warehouse of a source path, when the copy can place it; else its failure set.
@@ -436,7 +467,9 @@ fn replicaTopFiles(
             Some(Json.Array(items)) => {
                 for (i in 0..items.length) {
                     match (jsonMemberText(borrow items[i], "statistics-path")) {
-                        Some(p) => { plain.push(ReplicaFile { path: copyBytes(p)?, kind: 0 })?; }
+                        Some(p) => {
+                            plain.push(ReplicaFile { path: copyBytes(p)?, kind: 0, keyMetadata: noSecretBytes() })?;
+                        }
                         null => {}
                     }
                 }
@@ -457,7 +490,8 @@ fn replicaEntryFiles(records: borrow Vector<Json>, files: borrow mut Vector<Repl
         let kind: u8 = if (content == 1 && equalsIgnoreCase(format, "PUFFIN".bytes())) 2
             else if (content == 1) 1
             else 0;
-        files.push(ReplicaFile { path: copyBytes(path)?, kind: kind })?;
+        let keyMetadata = secretBytesOf(keyMetadataIn(f) ?? "".bytes())?;
+        files.push(ReplicaFile { path: copyBytes(path)?, kind: kind, keyMetadata: keyMetadata })?;
     }
     return Ok();
 }
@@ -555,6 +589,16 @@ fn rewrittenReplicaBytes(
             return Ok(null);
         }
     };
+    // One its engine encrypted: opened with its key, rewritten, and sealed again under the same key, as its entry names
+    // it (ADR-0179 §2, as revised).
+    if (!f.keyMetadata.isEmpty()) {
+        return keyedReplicaBytes(c, f, bytes.view());
+    }
+    // Java 1.10's deletion vector of an encrypted table: a stream whose key no entry holds (ADR-0171 §2).
+    if (f.kind == 2 && bytes.length >= 4 && bytes.view()[0..4] == GCM_STREAM_MAGIC.bytes()) {
+        failCopy(c, REPLICA_KEYLESS_VECTOR)?;
+        return Ok(null);
+    }
     let rewritten = if (f.kind == 2) swapPuffin(
         bytes.view(),
         borrow c.swap,
@@ -729,7 +773,12 @@ fn rewrittenReplicaAvro(
     sizes: Slice<RewrittenSize>,
     keys: borrow WarehouseKeys,
 ) -> Result<Vector<u8>?, TablesError> {
-    var file = match (readableAvro(readWarehouseAvroWith(store, c.srcHidden.view(), path, keys))?) {
+    let keyed = if (isList) replicaKeyFor(c.listKeys.view(), path) else replicaKeyFor(c.manifestKeys.view(), path);
+    let read = match (keyed) {
+        Some(k) => readKeyedAvro(store, c.srcHidden.view(), path, keys, Some(k.keyMetadata.view()), Some(k.stated)),
+        null => readWarehouseAvroWith(store, c.srcHidden.view(), path, keys),
+    };
+    var file = match (readableAvro(read)?) {
         Some(f) => f,
         null => {
             failCopy(c, "A manifest could not be read.")?;
@@ -746,6 +795,25 @@ fn rewrittenReplicaAvro(
         failCopy(c, "A manifest could not be written again.")?;
         return Ok(null);
     };
+    // One its engine encrypted, sealed again as an AES-GCM stream under its key (ADR-0179 §2, as revised).
+    let keyMetadata = if (isList) replicaKeyFor(
+        c.listKeys.view(),
+        path,
+    ) else replicaKeyFor(c.manifestKeys.view(), path);
+    match (keyMetadata) {
+        Some(k) => {
+            let key = parseKeyMetadata(k.keyMetadata.view())? ?? {
+                failCopy(c, "A manifest could not be written again.")?;
+                return Ok(null);
+            };
+            let sealed = sealGcmStream(bytes.view(), borrow key)? ?? {
+                failCopy(c, "A manifest could not be written again.")?;
+                return Ok(null);
+            };
+            return Ok(Some(sealed));
+        }
+        null => {}
+    }
     return Ok(Some(bytes));
 }
 
@@ -757,6 +825,11 @@ fn finishReplicaCopy(
     keys: borrow WarehouseKeys,
 ) -> Result<Vector<u8>?, TablesError> {
     var m = cloneJson(borrow c.metadata)?;
+    // A 1.12 table's list keys, their metadata sealed again stating the replica's lists' lengths (ADR-0179 §3).
+    if (!(restateListKeys(mut m, c)?)) {
+        failCopy(c, "A manifest list's key could not be sealed again.")?;
+        return Ok(null);
+    }
     swapEveryPath(mut m, borrow c.swap)?;
     dropForeignWritePaths(mut m, borrow c.swap)?;
     // The source's earlier metadata files are not copied: the replica's log starts at this one.
@@ -869,12 +942,32 @@ fn replicaListManifests(
     manifests: borrow mut Vector<Vector<u8>>,
     keys: borrow WarehouseKeys,
 ) -> Result<void, TablesError> {
-    let file = readableAvro(readWarehouseAvroWith(store, c.srcHidden.view(), list, keys))? ?? {
+    let read = match (replicaKeyFor(c.listKeys.view(), list)) {
+        Some(k) => readKeyedAvro(store, c.srcHidden.view(), list, keys, Some(k.keyMetadata.view()), Some(k.stated)),
+        null => readWarehouseAvroWith(store, c.srcHidden.view(), list, keys),
+    };
+    let file = readableAvro(read)? ?? {
         failCopy(c, "A manifest list could not be read.")?;
         return Ok();
     };
     for (i in 0..file.records.length) {
         let p = jsonMemberText(borrow file.records[i], "manifest_path") ?? { continue; };
+        // A manifest its engine encrypted: its key and stated length, to open it with (ADR-0179 §2).
+        match (keyMetadataIn(borrow file.records[i])) {
+            Some(k) => {
+                if (replicaKeyFor(c.manifestKeys.view(), p).isNull()) {
+                    c.manifestKeys.push(ReplicaKey {
+                        path: copyBytes(p)?,
+                        keyMetadata: secretBytesOf(k)?,
+                        stated: jsonMemberI64(borrow file.records[i], "manifest_length") ?? -1,
+                        keyId: Vector<u8>.create(),
+                        kek: noSecretBytes(),
+                        kekStamp: Vector<u8>.create(),
+                    })?;
+                }
+            }
+            null => {}
+        }
         var seen = false;
         for (k in 0..manifests.length) {
             if (manifests[k].view() == p) { seen = true; }
@@ -892,7 +985,11 @@ fn replicaManifestFiles(
     files: borrow mut Vector<ReplicaFile>,
     keys: borrow WarehouseKeys,
 ) -> Result<void, TablesError> {
-    let file = readableAvro(readWarehouseAvroWith(store, c.srcHidden.view(), manifest, keys))? ?? {
+    let read = match (replicaKeyFor(c.manifestKeys.view(), manifest)) {
+        Some(k) => readKeyedAvro(store, c.srcHidden.view(), manifest, keys, Some(k.keyMetadata.view()), Some(k.stated)),
+        null => readWarehouseAvroWith(store, c.srcHidden.view(), manifest, keys),
+    };
+    let file = readableAvro(read)? ?? {
         failCopy(c, "A manifest could not be read.")?;
         return Ok();
     };
@@ -1111,8 +1208,14 @@ async fn copyReplica(
         let k = key.view();
         let sz = manifestSizes.view();
         let kr = borrow keys;
-        if ((await Async.blocking(() => rewriteReplicaAvro(st, cr, path, k, true, sz, borrow kr.keys()))).isErr()) {
-            let _ = failCopy(mut c, "A manifest list could not be rewritten.");
+        match (await Async.blocking(() => rewriteReplicaAvro(st, cr, path, k, true, sz, borrow kr.keys()))) {
+            Ok(Some(n)) => {
+                // A 1.12 list's size, which its key states in the replica (ADR-0179 §3).
+                let p = copyBytes(lists[l].view()).ok() ?? Vector<u8>.create();
+                if (c.listSizes.push(RewrittenSize { path: p, size: n }).isErr()) { return Ok(); }
+            }
+            Ok(null) => {}
+            Err(_) => { let _ = failCopy(mut c, "A manifest list could not be rewritten."); }
         }
     }
     var guard = match (await store.get().lock()) {

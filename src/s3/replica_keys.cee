@@ -1,0 +1,113 @@
+// A replica of a table its engine encrypts (ADR-0179, as revised): its files under the source's keys. A file copied as
+// it is keeps its bytes and its key. A file rewritten (a position delete file, a deletion vector, a manifest, a 1.12
+// manifest list) is opened with its key and sealed again under the same key, with new nonces, so that a replica a
+// copy already made, or one cut short, names keys its files are under whatever copy wrote them. Where Iceberg 1.12's
+// keys state their file's length, the replica's states its own file's: an entry's key, and a list's key sealed again
+// under its KEK.
+import web_core;
+
+/// Why a copy of a table with wrapped keys fails: its keys are not ones this server opens.
+const REPLICA_KEYS_NOT_HELD: StringView =
+    "The table is encrypted by its engine with keys wrapped under a KMS key not held here, or that do not open.";
+/// Why a copy fails at Iceberg Java 1.10's deletion vector of an encrypted table, whose key no entry holds.
+const REPLICA_KEYLESS_VECTOR: StringView =
+    "A deletion vector its engine encrypted without keeping its key (Iceberg Java 1.10's) cannot be rewritten.";
+
+/// The keys of a table's keyed manifest lists (Iceberg 1.12's): each snapshot's with a `key-id`, unwrapped with the
+/// server's KMS keys `kms`, into `c.listKeys`. False when one does not open.
+fn replicaListKeys(c: borrow mut ReplicaCopy, kms: Slice<MasterKey>) -> Result<bool, AllocError> {
+    var found = Vector<ReplicaKey>.create();
+    {
+        let m = borrow c.metadata;
+        let snaps = memberItems(m, "snapshots") ?? { return Ok(true); };
+        for (s in snaps.view()) {
+            let list = jsonMemberText(s, "manifest-list") ?? { continue; };
+            let keyId = jsonMemberText(s, "key-id") ?? { continue; };
+            let id = jsonMemberI64(s, "snapshot-id") ?? { return Ok(false); };
+            var reason: u8 = 0;
+            let w = wrappedKeysOf(m, id, kms, mut reason)? ?? { return Ok(false); };
+            let stated = keyMetadataFileLength(w.listKeyMetadata.view()) ?? { return Ok(false); };
+            found.push(ReplicaKey {
+                path: copyBytes(list)?,
+                keyMetadata: secretBytesOf(w.listKeyMetadata.view())?,
+                stated: stated,
+                keyId: copyBytes(keyId)?,
+                kek: secretBytesOf(w.kek.view())?,
+                kekStamp: copyBytes(w.kekTimestamp.view())?,
+            })?;
+        }
+    }
+    c.listKeys = found;
+    return Ok(true);
+}
+
+/// A rewritten delete file its engine encrypted (ADR-0179 §2): opened with its entry's key, its paths swapped, and
+/// sealed again under the same key; null with the copy's failure set when it does not open or rewrite.
+fn keyedReplicaBytes(
+    c: borrow mut ReplicaCopy,
+    f: borrow ReplicaFile,
+    stored: Slice<u8>,
+) -> Result<Vector<u8>?, TablesError> {
+    let key = parseKeyMetadata(f.keyMetadata.view())? ?? {
+        failCopy(c, "A delete file its engine encrypted could not be opened.")?;
+        return Ok(null);
+    };
+    if (f.kind == 2) {
+        // A deletion vector: its Puffin file an AES-GCM stream; its blobs keep their places in the plaintext.
+        let plain = openGcmStream(stored, borrow key, DELETE_FILE_MAX_BYTES as usize)? ?? {
+            failCopy(c, "A delete file its engine encrypted could not be opened.")?;
+            return Ok(null);
+        };
+        let swapped = swapPuffin(plain.view(), borrow c.swap)? ?? {
+            failCopy(c, "A delete file is not one this server rewrites.")?;
+            return Ok(null);
+        };
+        let sealed = sealGcmStream(swapped.view(), borrow key)? ?? {
+            failCopy(c, "A delete file its engine encrypted could not be sealed again.")?;
+            return Ok(null);
+        };
+        return Ok(Some(sealed));
+    }
+    // A position delete file: Parquet AES_GCM_V1.
+    let plain = openKeyedParquet(stored, f.keyMetadata.view())? ?? {
+        failCopy(c, "A delete file its engine encrypted could not be opened.")?;
+        return Ok(null);
+    };
+    let swapped = swapPositionDeletes(plain.view(), borrow c.swap)? ?? {
+        failCopy(c, "A delete file is not one this server rewrites.")?;
+        return Ok(null);
+    };
+    let sealed = encryptParquet(swapped.view(), borrow key)? ?? {
+        failCopy(c, "A delete file its engine encrypted could not be sealed again.")?;
+        return Ok(null);
+    };
+    return Ok(Some(sealed));
+}
+
+/// A 1.12 table's list keys in the replica's metadata `m` (ADR-0179 §3): each sealed again under its KEK, with its
+/// stamp as AAD, stating the replica's list's length; the KEKs and every other key as they are. False when one cannot
+/// be sealed.
+fn restateListKeys(m: borrow mut Json, c: borrow ReplicaCopy) -> Result<bool, AllocError> {
+    if (c.listKeys.length == 0) { return Ok(true); }
+    let keys = memberItems(m, "encryption-keys") ?? { return Ok(false); };
+    var out = Vector<Json>.create();
+    for (entry in keys.view()) {
+        var copy = cloneJson(entry)?;
+        let id = jsonMemberText(entry, "key-id") ?? "".bytes();
+        for (k in c.listKeys.view()) {
+            if (k.keyId.view() != id) { continue; }
+            let size = rewrittenSize(c.listSizes.view(), k.path.view()) ?? { return Ok(false); };
+            let key = parseKeyMetadata(k.keyMetadata.view())? ?? { return Ok(false); };
+            let stating = SecretBytes {
+                bytes: keyMetadataWithLength(key.key.view(), key.aadPrefix.view(), truncate<u64>(size))?,
+            };
+            let sealed = sealWith(stating.view(), k.kek.view(), k.kekStamp.view())? ?? { return Ok(false); };
+            var text = Vector<u8>.create();
+            appendBase64(mut text, sealed.view())?;
+            jsonSet(mut copy, "encrypted-key-metadata", Json.Text(text))?;
+        }
+        out.push(copy)?;
+    }
+    jsonSet(m, "encryption-keys", Json.Array(out))?;
+    return Ok(true);
+}
