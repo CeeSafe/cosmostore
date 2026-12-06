@@ -1,0 +1,379 @@
+// A write's body streamed from the front to its shard's leader (ADR-0186 §5, §6). A PUT whose body is longer than
+// STREAM_WRITE_MIN, or of unknown length, goes to the leader's peer port as `POST /s3-stream`, its body sent as it
+// arrives from the client, never held whole by the front:
+//
+//   body:     u32 shard, u32 n, the request's head (`encodeRaw`, its body empty: n bytes), then the client's body
+//   headers:  x-cosmo-cluster, x-cosmo-node, x-cosmo-time, x-cosmo-nonce (as any peer request), x-cosmo-shard
+//   trailer:  x-cosmo-signature, over the whole body's SHA-256, as any peer request's signature (ADR-0059 §4)
+//
+// The leader checks the headers before it reads the body and the signature after it, with the time the request
+// began. It acts on the write only once the signature holds. A forward that has begun cannot be sent again, since its
+// body has gone: a leader that no longer leads, or a link that fails, is answered 503 SlowDown, and the client sends
+// the write again. The front streams only to a leader it knows of on another node; otherwise, this node leading or no
+// leader known, the body is read whole and sent as before (`routeRequest`).
+import web_core;
+import web_transport;
+import web_http;
+import web_server;
+import web_client;
+
+/// The peer port's path of a streamed write (ADR-0186 §6).
+const STREAM_WRITE_PATH: StringView = "/s3-stream";
+/// A write's body up to this is read whole and sent as `/s3`, as every other request is (ADR-0186 §5).
+const STREAM_WRITE_MIN: u64 = 65536;
+/// The shard a streamed write is for, outside its signed body so that its leader can refuse it before reading it.
+const SHARD_FIELD: StringView = "x-cosmo-shard";
+/// The streamed write's signature, in its trailer.
+const STREAM_SIGNATURE_FIELD: StringView = "x-cosmo-signature";
+
+/// Whether the front streams this request's body (ADR-0186 §5): a PUT that is not a copy, its body longer than
+/// STREAM_WRITE_MIN or of unknown length (`remaining`, the exchange's declared length).
+fn streamsBody(raw: borrow RawMessage, remaining: u64?) -> bool {
+    if (Methods.parse(raw.method.view()) != Method.Put || rawHasField(raw, "x-amz-copy-source")) { return false; }
+    return match (remaining) {
+        Some(n) => n > STREAM_WRITE_MIN,
+        null => true,
+    };
+}
+
+/// Reads the client's body whole into `raw.body`: false when it is past FRONT_MAX_BODY.
+async fn readWholeBody(raw: borrow mut RawMessage, exchange: borrow mut Exchange) -> Result<bool, HandlerError> {
+    var buf = Vector<u8>.create();
+    if (buf.resize(65536, 0).isErr()) { return Err(HandlerError.Internal); }
+    while (true) {
+        // Past the server's limit, which is FRONT_MAX_BODY: answered as the front's own check is.
+        let n = match (await exchange.read(mut buf.viewMut()[..])) {
+            Ok(n) => n,
+            Err(HandlerError.Status(s)) => {
+                if (s.code() == 413) { return Ok(false); }
+                return Err(HandlerError.Status(s));
+            }
+            Err(e) => { return Err(e); }
+        };
+        if (n == 0) { break; }
+        if (raw.body.length + n > FRONT_MAX_BODY) { return Ok(false); }
+        if (raw.body.extend(buf.view()[0..n]).isErr()) { return Err(HandlerError.Internal); }
+    }
+    return Ok(true);
+}
+
+/// A write for `shard`, its body not yet read: streamed to the shard's leader when it is another node this one knows
+/// of, else read whole and routed as any request. Answers the client.
+async fn routeWrite(
+    shared: borrow NodeShared,
+    shard: u32,
+    raw: borrow mut RawMessage,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let target = await streamTarget(shared, shard);
+    if (target == 0) {
+        if (!(await readWholeBody(raw, exchange)?)) {
+            return await relay(exchange, frontError("EntityTooLarge", 400), false);
+        }
+        let answer = match (await routeRequest(shared, shard, raw)) {
+            Ok(a) => a,
+            Err(_) => frontError("InternalError", 500),
+        };
+        return await relay(exchange, shownOf(answer), false);
+    }
+    return await streamWrite(shared, shard, target, raw, exchange);
+}
+
+/// The leader to stream `shard`'s write to: another node this node has heard leads it, else 0.
+async fn streamTarget(shared: borrow NodeShared, shard: u32) -> u32 {
+    let at = slotOf(shared, shard) ?? { return 0; };
+    let leader = match (await leaderOf(borrow shared.slots[at])) {
+        Ok(l) => l,
+        Err(_) => { return 0; }
+    };
+    return if (leader == shared.id) 0 else leader;
+}
+
+/// What a streamed write is signed with: its sender's headers, chosen before its body is sent.
+struct StreamSigning {
+    secret: Vector<u8>;
+    digest: [u8; 32];
+    node: u32;
+    time: i64;
+    nonce: [u8; 16];
+}
+
+/// A streamed write's body (ADR-0186 §6): its prefix, then the client's body as the peer takes it, hashed as it goes;
+/// at its end, its signature, sent as the trailer.
+struct ForwardBody<region r> {
+    exchange: borrow mut(r) Exchange<r>;
+    prefix: Vector<u8>;
+    at: usize;
+    hash: Sha256;
+    signing: StreamSigning;
+    /// The signature's hex, once the body has ended.
+    signature: Vector<u8>;
+    ended: bool;
+    /// The client's failure (its body too long, cut off, slow), answered as it is rather than as the peer's.
+    failure: HandlerError?;
+}
+
+impl<region r> BodySource for ForwardBody<r> {
+    /// Unknown, so the body goes chunked, which is what has room for a trailer over HTTP/1.1.
+    @effects()
+    fn length(borrow this) -> u64? => null;
+
+    async fn read(borrow mut this, into: SliceMut<u8>) -> Result<usize, NetError> {
+        if (this.ended || into.length == 0) { return Ok(0); }
+        if (this.at < this.prefix.length) {
+            let ready = this.prefix.view();
+            let n = if (into.length < ready.length - this.at) into.length else ready.length - this.at;
+            let dest = borrow mut into[0..n];
+            dest.copyFrom(ready[this.at..this.at + n]);
+            this.hash.update(ready[this.at..this.at + n]);
+            this.at += n;
+            return Ok(n);
+        }
+        let n = match (await this.exchange.read(into)) {
+            Ok(n) => n,
+            Err(e) => {
+                this.failure = Some(e);
+                return Err(NetError.Closed);
+            }
+        };
+        if (n > 0) {
+            this.hash.update(into[0..n]);
+            return Ok(n);
+        }
+        // The end: the signature over the whole body's hash, for the trailer.
+        this.ended = true;
+        let bodyHash = this.hash.finish();
+        let s = borrow this.signing;
+        let signature = match (peerSignatureOfHash(
+            s.secret.view(),
+            "POST",
+            STREAM_WRITE_PATH,
+            s.digest[..],
+            s.node,
+            s.time,
+            s.nonce[..],
+            bodyHash[..],
+        )) {
+            Ok(sig) => sig,
+            Err(_) => { return Err(NetError.Closed); }
+        };
+        if (appendHexBytes(mut this.signature, signature[..]).isErr()) { return Err(NetError.Closed); }
+        return Ok(0);
+    }
+
+    @effects()
+    fn rewind(borrow mut this) -> bool => false;
+
+    @effects(alloc)
+    fn copyTrailers(borrow this, into: borrow mut HeaderBlock) -> Result<void, AllocError> =>
+        into.push(STREAM_SIGNATURE_FIELD.bytes(), this.signature.view(), false);
+}
+
+/// The client used for a streamed write: no deadline for the whole, since the body takes as long as its client sends
+/// it, and `answerMs` from the body's last byte to the leader's answer.
+fn streamWriteClient(file: borrow ClusterFile, answerMs: u64) -> Client? {
+    var options = ClientOptions.defaults();
+    options.totalMs = 0;
+    options.firstByteMs = answerMs;
+    options.retry = RetryPolicy.never();
+    return match (Client.create(options, peerConnector(file))) {
+        Ok(c) => Some(c),
+        Err(_) => null,
+    };
+}
+
+/// The answer to a client whose streamed write did not reach its end: 503 SlowDown, which every SDK sends again.
+fn streamSlowDown() -> RawMessage => frontError("SlowDown", 503);
+
+/// Streams `raw`'s write to node `target`, `shard`'s leader, and answers the client with what the leader answered.
+async fn streamWrite(
+    shared: borrow NodeShared,
+    shard: u32,
+    target: u32,
+    raw: borrow RawMessage,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let n = shared.file.node(target) ?? { return await relay(exchange, streamSlowDown(), false); };
+    var url = textOf(peerScheme(borrow shared.file));
+    if (appendPeerAddress(mut url, n.peer).isErr() || url.append(STREAM_WRITE_PATH).isErr()) {
+        return Err(HandlerError.Internal);
+    }
+    var head = Vector<u8>.create();
+    if (encodeRaw(mut head, raw).isErr()) { return Err(HandlerError.Internal); }
+    var prefix = Vector<u8>.create();
+    let built = prefix.pushLE(shard).isOk() && prefix.pushLE(truncate<u32>(head.length)).isOk() &&
+        prefix.extend(head.view()).isOk();
+    if (!built) { return Err(HandlerError.Internal); }
+    var signing = StreamSigning {
+        secret: Vector<u8>.create(),
+        digest: shared.file.digest,
+        node: shared.id,
+        time: peerNow(shared),
+        nonce: [0u8; 16],
+    };
+    if (signing.secret.extend(shared.secret.view()).isErr() || Random.fill(mut signing.nonce[..]).isErr()) {
+        return Err(HandlerError.Internal);
+    }
+    var request = match (ClientRequest.create(Method.Post, url.view())) {
+        Ok(r) => r,
+        Err(_) => { return Err(HandlerError.Internal); }
+    };
+    if (!unsignedPeerHeaders(mut request, borrow signing, shard)) { return Err(HandlerError.Internal); }
+    let client = streamWriteClient(borrow shared.file, answerWaitOf(raw)) ?? { return Err(HandlerError.Internal); };
+    var body = ForwardBody {
+        exchange: exchange,
+        prefix: prefix,
+        at: 0,
+        hash: Sha256.create(),
+        signing: signing,
+        signature: Vector<u8>.create(),
+        ended: false,
+        failure: null,
+    };
+    let _ = shared.streamedSent.fetchAdd(1);
+    var response = match (await client.send(request, mut body)) {
+        Ok(r) => r,
+        Err(_) => {
+            // The client's own failure, as it is (a body past the limit, one cut off); else the link's or the
+            // peer's: the write may or may not have been done, and the client sends it again.
+            return match (body.failure) {
+                Some(HandlerError.Status(s)) => await relay(
+                    body.exchange,
+                    if (s.code() == 413) frontError("EntityTooLarge", 400) else frontError("IncompleteBody", 400),
+                    false,
+                ),
+                Some(e) => Err(e),
+                null => {
+                    let _ = shared.streamedCut.fetchAdd(1);
+                    await relay(body.exchange, streamSlowDown(), false)
+                }
+            };
+        }
+    };
+    let status = response.status();
+    var answer = Vector<u8>.create();
+    let read = await response.readToEnd(mut answer, FRONT_MAX_BODY);
+    let _ = await response.finish(client);
+    if (status != 200 || read.isErr()) {
+        // 421: it no longer leads; 403: refused, as a clock or a file that disagrees; any other, its failure.
+        let _ = shared.streamedCut.fetchAdd(1);
+        return await relay(body.exchange, streamSlowDown(), false);
+    }
+    return match (decodeRaw(answer.view())) {
+        Ok(a) => await relay(body.exchange, shownOf(a), false),
+        Err(_) => await relay(body.exchange, streamSlowDown(), false),
+    };
+}
+
+/// A streamed write's headers: a peer request's, but its signature, which goes in the trailer; and its shard.
+fn unsignedPeerHeaders(request: borrow mut ClientRequest, s: borrow StreamSigning, shard: u32) -> bool {
+    var cluster = Vector<u8>.create();
+    var sender = Vector<u8>.create();
+    var when = Vector<u8>.create();
+    var nonceHex = Vector<u8>.create();
+    var shardText = Vector<u8>.create();
+    let built = appendHexBytes(mut cluster, s.digest[..]).isOk() && appendDecimal(mut sender, s.node as u64).isOk() &&
+        appendDecimal(mut when, truncate<u64>(s.time)).isOk() && appendHexBytes(mut nonceHex, s.nonce[..]).isOk() &&
+        appendDecimal(mut shardText, shard as u64).isOk();
+    return built && request.header("x-cosmo-cluster", cluster.view()).isOk() &&
+        request.header("x-cosmo-node", sender.view()).isOk() && request.header("x-cosmo-time", when.view()).isOk() &&
+        request.header("x-cosmo-nonce", nonceHex.view()).isOk() && request.header(SHARD_FIELD, shardText.view()).isOk();
+}
+
+/// `/s3-stream` on the leader (ADR-0186 §6): the headers checked, 421 unless this node leads the shard, before the
+/// body is read; the body read and hashed; the trailer's signature checked against the time the request began; then
+/// the write done as a `/s3` one is.
+async fn takeStreamedWrite(
+    shared: borrow NodeShared,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError> {
+    let began = peerNow(shared);
+    var headers = PeerHeaders {
+        cluster: headerCopy(request, "x-cosmo-cluster"),
+        node: headerCopy(request, "x-cosmo-node"),
+        time: headerCopy(request, "x-cosmo-time"),
+        nonce: headerCopy(request, "x-cosmo-nonce"),
+        signature: Vector<u8>.create(),
+    };
+    // Its signature is still to come: the precheck sees a well-formed stand-in, and the real one is checked at the end.
+    for (i in 0..64) {
+        if (headers.signature.push('0').isErr()) { return Err(HandlerError.Internal); }
+    }
+    if (peerPrecheck(borrow shared.file, shared.id, false, borrow headers, began).isErr()) {
+        let _ = shared.refused.fetchAdd(1);
+        return await exchange.send(statusOf(403), "".bytes());
+    }
+    let shardField = headerCopy(request, SHARD_FIELD);
+    let shardText = StringView.fromUtf8(shardField.view()) ?? "";
+    let shard = shardText.parseInt<u32>() ?? { return await exchange.send(Status.badRequest(), "".bytes()); };
+    let at = slotOf(shared, shard) ?? { return await exchange.send(statusOf(421), "".bytes()); };
+    let leads = match (await viewOf(borrow shared.slots[at])) {
+        Ok(v) => v.leads,
+        Err(_) => false,
+    };
+    if (!leads) { return await exchange.send(statusOf(421), "".bytes()); }
+    // The body: its prefix and the client's, hashed as they come. Held whole for now, as `/s3`'s is, below the
+    // front's limit (slice 4 writes it as it comes).
+    var hash = Sha256.create();
+    var body = Vector<u8>.create();
+    var buf = Vector<u8>.create();
+    if (buf.resize(65536, 0).isErr()) { return Err(HandlerError.Internal); }
+    while (true) {
+        let n = await exchange.read(mut buf.viewMut()[..])?;
+        if (n == 0) { break; }
+        if ((body.length + n) as u64 > NODE_MAX_BODY) { return await exchange.send(statusOf(413), "".bytes()); }
+        hash.update(buf.view()[0..n]);
+        if (body.extend(buf.view()[0..n]).isErr()) { return Err(HandlerError.Internal); }
+    }
+    let bodyHash = hash.finish();
+    headers.signature.clear();
+    let trailers = exchange.trailers();
+    for (i in 0..trailers.count()) {
+        if (Ascii.equalsIgnoringCase(trailers.name(i), STREAM_SIGNATURE_FIELD)) {
+            if (headers.signature.extend(trailers.value(i)).isErr()) { return Err(HandlerError.Internal); }
+        }
+    }
+    var checked: Result<u32, PeerRefusal> = Err(PeerRefusal.Malformed);
+    {
+        var guard = match (await shared.nonces.lock()) {
+            Ok(g) => g,
+            Err(_) => { return Err(HandlerError.Internal); }
+        };
+        checked = checkPeerRequestOfHash(
+            borrow shared.file,
+            shared.secret.view(),
+            shared.id,
+            false,
+            "POST",
+            STREAM_WRITE_PATH,
+            borrow headers,
+            bodyHash[..],
+            began,
+            mut guard.data(),
+        );
+    }
+    if (checked.isErr()) {
+        let _ = shared.refused.fetchAdd(1);
+        return await exchange.send(statusOf(403), "".bytes());
+    }
+    // The prefix: the shard again, under the signature this time, and the request's head.
+    let all = body.view();
+    if (all.length < 8 || all.readLE<u32>(0) != shard) { return await exchange.send(Status.badRequest(), "".bytes()); }
+    let headLength = all.readLE<u32>(4) as usize;
+    if (all.length - 8 < headLength) { return await exchange.send(Status.badRequest(), "".bytes()); }
+    var raw = match (decodeRaw(all[8..8 + headLength])) {
+        Ok(r) => r,
+        Err(_) => { return await exchange.send(Status.badRequest(), "".bytes()); }
+    };
+    if (raw.body.extend(all[8 + headLength..all.length]).isErr()) { return Err(HandlerError.Internal); }
+    let _ = shared.streamedTaken.fetchAdd(1);
+    let answer = match (await leadRequest(shared, shard, borrow raw)) {
+        Ok(a) => a,
+        Err(_) => { return Err(HandlerError.Internal); }
+    };
+    if (answer.status == 421) { return await exchange.send(statusOf(421), "".bytes()); }
+    var encoded = Vector<u8>.create();
+    if (encodeRaw(mut encoded, borrow answer).isErr()) { return Err(HandlerError.Internal); }
+    return await exchange.send(Status.ok(), encoded.view());
+}

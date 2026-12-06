@@ -8735,3 +8735,30 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - a parser test for `peer-tls` (its path, its digest, its refusals);
   - `ceesafec test` (673), the cluster S3 smoke (266), the cluster smoke (6) and the stop smoke (28).
 - **Next:** slice 3, a write's body streamed from the front to its shard's leader (`/s3-stream`, ADR-0186 §5).
+
+### 7 Dec 2026: M59 slice 3, a write's body streamed from the front to its leader (ADR-0186 §5, §6)
+
+- **Done:**
+  - a PUT (an object or a part) whose body is over 64 KiB, or of unknown length, is no longer read whole by the
+    front when the shard's leader is another node it knows of: it goes as `POST /s3-stream` on the peer port, its
+    body (the shard, the request's head, then the client's bytes) sent as it arrives, hashed as it goes, its
+    signature in a trailer (`x-cosmo-signature`, the usual HMAC over the whole body's SHA-256);
+  - the leader checks the headers and that it leads (`x-cosmo-shard`, 421 before reading the body), then the
+    trailer's signature against the time the request began, and only then does the write, as a `/s3` one;
+  - a stream cut off, or a leader that no longer leads, is answered 503 SlowDown (every write carries a request
+    id, so a resend is done once); a client's own failure (a body past the limit, one cut off) as it is;
+  - `cluster-status` shows `# streamed <sent> <taken> <cut>`; the runbooks say what it means;
+  - this node leading, or no leader known: the body is still read whole and routed as before; slice 4 streams
+    those too, and lifts the 64 MiB limit, the leader writing the body as it comes (copy's three steps).
+- **As built, not as proposed:** the request's head goes at the start of the signed body, not in a header field
+  (a head can be longer than a field may be, and one hash then covers both); ADR-0186 §6 says so.
+- **Checked:**
+  - the new `tools/cluster_write_smoke.sh`, 23 checks, in CI: objects of 64 KiB, 64 KiB + 1, 5 MB and 40 MB
+    through each node, read back through another; the streamed count (6 sent, 6 taken, none cut: the three sizes
+    past the threshold through the two nodes that do not lead); a chunked PUT refused by the leader; Content-MD5
+    right and wrong on a streamed PUT; a 30 MB multipart upload through each node; 70 MB refused (413 by its
+    declared length, 400 EntityTooLarge chunked) through each node, nothing stored;
+  - `ceesafec test` (673), the cluster S3 smoke (266), the TLS smoke (40), the stream smoke (17), the cluster smoke
+    (6), the stop smoke (28); three chaos runs of 60 s (kills, pauses, partitions, with 300 KB and 1 MB writes),
+    all linearizable.
+- **Next:** slice 4, the leader writing a streamed body as it comes, in copy's three steps, and the 5 GiB limits.

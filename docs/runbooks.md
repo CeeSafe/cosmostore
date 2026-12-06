@@ -590,9 +590,14 @@ tests (ADR-0142 §2).
   -verify_ip <address>`. Renew one with `tools/cluster_ca.sh <dir> <cluster-file> <id>`; the node reloads it.
 - **Clocks** must be within a minute of each other: a request more than 60 s off is refused.
 - **Scrub** (ADR-0063): every node checks its replicas' data once an hour (`--scrub-seconds` to change it) and puts a
-  damaged copy right from another replica; the status's last line is `# scrub <checked> <damaged> <repaired>
+  damaged copy right from another replica; the status has a line `# scrub <checked> <damaged> <repaired>
   <fetched>`. A log line `scrub: a damaged record no replica could repair` means every copy was damaged: restore
   that object from a backup.
+- **Streamed writes** (ADR-0186 §6): a PUT or a part whose body is over 64 KiB goes from the node a client reached to
+  the shard's leader as it arrives. The status's `# streamed <sent> <taken> <cut>` counts those this node sent, those
+  it took as the leader, and those it sent that were cut off before an answer (the leader changed, or the link
+  failed). A cut-off write is answered 503 SlowDown and the client sends it again. A steadily rising `<cut>` with no
+  leader changes points at the peer link.
 - **Erasure coding** (ADR-0064): a shard with three voters or more codes a large object's extents once they are a
   day old (`--code-after-seconds` to change it) into Reed-Solomon pieces, one per voter: 2+1 on three voters, 3+2 on
   five, so a cold object costs 1.5× its size on three nodes instead of 3×, and still survives a node lost. Its files

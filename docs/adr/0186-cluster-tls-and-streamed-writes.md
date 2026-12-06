@@ -64,9 +64,16 @@ said: "Tackle cluster TLS and its 64 MiB body limit".
    - a body of up to 64 KiB is still read whole and sent as now, so small writes and every other request keep their
      path.
 6. **A streamed forward** is `POST /s3-stream` on the peer port:
-   - the request's head (shard, method, target, headers) goes as a header field, signed as today;
-   - the body is sent as it comes;
-   - a trailer field holds the signature over the head and the SHA-256 of the body.
+   - its body begins with the shard and the request's head (method, target, headers), then the client's body as it
+     comes; the shard is also a header field (`x-cosmo-shard`), so a node that does not lead it answers 421 before
+     reading the body;
+   - the peer headers are today's but the signature, which goes in a trailer field: the same HMAC, over the whole
+     body's SHA-256, so it covers the head and the body. The leader checks the headers first, and the signature at the
+     body's end against the time the request began.
+
+   (As built, slice 3: the head went into the body rather than a header field, since a head can be longer than a
+   field's limit, and the one hash then covers both.) The front streams to a leader it knows of on another node; when
+   it leads itself or knows of no leader, it reads the body whole and routes it as before, which slice 4 changes.
 
    The node writes the body as it receives it (item 7), but acts on it only once the trailer's signature holds. A body
    whose signature fails, or that never ends, leaves only uncommitted extents, which the upkeep sweeps (ADR-0061 §4).
