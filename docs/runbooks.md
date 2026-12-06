@@ -604,7 +604,7 @@ tests (ADR-0142 §2).
   are a file. An encryption context and `aws:kms:dsse` are refused with `NotImplemented`, never ignored. Keys, metadata, sizes and an
   SSE-S3 object's ETag (its plaintext's MD5) are not encrypted; for those, encrypt the volume too.
 - A cluster takes no request body past 64 MiB (a GET's answer is streamed, of any size, and a copy reads its source
-  from any shard, ADR-0144), has no TLS, rate limits, audit log, notifications or encryption keys on its S3 port, and
-  takes one write at a time per shard; membership is the cluster file's (item 6).
+  from any shard, ADR-0144), has no TLS, rate limits, audit log or backups on its S3 port (notifications came with ADR-0078 and
+  encryption keys with ADR-0092), and takes one write at a time per shard; membership is the cluster file's (item 6).
 - No call to force a credentials reload or an upkeep round (both come within a round), nor to change an option
   without a restart.
