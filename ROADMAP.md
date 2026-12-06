@@ -8451,3 +8451,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Still not done:** replication of encrypted tables; Java reading a deletion vector written here (no rewrite arises
   in the check's table); 1.10's key-less deletion vectors, which no reader opens.
 - **Next:** the owner's choice of M57.
+
+### 6 Dec 2026: M57 proposed: ADR-0178, the recommendation restore drills on a timer
+
+- **The owner:** "Go ahead and propose M57".
+- **The items:**
+  - **A, restore drills on a timer (recommended).**
+  - **B:** a second route for the alerts.
+  - **C:** `ExistingObjectReplication`.
+  - **D:** a Glue Data Catalog.
+  - **J:** replication of encrypted tables; the feature to take if not A.
+  - **K:** Java reading a deletion vector written here (M56's evidence gap), small.
+- **For the owner:** which item is M57; and apart from it, whether to deploy `v0.10.0`.
