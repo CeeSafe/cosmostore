@@ -8507,3 +8507,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Still not done:** Java reading a deletion vector written here (ADR-0178 K); 1.10's key-less deletion vectors, which
   no reader opens and replication refuses; a replica with keys of its own.
 - **Next:** the owner's choice of M58.
+
+### 6 Dec 2026: M58 proposed (ADR-0180)
+
+- **The owner:** "proropose M58".
+- **Items:** A, restore drills on a timer (recommended); B, a second route for the alerts; C,
+  `ExistingObjectReplication`; D, a Glue Data Catalog; K, Java reads a deletion vector written here; L, a replica with
+  keys of its own (new: ADR-0179's revision).
+- **Waiting for:** the owner's choice.
