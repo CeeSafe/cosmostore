@@ -8668,3 +8668,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - six slices, then version 0.13.0.
 - **Found:** lib/std has no bzip2 (G48), so BZIP2 input answers `NotImplemented` for now.
 - **Next:** the owner's go on ADR-0185.
+
+### 6 Dec 2026: ADR-0185 rejected; S3 Select not built
+
+- **The owner:** "We will not be implementing it." ADR-0185 is marked rejected and kept for the record; M59 is not
+  S3 Select. S3 Select stays unsupported, as the README and comparison already say.
+- **G48** (no bzip2 in lib/std) stays recorded, at a lower priority, since nothing here waits on it.
+- **Next:** M59 is the owner's choice.

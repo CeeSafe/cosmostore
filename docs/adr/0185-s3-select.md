@@ -1,7 +1,9 @@
 # ADR-0185: S3 Select (M59)
 
-**Status:** proposed, 6 Dec 2026. Asked for the AWS services CosmoStore lacks, the owner chose S3 Select to build first,
-over web-identity federation, Batch Operations and the bucket metrics/analytics configurations.
+**Status:** rejected, 6 Dec 2026 (the owner: "We will not be implementing it."). Not built; S3 Select stays unsupported,
+as on AWS for new customers. Kept for the record of what it would take. It had been proposed the same day: asked for the
+AWS services CosmoStore lacks, the owner chose S3 Select to build first, over web-identity federation, Batch Operations
+and the bucket metrics/analytics configurations.
 
 ## Context
 
@@ -23,7 +25,7 @@ over web-identity federation, Batch Operations and the bucket metrics/analytics 
 - **What it lacks:** an SQL parser and evaluator, CSV, streaming JSON, the event stream, and bzip2 (lib/std has no
   `Bzip2`: recorded in `CEESAFE_GAPS.md`).
 
-## Decision (proposed)
+## Decision (proposed, not adopted)
 
 1. **The request.** `POST ?select&select-type=2` on an object, authorized as `s3:GetObject`. Its XML body, as AWS's:
    - `Expression` and `ExpressionType` (`SQL`, the only one);
