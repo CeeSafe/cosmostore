@@ -1,6 +1,7 @@
 # ADR-0178: M57 proposed
 
-**Status:** proposed, 6 Dec 2026, after M56 was closed (the owner: "Go ahead and propose M57").
+**Status:** decided, 6 Dec 2026: M57 is J, replication of encrypted tables (the owner: "J."), designed in ADR-0179.
+Proposed the same day, after M56 was closed (the owner: "Go ahead and propose M57").
 
 ## Context
 

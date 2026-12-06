@@ -8463,3 +8463,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **J:** replication of encrypted tables; the feature to take if not A.
   - **K:** Java reading a deletion vector written here (M56's evidence gap), small.
 - **For the owner:** which item is M57; and apart from it, whether to deploy `v0.10.0`.
+
+### 6 Dec 2026: M57 started (the owner's choice, J): ADR-0179 proposed, replication of encrypted tables
+
+- **The owner:** "J."
+- **ADR-0179's defaults:**
+  - files copied as they are (data, equality deletes) keep their bytes and keys;
+  - files rewritten (position deletes, deletion vectors, manifests, a 1.12 table's lists) are opened with their keys
+    and sealed again under new ones;
+  - a 1.12 replica gets keys of its own: a new KEK wrapped by the KMS key the table names, each list's key under it;
+  - four slices;
+  - version 0.11.0.
+- **For the owner:** go with these defaults, or change them.
