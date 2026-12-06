@@ -1617,6 +1617,12 @@ async fn reloadNodeKeysIfChanged(r: borrow mut Rotation, shared: borrow NodeShar
     }
 }
 
+/// A TLS front's plain copy on loopback, for the node's own requests to it (ADR-0186 §1).
+struct InternalFront {
+    server: Server<FrontApp>;
+    listener: Listener;
+}
+
 /// The front's TLS (ADR-0186 §1): its acceptor, and the files it reloads from.
 struct FrontTls {
     acceptor: TlsAcceptor;
@@ -1645,6 +1651,7 @@ async fn runNode(
     frontAddress: SocketAddress,
     rotation: Rotation?,
     frontTls: FrontTls?,
+    loopbackFront: InternalFront?,
     signals: borrow ProcessSignals,
 ) -> Result<void, NodeFault> {
     let frontListener = match (front) {
@@ -1739,6 +1746,23 @@ async fn runNode(
                     }
                     null => {}
                 }
+            }
+            null => {}
+        }
+        // A TLS front's plain copy on loopback, which runs as the shards' servers do, until the node ends.
+        match (loopbackFront) {
+            Some(i) => {
+                s.spawn(async move () => {
+                    let d = match (Drain.create()) {
+                        Ok(d) => d,
+                        Err(_) => { return Err(NodeFault.OutOfMemory); }
+                    };
+                    let p = PlainAcceptor {};
+                    match (await i.server.run(i.listener, borrow p, stopLimits(), d)) {
+                        Ok(_) => { return Err(NodeFault.Net); }
+                        Err(_) => { return Err(NodeFault.Net); }
+                    }
+                });
             }
             null => {}
         }
@@ -2041,7 +2065,26 @@ fn nodeCommand() -> i32 {
         restoreHourMs: (args.restoreHourSeconds ?? 3600) * 1000,
         zoneId: Vector<u8>.create(),
     };
-    {
+    // The node's own front, which its shards' servers ask for a copy's source on another shard (ADR-0144 §3) and its
+    // deliveries use: the front itself when it is plain; over TLS, a plain copy of it on loopback (ADR-0186 §1), since
+    // the front's certificate names the address clients use, not 127.0.0.1, and nothing here leaves the host.
+    var internalFront: Listener? = null;
+    if (frontTls.isSome()) {
+        let listener = match (listenOn(SocketAddress.V4([127u8, 0, 0, 1], 0))) {
+            Ok(l) => l,
+            Err(_) => {
+                Console.writeErrorLine("cosmostore: the node's internal front cannot listen on loopback");
+                return 1;
+            }
+        };
+        let bound = match (listener.localAddress()) {
+            Ok(a) => a,
+            Err(_) => { return 1; }
+        };
+        var url = textOf("http://");
+        if (appendPeerAddress(mut url, bound).isErr() || sts.frontUrl.extend(url.view().bytes()).isErr()) { return 1; }
+        internalFront = Some(listener);
+    } else {
         var url = textOf("http://");
         if (appendPeerAddress(mut url, ownFrontAddress(frontAddress)).isErr() || sts.frontUrl.extend(
             url.view().bytes(),
@@ -2379,11 +2422,21 @@ fn nodeCommand() -> i32 {
     };
     if (!routed || !routedS3) { return 1; }
     var front: Server<FrontApp>? = null;
+    var loopbackFront: InternalFront? = null;
     if (withS3) {
         front = match (frontServer(FrontApp { shared: arc.clone() })) {
             Ok(f) => Some(f),
             Err(_) => { return 1; }
         };
+        match (internalFront) {
+            Some(l) => {
+                loopbackFront = match (frontServer(FrontApp { shared: arc.clone() })) {
+                    Ok(f) => Some(InternalFront { server: f, listener: l }),
+                    Err(_) => { return 1; }
+                };
+            }
+            null => {}
+        }
     }
     // SIGTERM and SIGINT stop the node gracefully from here on (ADR-0151 slice 2); during the shards' opens above, the
     // system's default applies.
@@ -2395,7 +2448,7 @@ fn nodeCommand() -> i32 {
         }
     };
     match (Async.run(
-        runNode(borrow arc, server, address, parts.internals, front, frontAddress, rotation, frontTls, borrow signals),
+        runNode(borrow arc, server, address, parts.internals, front, frontAddress, rotation, frontTls, loopbackFront, borrow signals),
     )) {
         Ok(_) => { return 1; }
         Err(NodeFault.Stopped) => {

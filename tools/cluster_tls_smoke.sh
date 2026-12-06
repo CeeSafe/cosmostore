@@ -122,6 +122,17 @@ on 3 s3 cp --only-show-errors big.bin s3://tls-c/multi.bin > /dev/null 2>&1 &&
 cmp -s got.bin big.bin && pass "the AWS CLI's multipart both ways, through nodes 3 and 1" \
     || fail "the AWS CLI's multipart both ways, through nodes 3 and 1"
 
+# Copies to buckets on other shards: a copy's source is read through the node's own front (ADR-0144 §3), which with
+# TLS is its plain copy on loopback (ADR-0186 §1). Six buckets on eight shards, so most are on other shards.
+copied=0
+for b in 1 2 3 4 5 6; do
+    on 2 s3api create-bucket --bucket "dst-$b" > /dev/null 2>&1
+    on 2 s3api copy-object --bucket "dst-$b" --key big --copy-source tls-c/big > /dev/null 2>&1 &&
+        on 3 s3api get-object --bucket "dst-$b" --key big got.bin > /dev/null 2>&1 && cmp -s got.bin big.bin &&
+        copied=$((copied + 1))
+done
+check "copies of the 20 MB object to six buckets, read back" "$copied" 6
+
 url="https://localhost:$((BASE + 11))/"
 check "h2 by ALPN" "$(curl -s -o /dev/null -w '%{ssl_verify_result} %{http_version}' --cacert ca.pem "$url")" "0 2"
 check "http/1.1 still taken" "$(curl -s -o /dev/null -w '%{http_version}' --http1.1 --cacert ca.pem "$url")" "1.1"
