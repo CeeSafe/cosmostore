@@ -8568,3 +8568,21 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   as results, `@derive(Equal)`, closures called from fields, `out-of-memory = "panic"`, the MCP check over a package).
 - **Checked with it:** `check` with no warning, `fmt --check`, 672 tests, the S3, TLS, backup and stop smokes, and
   the Java check (204 in the clear, 207 with `ENCRYPTED=1`). No code changed.
+
+### 6 Dec 2026: cleanup for CeeSafe 0.95.57
+
+- **The owner:** the code to drop the workarounds and older style that CeeSafe's newer features make needless.
+- **Done, in four groups:**
+  - `~x` for three complements; `o == Some(v)` for four optional comparisons; `CEESAFE_GAPS.md` records G7
+    (`Result.map`/`mapErr`), G21 (`Mutex.constant`) and G37 (nested patterns through a reference) fixed.
+  - 308 `match`es that only unwrapped an optional became `o ?? fallback`.
+  - Tuples for eight functions' paired results; six structs that only carried them are gone.
+  - 25 nested optional matches, G37's two-step form, flattened into one.
+- **Kept, with reasons:**
+  - `HashKey`'s `sameAs` methods, which the interface requires.
+  - `lengthRange`, whose caller needs both defaults and whether a range was given.
+  - Cursors and running totals passed as `borrow mut`.
+  - `putManifestFile`'s three outputs.
+  - `out-of-memory = "panic"`, which would end the server where an allocation failure now fails one request.
+- **Checked:** `check`, `fmt --check`, 672 tests, the S3, TLS, backup and stop smokes, and the Java check (204 in the
+  clear, 207 with `ENCRYPTED=1`). About 1,250 lines fewer.
