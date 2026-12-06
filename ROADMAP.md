@@ -8485,3 +8485,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Slices 1 to 3:** keyed position deletes, deletion vectors, manifests and 1.12 lists rewritten under their keys;
   Java 1.10's key-less deletion vectors refused; both Java checks' encrypted tables replicated and read by Java as
   their sources.
+
+### 6 Dec 2026: M57 slice 4: the exit review's fixes; version 0.11.0 (ADR-0179)
+
+- **The review** (`docs/m57-exit-review.md`): no important defect; 2 minor and 6 nits.
+  - **Fixed:** each stream rewritten for a replica has an AAD prefix of its own (derived from its key and replica
+    path), so no source block splices into it; a test of keyed deletion vectors replicated; two lists under one key id
+    refused; the ADR's superseded paragraphs marked.
+- Version 0.11.0.

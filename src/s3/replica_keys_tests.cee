@@ -239,3 +239,77 @@ fn checkKeylessRefused(dir: StringView) -> Result<void, TestFailure> {
     Check.equalBytes(REPLICA_KEYLESS_VECTOR.bytes(), jsonMemberText(borrow status.json, "failure") ?? "".bytes())?;
     return Ok();
 }
+
+/// A v3 table's deletion vectors as Iceberg 1.12 writes them encrypted (`keyDeletionVectors`), replicated (ADR-0179
+/// §2; the M57 exit review's M1, M2): the replica's Puffin file opens with its entry's key, names none of the
+/// source's paths inside, and is a stream of its own, its key's AAD prefix not its source's, its key stating its
+/// stored length.
+@test
+async fn replicaOfKeyedDeletionVectors() -> Result<void, TestFailure> {
+    let dir = await Async.blocking(() => keyedVectorReplicaStore());
+    let d = dir.view();
+    let store = await Async.blocking(() => ObjectStore.open(d, storeConfig()))!;
+    {
+        let locked = AsyncMutex<ObjectStore>.create(store)!;
+        let shared = Arc<AsyncMutex<ObjectStore>>.create(locked)!;
+        let keys = await Async.blocking(() => noTableKeys())!;
+        await copyReplica(borrow shared, "compact".bytes(), COMPACT_ID.bytes(), "dst".bytes(), borrow keys)!;
+    }
+    await Async.blocking(() => checkKeyedVectorReplica(d))?;
+    await Async.blocking(() => removeTree(d));
+    return Ok();
+}
+
+fn keyedVectorReplicaStore() -> String {
+    let dir = scratchDirectory("replica-keyed-dvs");
+    fixtureCompactStoreWith(
+        dir.bytes(),
+        storeConfig(),
+        fixtureBytes(PAGES_FLAT_IDS[..]),
+        23,
+        fixtureBytes(PAGES_FLAT_IDS_RENAMED[..]),
+        23,
+        false,
+        false,
+    );
+    makeV3(dir.bytes());
+    addDeletionVectors(dir.bytes());
+    keyDeletionVectors(dir.bytes(), false);
+    replicateToDst(dir.bytes());
+    return dir;
+}
+
+fn checkKeyedVectorReplica(dir: StringView) -> Result<void, TestFailure> {
+    let s = ObjectStore.open(dir, storeConfig())!;
+    let status = readRecord(
+        borrow s,
+        "compact--table-s3".bytes(),
+        replicationStatusKey(COMPACT_ID.bytes(), "dst".bytes())!.view(),
+    )!!;
+    Check.equalBytes("completed".bytes(), jsonMemberText(borrow status.json, "status")!)?;
+    let source = compactObject(borrow s, compactPath("data/kind=a/dvs.puffin").view())!;
+    let none = Vector<MasterKey>.create();
+    let r = readReplica(borrow s, none.view())?;
+    Check.isTrue(namesNoSource(borrow r), "the replica names its own paths")?;
+    var vectors: u64 = 0;
+    for (i in 0..r.paths.length) {
+        if (r.contents[i] != 1) { continue; }
+        vectors += 1;
+        let stored = r.bytes[i].view();
+        Check.equalText("AGS1", StringView.fromUtf8(stored[0..4]) ?? "")?;
+        Check.isTrue(stored != source.view(), "rewritten")?;
+        Check.equalI64(truncate<i64>(stored.length), keyMetadataFileLength(r.keys[i].view()) ?? -1)?;
+        let key = parseKeyMetadata(r.keys[i].view())!!;
+        let plain = openGcmStream(stored, borrow key, 1048576)! ?? { return Err(TestFailure.create("it opens")); };
+        Check.isTrue(findBytes(plain.view(), "compact--table-s3".bytes(), 0).isNull(), "no source path inside")?;
+        Check.isTrue(findBytes(plain.view(), "dst--table-s3".bytes(), 0).isSome(), "the replica's path inside")?;
+        // A stream of its own: under the source's key, but not its prefix, so no source block opens in it.
+        var sourceKey = parseKeyMetadata(r.keys[i].view())!!;
+        Check.isTrue(openGcmStream(source.view(), borrow sourceKey, 1048576)!.isNull(), "not the source's stream key")?;
+        sourceKey.aadPrefix = Vector<u8>.create();
+        Check.isTrue(key.aadPrefix.length == 16, "a prefix of its own")?;
+    }
+    // The two vectors share one Puffin file, named twice.
+    Check.equalU64(2, vectors)?;
+    return Ok();
+}

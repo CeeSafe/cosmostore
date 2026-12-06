@@ -24,7 +24,8 @@
 1. **Files copied as they are stay as they are, keys and all.** An encrypted data file or equality delete file names no
    path: its bytes, its entry's `key_metadata` and its size are copied unchanged. Its key opens it in the replica as in
    the source.
-2. **Files rewritten are opened with their keys and sealed again under new ones,** as compaction writes them:
+2. **Files rewritten are opened with their keys and sealed again under new ones** (superseded by the revision below:
+   under the same keys, a stream's AAD prefix its own), as compaction writes them:
    - **a position delete file** (Parquet AES_GCM_V1): opened, its `file_path` column swapped, sealed under a new key,
      its entry's `key_metadata` and `file_size_in_bytes` the new file's;
    - **a deletion vector** with a key (Iceberg 1.12's): its Puffin file opened, its footer's path swapped, sealed as an
@@ -35,7 +36,7 @@
 3. **A 1.12 table's manifest lists and keys:**
    - each snapshot's list is opened through its own key (`wrappedKeysOf`, as unreferenced file removal does), its paths
      swapped, and sealed under a new key;
-   - **the replica has keys of its own:** a new KEK, wrapped by the server's KMS key that the table's
+   - **the replica has keys of its own** (superseded by the revision below: its source's KEK and list key ids): a new KEK, wrapped by the server's KMS key that the table's
      `encryption.key-id` names (the replica keeps that property), stamped with the copy's time; each snapshot's list key
      sealed under it; the replica's `encryption-keys` those keys alone, and each snapshot's `key-id` its new list key's.
      The source's keys are not copied: a replica's keys open its own files only;
@@ -70,8 +71,8 @@
 ## Consequences
 
 - **Every maintenance job takes tables their engine encrypts,** Iceberg 1.10's and 1.12's.
-- **A replica's keys are its own:** a reader given the replica's metadata cannot open the source's lists, nor the
-  source's the replica's, though data files copied as they are share their keys.
+- **A replica's files are under its source's keys** (as revised): a reader of a replica's metadata can open the source's
+  files that share them; each rewritten stream has an AAD prefix of its own, so no block of one opens in another.
 
 ## Revision, taken in slice 1 (6 Dec 2026): the replica under its source's keys
 
@@ -107,3 +108,15 @@
 - **Slice 3** (`tools/iceberg_java_check.py`): `engenc` and `wrapped` replicated, by table, to a second table bucket;
   Java reads each replica's rows and row ids as its source's (the 1.12 replica through its keys, its KEK its source's).
   **Results:** 192 checks pass in the clear (186 before), 195 with `ENCRYPTED=1` (189 before).
+- **The exit review's fixes** (`docs/m57-exit-review.md`):
+  - **M1, a stream's prefix its own:** a manifest, list or deletion vector rewritten for a replica is sealed under its
+    source's key with an AAD prefix derived from it and the replica's path (the first 16 bytes of HMAC-SHA256 under
+    the key, `replicaStreamKey`), stated in the replica's key metadata. So no block of the source's stream, or of
+    another, opens in the replica's, and every copy of it, whole or taken up, is sealed alike. Position delete files,
+    Parquet, keep their keys: each sealing draws its own `aad_file_unique`.
+  - **M2:** a test of keyed deletion vectors replicated: the replica's opens with its key, names no source path inside,
+    states its stored length, and its source's stream does not open under it.
+  - **N1:** two lists under one key id refuse the copy. **N6:** the paragraphs the revision replaced are marked.
+  - **Kept:** N2 (a manifest named under two keys), N3 (its status words), N4 (per-snapshot unwrapping, linear lookups),
+    N5 (a replaced key's text not wiped, as compaction's).
+  - Version 0.11.0.
