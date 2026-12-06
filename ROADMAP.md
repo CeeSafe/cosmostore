@@ -8539,3 +8539,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - **Fixed:** the check asks that every row has a row id, that partition `a`'s file list and the KEK are there, and
     that partition `b`'s merged file is keyed.
 - 204 checks in the clear, 207 with `ENCRYPTED=1`. No release: the server is unchanged.
+
+### 6 Dec 2026: M58 closed (ADR-0181 accepted)
+
+- **The owner:** "Yes, I accept ADR-0181 and close M58".
+- **Delivered:** in CI, Java 1.12 reads a keyed deletion vector this server's compaction wrote, in a table Java wrote
+  as v2, upgraded to v3 and encrypted, with the same rows and row ids. Every kind of file maintenance writes into an
+  encrypted table here has now been read by Java.
+- **Release:** none; the server is unchanged, and `v0.11.0` stays the newest. The boxes run 0.4.0; 0.5.0 to 0.11.0
+  go there only by the owner's choice, through the deployment repository.
+- **Still not done:** a replica with keys of its own (ADR-0180 L); 1.10's key-less deletion vectors, which no reader
+  opens.
+- **Next:** the owner's choice of M59.

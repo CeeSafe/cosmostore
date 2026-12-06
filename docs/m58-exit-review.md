@@ -39,4 +39,5 @@ nits.
 - `iceberg_java_check.sh` passes: 204 checks in the clear, 207 with `ENCRYPTED=1`.
 - No server code changed: `ceesafec check`, the tests and the smokes are as at `v0.11.0`.
 
-**For the owner:** ADR-0181's acceptance. There is no release for M58; `v0.11.0` stays the newest.
+**Accepted** (6 Dec 2026, the owner: "Yes, I accept ADR-0181 and close M58"). There is no release for M58: the
+server is unchanged, and `v0.11.0` stays the newest.

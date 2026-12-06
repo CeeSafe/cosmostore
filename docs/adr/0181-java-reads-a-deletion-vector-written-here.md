@@ -1,6 +1,8 @@
 # ADR-0181: Java reads a deletion vector written here (M58)
 
-**Status:** proposed, 6 Dec 2026, with its defaults. M58 is ADR-0180's item K (the owner: "K.").
+**Status:** accepted, 6 Dec 2026 (the owner: "Yes, I accept ADR-0181 and close M58"), as built below and after the
+M58 exit review (`docs/m58-exit-review.md`). Proposed the same day; its defaults taken by the owner ("go with the
+defaults"). M58 is ADR-0180's item K (the owner: "K.").
 
 ## Context
 
