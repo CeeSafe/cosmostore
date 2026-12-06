@@ -91,7 +91,7 @@ another error, never accepted and ignored. [features.md](features.md) has the de
 | Default bucket encryption | ✅ | ✅ | |
 | Master key rotation | ✅ (KMS) | ✅ | SSE-S3 keys are re-wrapped in the background, with no data rewritten |
 | KMS Encrypt/Decrypt API | ✅ | ◐ | Only those two calls, for Iceberg's KMS-wrapped table keys |
-| TLS | ✅ | ◐ | TLS 1.2/1.3 on `serve`. A cluster needs a TLS proxy. |
+| TLS | ✅ | ◐ | TLS 1.2/1.3 on `serve` and on a cluster's S3 port. A cluster's peer port is plain, its messages signed. |
 
 ## Events and replication
 

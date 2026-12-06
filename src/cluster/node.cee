@@ -11,6 +11,7 @@ import web_transport;
 import web_http;
 import web_server;
 import web_client;
+import web_tls;
 
 const NODE_TICK_MS: u64 = 100;
 const NODE_MAINTAIN_TICKS: u64 = 50;
@@ -1616,6 +1617,25 @@ async fn reloadNodeKeysIfChanged(r: borrow mut Rotation, shared: borrow NodeShar
     }
 }
 
+/// The front's TLS (ADR-0186 §1): its acceptor, and the files it reloads from.
+struct FrontTls {
+    acceptor: TlsAcceptor;
+    watch: CertWatch;
+}
+
+/// The front's certificate, reloaded whenever its files change (ADR-0019), every two seconds, until cancelled.
+async fn frontCertificateForever(acceptor: borrow TlsAcceptor, watch: borrow mut CertWatch) -> Result<void, NodeFault> {
+    let config = acceptor.configuration();
+    while (true) {
+        match (await Timer.sleep(2000)) {
+            Ok() => {}
+            Err(_) => { return Err(NodeFault.Stopped); }
+        }
+        await reloadIfChanged(config, watch);
+    }
+    return Ok();
+}
+
 async fn runNode(
     shared: borrow Arc<NodeShared>,
     server: Server<NodeApp>,
@@ -1624,6 +1644,7 @@ async fn runNode(
     front: Server<FrontApp>?,
     frontAddress: SocketAddress,
     rotation: Rotation?,
+    frontTls: FrontTls?,
     signals: borrow ProcessSignals,
 ) -> Result<void, NodeFault> {
     let frontListener = match (front) {
@@ -1648,9 +1669,11 @@ async fn runNode(
     let _ = appendDecimal(mut number, node.id as u64);
     let _ = line.append(StringView.fromUtf8(number.view()) ?? "");
     let _ = line.append(
-        if (frontListener.isSome()) " of the cluster, its peer and S3 ports open\n"
-            else " of the cluster, its peer port open\n",
+        if (frontListener.isNull()) " of the cluster, its peer port open\n"
+            else if (frontTls.isSome()) " of the cluster, its peer and S3 ports open, S3 over TLS\n"
+            else " of the cluster, its peer and S3 ports open\n",
     );
+    var tls = frontTls;
     let _ = await AsyncConsole.write(line.view());
     let peers = node.peers.length;
     var servers = internals;
@@ -1695,11 +1718,24 @@ async fn runNode(
                     Some(fl) => {
                         let d = clientDrain.share();
                         let told = drained.clone();
-                        s.spawn(async move () => {
-                            let p = PlainAcceptor {};
-                            let ran = await f.run(fl, borrow p, stopLimits(), d);
-                            return serverEnded(ran.isOk(), borrow d, borrow told);
-                        });
+                        match (borrow mut tls) {
+                            Some(t) => {
+                                let acceptor = borrow t.acceptor;
+                                s.spawn(async move () => {
+                                    let ran = await f.run(fl, acceptor, stopLimits(), d);
+                                    return serverEnded(ran.isOk(), borrow d, borrow told);
+                                });
+                                let watch = borrow mut t.watch;
+                                s.spawn(async move () => await frontCertificateForever(acceptor, watch));
+                            }
+                            null => {
+                                s.spawn(async move () => {
+                                    let p = PlainAcceptor {};
+                                    let ran = await f.run(fl, borrow p, stopLimits(), d);
+                                    return serverEnded(ran.isOk(), borrow d, borrow told);
+                                });
+                            }
+                        }
                     }
                     null => {}
                 }
@@ -1887,6 +1923,44 @@ fn nodeCommand() -> i32 {
                 null => "",
             };
             frontAddress = listenAddress(listenText) ?? { return 2; };
+        }
+        null => {}
+    }
+    // The front over TLS (ADR-0186 §1), checked and loaded before any shard opens, as `serve` does.
+    if (args.tlsCert.isSome() != args.tlsKey.isSome()) {
+        Console.writeErrorLine("--tls-cert and --tls-key go together");
+        return 2;
+    }
+    if (args.http2 && args.tlsCert.isNull()) {
+        Console.writeErrorLine("--http2 offers h2 over TLS: it needs --tls-cert and --tls-key");
+        return 2;
+    }
+    if (args.tlsCert.isSome() && args.credentials.isNull()) {
+        Console.writeErrorLine("--tls-cert serves the node's S3 port: it needs --listen and --credentials");
+        return 2;
+    }
+    var frontTls: FrontTls? = null;
+    match (borrow args.tlsCert) {
+        Some(cert) => {
+            let key = match (borrow args.tlsKey) {
+                Some(k) => k.view(),
+                null => "",
+            };
+            let config = match (tlsConfig(cert.view(), key, args.http2)) {
+                Ok(c) => c,
+                Err(message) => {
+                    Console.writeErrorLine(message.view());
+                    return 2;
+                }
+            };
+            let acceptor = match (TlsAcceptor.create(config)) {
+                Ok(a) => a,
+                Err(_) => {
+                    Console.writeErrorLine("TLS: the acceptor could not be made");
+                    return 1;
+                }
+            };
+            frontTls = Some(FrontTls { acceptor: acceptor, watch: certWatch(cert.view(), key, null) });
         }
         null => {}
     }
@@ -2321,7 +2395,7 @@ fn nodeCommand() -> i32 {
         }
     };
     match (Async.run(
-        runNode(borrow arc, server, address, parts.internals, front, frontAddress, rotation, borrow signals),
+        runNode(borrow arc, server, address, parts.internals, front, frontAddress, rotation, frontTls, borrow signals),
     )) {
         Ok(_) => { return 1; }
         Err(NodeFault.Stopped) => {
@@ -2400,6 +2474,11 @@ struct ClusterArguments {
     /// How an empty directory starts (ADR-0066): the cluster's formation, or joining it.
     init: bool;
     join: bool;
+    /// The front's TLS certificate chain and key (ADR-0186 §1), as `serve`'s `--tls-cert` and `--tls-key`.
+    tlsCert: String?;
+    tlsKey: String?;
+    /// `--http2`: the front offers h2 by ALPN (ADR-0183); needs TLS.
+    http2: bool;
 }
 
 fn clusterArguments(from: usize) -> ClusterArguments? {
@@ -2433,12 +2512,20 @@ fn clusterArguments(from: usize) -> ClusterArguments? {
     var lifecycleSeconds: u64? = null;
     var init = false;
     var join = false;
+    var tlsCert: String? = null;
+    var tlsKey: String? = null;
+    var http2 = false;
     var at = from;
     while (true) {
         let option = Process.argument(at) ?? { break; };
         // The two flags without a value.
         if (option == "--init" || option == "--join") {
             if (option == "--init") { init = true; } else { join = true; }
+            at += 1;
+            continue;
+        }
+        if (option == "--http2") {
+            http2 = true;
             at += 1;
             continue;
         }
@@ -2451,6 +2538,10 @@ fn clusterArguments(from: usize) -> ClusterArguments? {
             if (node.isNull()) { return null; }
         } else if (option == "--listen") {
             listen = Some(textOf(value));
+        } else if (option == "--tls-cert") {
+            tlsCert = Some(textOf(value));
+        } else if (option == "--tls-key") {
+            tlsKey = Some(textOf(value));
         } else if (option == "--credentials") {
             credentials = Some(textOf(value));
         } else if (option == "--users-file") {
@@ -2560,6 +2651,9 @@ fn clusterArguments(from: usize) -> ClusterArguments? {
                 lifecycleSeconds: lifecycleSeconds,
                 init: init,
                 join: join,
+                tlsCert: tlsCert,
+                tlsKey: tlsKey,
+                http2: http2,
             }),
             null => null,
         },

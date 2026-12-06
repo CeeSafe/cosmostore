@@ -442,8 +442,9 @@ leader.
 - **The peer port** is plain HTTP. Every message is signed with HMAC-SHA256 under the cluster secret, with a time and
   a nonce, but the traffic is not encrypted. Keep peer ports on a private network or a VPN.
 - **Clocks** must be within 60 s of each other (run NTP).
-- **The S3 port of a cluster has no TLS.** Put a TLS proxy in front ([§4](#putting-a-reverse-proxy-in-front)).
-  Because the port has no TLS, SSE-C is refused there.
+- **The S3 port of a cluster takes TLS** as `serve` does: give each node `--tls-cert <pem> --tls-key <pem>` (its own
+  certificate, naming the address clients use), and `--http2` to offer HTTP/2 by ALPN. The files are reloaded when
+  they change (ADR-0186). SSE-C is still refused on a cluster, since its keys would cross the plain peer port.
 - **Request bodies** are limited to 64 MiB on a cluster. Larger objects go by multipart upload, as every SDK does
   past its threshold. Answers of any size are streamed.
 - **Not on a cluster:** rate limits, the audit log and online backups (`admin … backup` answers 501). Back a

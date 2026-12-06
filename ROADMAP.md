@@ -8689,3 +8689,21 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     up to 5 GiB, as on `serve`;
   - five slices, then version 0.13.0.
 - **Next:** the owner's go on ADR-0186.
+
+### 6 Dec 2026: M59 slice 1, TLS on a cluster's S3 port (ADR-0186 §1)
+
+- **The owner** said "go" to ADR-0186.
+- **Done:**
+  - `node … --tls-cert <pem> --tls-key <pem> [--http2]` serves the front over TLS, with `serve`'s configuration and
+    its reload (a check every 2 s);
+  - the start line says "S3 over TLS";
+  - bad setups are refused before any shard opens (one file without the other, `--http2` without TLS, TLS without
+    an S3 port, a key not the certificate's).
+- **Checked:**
+  - the new `tools/cluster_tls_smoke.sh`, 24 checks, in CI:
+    - three nodes with their own certificates, and the AWS CLI through each;
+    - a 20 MB object, and multipart both ways;
+    - h2 by ALPN, and http/1.1 still taken;
+    - an untrusting client, and plain HTTP, refused;
+    - a certificate reloaded, and SIGTERM exiting 0;
+  - `ceesafec test` (672), the cluster S3 smoke (266), the cluster smoke (6) and the stop smoke (28).
