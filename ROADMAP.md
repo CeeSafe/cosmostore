@@ -8675,3 +8675,17 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   S3 Select. S3 Select stays unsupported, as the README and comparison already say.
 - **G48** (no bzip2 in lib/std) stays recorded, at a lower priority, since nothing here waits on it.
 - **Next:** M59 is the owner's choice.
+
+### 6 Dec 2026: M59 proposed, cluster TLS and writes past 64 MiB (ADR-0186)
+
+- **The owner:** "Tackle cluster TLS and its 64 MiB body limit".
+- **ADR-0186 (proposed):**
+  - TLS on the front (`node --tls-cert/--tls-key`, with reload and `--http2`);
+  - TLS on the peer port (`peer-tls ca=` in the cluster file, each node's `--peer-cert/--peer-key`; a whole-cluster
+    switch);
+  - SSE-C on a cluster once both are on;
+  - a write's body streamed from the front to the shard leader (`/s3-stream`, its signature in a trailer), and
+    written there in copy's three steps (prepare and push outside the gate, then commit), so a PUT or a part takes
+    up to 5 GiB, as on `serve`;
+  - five slices, then version 0.13.0.
+- **Next:** the owner's go on ADR-0186.
