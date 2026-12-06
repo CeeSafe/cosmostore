@@ -613,7 +613,8 @@ want_w = sorted(f * 100000 + i for f in range(3) for i in range(10) if f * 10000
 check("wrapped: Java's engine wrote 3 files, an equality delete and a deletion vector, every file and manifest with "
       "a key",
       (wrote_w.get("files"), wrote_w.get("deletes-keyed"), wrote_w.get("manifests-keyed")), ("3", "true", "true"))
-check("wrapped: one key-encryption key, wrapped by this server's KMS key", len(wrote_w.get("keks", "").split(",")), 1)
+check("wrapped: one key-encryption key, wrapped by this server's KMS key",
+      bool(wrote_w.get("keks")) and "," not in wrote_w.get("keks"), True)
 check("wrapped: the snapshot's key-id names a key of the table", wrote_w.get("snapshot-key-named"), "true")
 check("wrapped: its manifest list an AES-GCM stream", list_head(wrote_w.get("manifest-list", "")), b"AGS1")
 check("wrapped: Java reads its rows less those deleted", sorted(wrote_w_ids), want_w)
@@ -652,8 +653,10 @@ tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans
 wrote_up, wrote_up_rows, wrote_up_ids = java12("upgraded-write")
 want_up = sorted([i for i in range(10) if i not in (2, 4)] + [b + i for b in (100, 200, 300) for i in range(10)])
 check("upgraded: v3, encrypted since its upgrade, its snapshot's key named",
-      (wrote_up.get("format"), len(wrote_up.get("keks", "").split(",")), wrote_up.get("snapshot-key-named")),
-      ("3", 1, "true"))
+      (wrote_up.get("format"), bool(wrote_up.get("keks")) and "," not in wrote_up.get("keks"),
+       wrote_up.get("snapshot-key-named")), ("3", True, "true"))
+# Each row a row id of its own (the M58 exit review's M1): the v3 append's list gives the v2-era manifests theirs.
+check("upgraded: every row with a row id", (len(wrote_up_rows), any(r[1] < 0 for r in wrote_up_rows)), (38, False))
 check("upgraded: its delete a Parquet position delete file, from before its key",
       (wrote_up.get("delete-formats"), wrote_up.get("deletes-keyed")), ("PARQUET", "false"))
 check("upgraded: Java reads its rows less those deleted", sorted(wrote_up_ids), want_up)
@@ -665,8 +668,9 @@ read_up, read_up_rows, read_up_ids = java12("upgraded-read")
 check("upgraded after: its delete a deletion vector with its key",
       (read_up.get("delete-formats"), read_up.get("deletes-keyed"), read_up.get("delete-files")),
       ("PUFFIN", "true", "1"))
-check("upgraded after: partition a's data file as it was, b's merged",
-      (read_up.get("files-a"), read_up.get("files")), (wrote_up.get("files-a"), "2"))
+check("upgraded after: partition a's data file as it was, b's merged and keyed",
+      (wrote_up.get("files-a", "none") != "none", read_up.get("files-a"), read_up.get("files"),
+       read_up.get("files-b-keyed")), (True, wrote_up.get("files-a"), "2", "true"))
 check("upgraded after: Java reads the same rows through the deletion vector", sorted(read_up_ids), want_up)
 check("upgraded after: each row its row id, as before", sorted(read_up_rows), sorted(wrote_up_rows))
 check("upgraded after: its new manifest list an AES-GCM stream", list_head(read_up.get("manifest-list", "")), b"AGS1")

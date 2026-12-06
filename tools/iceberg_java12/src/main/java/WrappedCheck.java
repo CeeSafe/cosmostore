@@ -191,12 +191,18 @@ public class WrappedCheck {
         print(table);
         Set<String> formats = new TreeSet<>();
         List<String> filesA = new ArrayList<>();
+        boolean keyedB = true;
         for (FileScanTask t : table.newScan().planFiles()) {
             for (DeleteFile d : t.deletes()) formats.add(d.format().name());
-            if ("a".equals(t.file().partition().get(0, String.class))) filesA.add(t.file().location());
+            if ("a".equals(t.file().partition().get(0, String.class))) {
+                filesA.add(t.file().location());
+            } else if (t.file().keyMetadata() == null) {
+                keyedB = false;
+            }
         }
         System.out.println("delete-formats " + (formats.isEmpty() ? "none" : String.join(",", formats)));
-        System.out.println("files-a " + String.join(",", filesA));
+        System.out.println("files-a " + (filesA.isEmpty() ? "none" : String.join(",", filesA)));
+        System.out.println("files-b-keyed " + keyedB);
     }
 
     static void print(Table table) throws Exception {

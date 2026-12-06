@@ -60,7 +60,8 @@
   deletes, manifests and lists (M52 to M55), and now deletion vectors.
 - **The path from an existing table to an encrypted v3 one** (upgrade, then encryption) is checked end to end.
 - **Not covered:** a table whose `encryption.key-id` is set but which has no encrypted commit yet. Compaction treats
-  it as plain, as Java's files in it are; Java encrypts its next commit.
+  it as plain, as Java's files in it are; Java encrypts its next commit. Not a gap: what such a run writes, rows and
+  deleted positions, is already in the clear in Java's own files (the M58 exit review's N2).
 
 ## As built
 
@@ -75,3 +76,10 @@
     untouched, with the same rows and row ids. 203 checks pass in the clear (192 before), 206 with `ENCRYPTED=1` (195
     before).
 - **Slice 2:** none. The check found nothing in the server to fix (§4), so no release follows (§5).
+- **The exit review's fixes** (`docs/m58-exit-review.md`): no defect in the server, none important in the check.
+  - **M1:** every row read has a row id (the v3 append's list gives the v2-era manifests theirs), so the row-id
+    comparison is not between two sets of nulls.
+  - **M2, M3:** partition `a`'s file list and the key-encryption key are asked to be there, not only equal or single.
+  - **N1:** partition `b`'s merged file is asked to be keyed. **N2:** the note above says why the case not covered is
+    not a gap.
+  - **Kept:** N3, the table's compaction left on at 1 MB, which finds nothing more to do.

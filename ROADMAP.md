@@ -8532,3 +8532,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   encrypts it and appends; compaction here turns the delete into a keyed deletion vector, and Java reads the same rows
   and row ids through it. 203 checks in the clear, 206 with `ENCRYPTED=1`.
 - **The server:** unchanged; nothing found to fix, so no release (ADR-0181 §5).
+
+### 6 Dec 2026: M58 slice 3: the exit review's fixes (ADR-0181)
+
+- **The review** (`docs/m58-exit-review.md`): no server defect, nothing important; 3 minor and 3 nits.
+  - **Fixed:** the check asks that every row has a row id, that partition `a`'s file list and the KEK are there, and
+    that partition `b`'s merged file is keyed.
+- 204 checks in the clear, 207 with `ENCRYPTED=1`. No release: the server is unchanged.
