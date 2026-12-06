@@ -8551,3 +8551,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Still not done:** a replica with keys of its own (ADR-0180 L); 1.10's key-less deletion vectors, which no reader
   opens.
 - **Next:** the owner's choice of M59.
+
+### 6 Dec 2026: M59 proposed (ADR-0182)
+
+- **The owner:** "Go ahead and propose M59".
+- **Items:** A, restore drills on a timer (recommended); B, a second route for the alerts; C,
+  `ExistingObjectReplication`; D, a Glue Data Catalog; L, a replica with keys of its own.
+- **Waiting for:** the owner's choice.
