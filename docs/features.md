@@ -206,7 +206,8 @@ Tables API through the AWS CLI, boto3, Go, JavaScript, Java and .NET.
   the cluster's own (`peer-tls ca=` in the cluster file, `--peer-cert --peer-key`, `tools/cluster_ca.sh`). Either way
   the peer messages are signed with HMAC under the cluster secret.
 - SSE-C needs both ports over TLS. There are no rate limits, audit log or online backups.
-- Request bodies are limited to 64 MiB; larger objects go by multipart upload.
+- A PUT or a part takes up to 5 GiB, as on S3, streamed to its shard's leader (ADR-0186); other request bodies
+  up to 64 MiB.
 - Each shard takes one write at a time.
 - Buckets are not split across shards.
 

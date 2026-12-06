@@ -454,8 +454,9 @@ leader.
   certificate, naming the address clients use), and `--http2` to offer HTTP/2 by ALPN. The files are reloaded when
   they change (ADR-0186). SSE-C is taken when both the S3 port and the peer port are over TLS, else refused, since
   its keys would cross a plain link.
-- **Request bodies** are limited to 64 MiB on a cluster. Larger objects go by multipart upload, as every SDK does
-  past its threshold. Answers of any size are streamed.
+- **Request bodies:** a PUT or a part of up to 5 GiB, as on S3, streamed to its shard's leader and written there as
+  it arrives (ADR-0186): a node holds buffers, not bodies, and at most two pushed 64 MiB extents at a time. Other
+  request bodies (a browser's POST upload, a batch delete) are held, up to 64 MiB. Answers of any size are streamed.
 - **Not on a cluster:** rate limits, the audit log and online backups (`admin … backup` answers 501). Back a
   cluster up by replication to another bucket or server, and watch it with `cluster-status`.
 

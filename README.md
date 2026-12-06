@@ -304,7 +304,7 @@ Compared with AWS ([full comparison](docs/comparison.md)):
 - **Replication:** new objects only, with prefix filters only.
 
 **On a cluster:**
-- request bodies of at most 64 MiB (larger objects go by multipart upload);
+- a PUT of up to 5 GiB, and a part of up to 5 GiB, as on S3; other request bodies of at most 64 MiB;
 - SSE-C only with both the S3 port and the peer port over TLS (ADR-0186);
 - no rate limits, audit log or online backups.
 

@@ -927,29 +927,111 @@ async fn votersOfSlot(slot: borrow ShardSlot) -> Result<Vector<u32>, NodeFault> 
 /// Pushes every extent to node `peer`; whether it took them all.
 async fn pushAll(shared: borrow NodeShared, slot: borrow ShardSlot, peer: u32, shard: u32, ids: Slice<u64>) -> bool {
     let url = peerUrl(shared, peer, "/extent") ?? { return false; };
+    var dir = String.create();
+    {
+        var guard = match (await slot.store.get().lock()) {
+            Ok(g) => g,
+            Err(_) => { return false; }
+        };
+        if (dir.append(guard.data().extentDirectory()).isErr()) { return false; }
+    }
     for (k in 0..ids.length) {
-        let file = await extentBytesOf(slot, ids[k]) ?? { return false; };
-        var body = Vector<u8>.create();
-        let built = body.pushLE(shard).isOk() && body.pushLE(ids[k]).isOk() && body.extend(file.view()).isOk();
-        if (!built) { return false; }
-        let empty = RawMessage.empty();
         // An extent is up to 64 MiB, written and synced at the follower: more than a small request's 30 s on a busy
         // node (found by M40's smoke under a load average past 100).
-        match (await exchangeRawWithin(
-            shared,
-            url.view(),
-            borrow empty,
-            Some("/extent"),
-            body.view(),
-            EXTENT_PUSH_MS,
-        )) {
-            Ok(reply) => {
-                if (reply.status != 204) { return false; }
-            }
-            Err(_) => { return false; }
-        }
+        if (!(await postExtent(shared, url.view(), dir.view(), shard, ids[k]))) { return false; }
     }
     return true;
+}
+
+/// An extent's push: its shard and id, then its file, read from the file a piece at a time as the peer takes it, and
+/// signed over both: a node pushing streamed writes' extents, outside the gate and side by side, holds none of them
+/// whole (ADR-0186 §11).
+async fn postExtent(shared: borrow NodeShared, url: StringView, dir: StringView, shard: u32, id: u64) -> bool {
+    var prefix = Vector<u8>.create();
+    if (prefix.pushLE(shard).isErr() || prefix.pushLE(id).isErr()) { return false; }
+    let file = match (await Async.blocking(() => openExtentFile(dir, id))) {
+        Ok(f) => f,
+        Err(_) => { return false; }
+    };
+    let p = prefix.view();
+    let f = borrow file;
+    let (bodyHash, size) = match (await Async.blocking(() => hashAfterPrefix(p, f))) {
+        Ok(h) => h,
+        Err(_) => { return false; }
+    };
+    var request = match (ClientRequest.create(Method.Post, url)) {
+        Ok(r) => r,
+        Err(_) => { return false; }
+    };
+    if (!signRequestOfHash(
+        mut request,
+        borrow shared.file,
+        shared.secret.view(),
+        shared.id,
+        "POST",
+        "/extent",
+        bodyHash[..],
+        peerNow(shared),
+    )) {
+        return false;
+    }
+    let client = frontClientWithin(borrow shared.file, EXTENT_PUSH_MS) ?? { return false; };
+    var body = ExtentBody { prefix: prefix, file: file, size: size, at: 0 };
+    var response = match (await client.send(request, mut body)) {
+        Ok(r) => r,
+        Err(_) => { return false; }
+    };
+    let status = response.status();
+    var answer = Vector<u8>.create();
+    let _ = await response.readToEnd(mut answer, 65536);
+    let _ = await response.finish(borrow client);
+    await client.shutdown();
+    return status == 204;
+}
+
+/// A pushed extent's body: its prefix, then its file, read as the peer takes it.
+struct ExtentBody {
+    prefix: Vector<u8>;
+    file: DurableFile;
+    size: u64;
+    at: u64;
+}
+
+impl BodySource for ExtentBody {
+    @effects()
+    fn length(borrow this) -> u64? => Some(this.prefix.length as u64 + this.size);
+
+    async fn read(borrow mut this, into: SliceMut<u8>) -> Result<usize, NetError> {
+        let p = this.prefix.length as u64;
+        if (this.at >= p + this.size || into.length == 0) { return Ok(0); }
+        if (this.at < p) {
+            let from = this.prefix.view()[truncate<usize>(this.at)..this.prefix.length];
+            let n = if (into.length < from.length) into.length else from.length;
+            let dest = borrow mut into[0..n];
+            dest.copyFrom(from[0..n]);
+            this.at += n as u64;
+            return Ok(n);
+        }
+        let offset = this.at - p;
+        let f = borrow this.file;
+        let read = await Async.blocking(() => f.readAt(into, offset));
+        let n = match (read) {
+            Ok(n) => n,
+            Err(_) => { return Err(NetError.Closed); }
+        };
+        if (n == 0) { return Err(NetError.Closed); }
+        this.at += n as u64;
+        return Ok(n);
+    }
+
+    @effects()
+    fn rewind(borrow mut this) -> bool {
+        this.at = 0;
+        return true;
+    }
+
+    @effects(alloc)
+    fn copyTrailers(borrow this, into: borrow mut HeaderBlock) -> Result<void, AllocError> => Ok();
 }
 
 /// How long a follower has to take one pushed extent.
@@ -2297,7 +2379,9 @@ fn frontHandler() -> Result<Box<dyn Handler<FrontApp> + Send + Share>, RouteErro
 
 fn frontServer(app: FrontApp) -> Result<Server<FrontApp>, RouteError> {
     var limits = Limits.defaults();
-    limits.maxBodyBytes = FRONT_MAX_BODY as u64;
+    // A PUT's body is streamed, of up to 5 GiB (ADR-0186 §8); every other request's is held, and refused past
+    // FRONT_MAX_BODY as it is read (`readWholeBody`).
+    limits.maxBodyBytes = STREAM_MAX_BODY;
     var server = Server<FrontApp>.create(app, limits)?;
     server.router().get("/*path", frontHandler()?)?;
     server.router().put("/*path", frontHandler()?)?;

@@ -66,6 +66,10 @@ struct NodeShared {
     received: AtomicU64;
     /// Writes streamed (ADR-0186 §6): sent by this front to a leader, taken by this node as one, and sent that did not
     /// reach an answer (answered 503 SlowDown).
+    /// Two turns for a pushed extent's body, held whole while it is checked and installed (ADR-0186 §11): a node
+    /// takes at most two at a time, however many leaders push to it.
+    extentIntake: [AsyncMutex<u8>; 2];
+    extentTurn: AtomicU64;
     streamedSent: AtomicU64;
     streamedTaken: AtomicU64;
     streamedCut: AtomicU64;
@@ -373,6 +377,11 @@ fn openNode(
         stopEndsAt: AtomicU64.create(0),
         sent: AtomicU64.create(0),
         received: AtomicU64.create(0),
+        extentIntake: [
+            intakeTurn() ?? { return Err(textOf("out of memory")); },
+            intakeTurn() ?? { return Err(textOf("out of memory")); },
+        ],
+        extentTurn: AtomicU64.create(0),
         streamedSent: AtomicU64.create(0),
         streamedTaken: AtomicU64.create(0),
         streamedCut: AtomicU64.create(0),
@@ -1057,16 +1066,33 @@ impl Handler<NodeApp> for PeerHandler {
         let isPiece = request.method() == Method.Post && path == "/piece-fetch";
         // An access point's name claimed, let go or looked up in group 0, by another node's front (ADR-0078 §5).
         let isClaim = request.method() == Method.Post && path == CLAIM_PATH;
+        // Which node leads a shard, asked by a front that holds none of it before it streams a write (ADR-0186 §5).
+        let isLeaderAsk = request.method() == Method.Post && path == LEADER_ASK_PATH;
         // A write's body streamed from a front (ADR-0186 §6): its own checks, as its body is read.
         if (request.method() == Method.Post && path == STREAM_WRITE_PATH) {
             return await takeStreamedWrite(shared, request, exchange);
         }
         if (!isRaft && !isStatus && !isIam && !isS3 && !isExtent && !isFetch && !isActive && !isRecord && !isPiece &&
-            !isClaim) {
+            !isClaim && !isLeaderAsk) {
             return await exchange.send(Status.notFound(), "".bytes());
         }
-        // The body, whole: a batch is decoded only once its signature holds.
+        // A pushed extent waits its turn before its body is read (ADR-0186 §11).
+        let turn = truncate<usize>(shared.extentTurn.fetchAdd(1) % 2);
+        var intake = if (isExtent) Some(match (await shared.extentIntake[turn].lock()) {
+            Ok(g) => g,
+            Err(_) => { return Err(HandlerError.Internal); }
+        }) else null;
+        // The body, whole: a batch is decoded only once its signature holds. Its room taken at once when its length is
+        // known, so a 64 MiB extent does not grow to 128 MiB by doubling (ADR-0186 §11).
         var body = Vector<u8>.create();
+        match (exchange.remaining()) {
+            Some(n) => {
+                if (n <= NODE_MAX_BODY && body.reserve(truncate<usize>(n)).isErr()) {
+                    return Err(HandlerError.Internal);
+                }
+            }
+            null => {}
+        }
         var buf = Vector<u8>.create();
         if (buf.resize(65536, 0).isErr()) { return Err(HandlerError.Internal); }
         while (true) {
@@ -1130,6 +1156,10 @@ impl Handler<NodeApp> for PeerHandler {
                 Some(bytes) => await exchange.send(Status.ok(), bytes.view()),
                 null => await exchange.send(Status.notFound(), "".bytes()),
             };
+        }
+        if (isLeaderAsk) {
+            let leader = await leaderAnswer(shared, body.view());
+            return await exchange.send(Status.ok(), leader.view());
         }
         if (isClaim) {
             let answer = match (await changeClaim(shared, body.view())) {
@@ -1634,6 +1664,12 @@ async fn reloadNodeKeysIfChanged(r: borrow mut Rotation, shared: borrow NodeShar
         }
     }
 }
+
+/// One of a node's two turns for a pushed extent (ADR-0186 §11).
+fn intakeTurn() -> AsyncMutex<u8>? => match (AsyncMutex<u8>.create(0)) {
+    Ok(m) => Some(m),
+    Err(_) => null,
+};
 
 /// A TLS front's plain copy on loopback, for the node's own requests to it (ADR-0186 §1).
 struct InternalFront {
@@ -2458,7 +2494,9 @@ fn nodeCommand() -> i32 {
         Err(_) => { return 1; }
     };
     var limits = Limits.defaults();
-    limits.maxBodyBytes = NODE_MAX_BODY;
+    // A streamed write's body (ADR-0186 §8) as the largest; every other request's is held, and refused past
+    // NODE_MAX_BODY as it is read.
+    limits.maxBodyBytes = STREAM_MAX_BODY;
     let app = NodeApp { shared: arc.clone() };
     var server = match (Server<NodeApp>.create(app, limits)) {
         Ok(s) => s,
@@ -2479,6 +2517,9 @@ fn nodeCommand() -> i32 {
         Err(_) => false,
     } && match (peerHandler()) {
         Ok(h) => server.router().post(STREAM_WRITE_PATH, h).isOk(),
+        Err(_) => false,
+    } && match (peerHandler()) {
+        Ok(h) => server.router().post(LEADER_ASK_PATH, h).isOk(),
         Err(_) => false,
     } && match (peerHandler()) {
         Ok(h) => server.router().post("/extent", h).isOk(),

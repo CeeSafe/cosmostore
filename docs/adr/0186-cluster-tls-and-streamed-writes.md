@@ -92,6 +92,23 @@ said: "Tackle cluster TLS and its 64 MiB body limit".
    retries it). A write sent again with the same request id is done once. A forward that has started cannot be
    rerouted: its body has gone.
 
+**As built, slice 4:**
+- **The commit's length.** A streamed write's commit carries no body, but its client's signature may cover its
+  `content-length`. The leader sends that length in `x-cosmo-signed-length`, and the shard's S3 server puts it back in
+  place of the commit's own before it checks the signature: only for a commit, and only on a cluster, whose front drops
+  a client's `x-cosmo-` fields.
+- **The checks of a streamed PUT** (its signature, Content-MD5, checksums, aws-chunked, its size and admission) run in
+  its first step, as a PUT's do; its commit checks its conditions (If-Match, If-None-Match) under the gate. A prepared
+  write reserves its size, as a prepared copy does, and spares its extents from the sweep as it makes them.
+- **Access logs.** A first step that succeeds is not logged; its commit, which answers the client, is. (A prepared
+  copy's first step and its plan were logged before: they no longer are.)
+- **No leader known:** a front that holds the shard waits for one; one that does not asks the shard's nodes
+  (`/s3-leader`), each in turn, for up to FRONT_WAIT_MS.
+- **Memory (§11's check).** Outside the gate, writes side by side push their extents side by side, and each push held
+  its 64 MiB extent whole, twice over: a leader reached 842 MiB during a 1 GiB PUT. A push now sends its extent from
+  its file a piece at a time, hashed for its signature in a first pass, and a node takes at most two pushed extents
+  at a time (each is held whole while it is checked and installed). The nodes stay under 190 MiB in the smoke.
+
 ### Checks
 
 10. **TLS:**

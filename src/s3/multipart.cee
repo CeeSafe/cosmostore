@@ -207,6 +207,22 @@ async fn uploadPart(
 ) -> Result<void, S3Fail> {
     let number = partNumberOf(req)?;
     let id = uploadIdOf(req)?;
+    // A streamed part's second step (ADR-0186 §7): no body, what its first step received committed.
+    let phase = copyPhaseOf(app, req)?;
+    match (borrow phase) {
+        CopyPhase.Commit(token) => {
+            return await commitPreparedUpload(
+                app,
+                req,
+                exchange,
+                token.view(),
+                number,
+                id,
+                sseCustomerKeyOf(req, false)?,
+            );
+        }
+        _ => {}
+    }
     var spec = bodySpec(req, borrow auth)?;
     let start = await startPart(app, req.bucket.view(), req.key.view(), id, number, spec.size)?;
     // A part's checksum is in its upload's algorithm. A client may name another only for an upload that took the
@@ -245,7 +261,49 @@ async fn uploadPart(
         return Err(S3Fail.Code(S3Code.InvalidRequest));
     }
     let sealing = sealer.isSome();
-    let body = await receiveBody(app, auth, mut spec, start.writer, exchange, start.algorithm, sealer)?;
+    // A streamed part's first step (ADR-0186 §7), as a streamed PUT's.
+    let prepare = isPrepare(borrow phase);
+    var spared = Vector<u64>.create();
+    let partSize = spec.size;
+    if (prepare) { await reserveCopy(app, partSize)?; }
+    let received = await receiveBody(
+        app,
+        auth,
+        mut spec,
+        start.writer,
+        exchange,
+        start.algorithm,
+        sealer,
+        prepare,
+        mut spared,
+    );
+    let body = match (received) {
+        Ok(b) => b,
+        Err(e) => {
+            if (prepare) { let _ = await unspareCopyExtents(app, spared.view(), partSize); }
+            return Err(e);
+        }
+    };
+    if (prepare) {
+        await spareRest(app, borrow body.finished, mut spared)?;
+        var envelope = Vector<u8>.create();
+        envelope.extend(start.envelope.view())?;
+        return await keepPreparedWrite(
+            app,
+            req,
+            exchange,
+            number,
+            id,
+            String.create(),
+            Vector<u8>.create(),
+            Vector<u8>.create(),
+            body,
+            envelope,
+            sealing,
+            spared,
+            partSize,
+        );
+    }
     if (sealing) { sseAnswerOf(exchange, start.envelope.view(), customer)?; }
     let md5 = await commitPart(
         app,

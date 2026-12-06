@@ -8762,3 +8762,30 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     (6), the stop smoke (28); three chaos runs of 60 s (kills, pauses, partitions, with 300 KB and 1 MB writes),
     all linearizable.
 - **Next:** slice 4, the leader writing a streamed body as it comes, in copy's three steps, and the 5 GiB limits.
+
+### 7 Dec 2026: M59 slice 4, a streamed write written as it comes, and S3's 5 GiB (ADR-0186 §7 to §11)
+
+- **Done:**
+  - the leader takes a streamed PUT (an object or a part) in copy's three steps (ADR-0146): its shard's S3 server
+    prepares it as the body arrives (the client's signature, Content-MD5, checksums, aws-chunked, size and admission
+    all checked there, its extents spared from the sweep as they are made, its size reserved); then the stream's
+    trailer signature is checked; then its extents go to the shard's replicas outside the gate, and its commit
+    (conditions, If-Match and If-None-Match) goes through the gate. A bad signature releases what was prepared;
+  - a node that leads writes the client's body the same way, and a front with no leader known asks the shard's nodes
+    (`POST /s3-leader`) for up to FRONT_WAIT_MS, so no PUT or part is held whole any more;
+  - a cluster takes a PUT and a part of up to 5 GiB, as S3 does; other request bodies stay at 64 MiB;
+  - the commit carries the length the client signed (`x-cosmo-signed-length`), restored on a cluster's commit only;
+  - a first step that succeeds is not access-logged (a prepared copy's no longer is either); its commit is;
+  - memory (§11): pushes of 64 MiB extents, side by side outside the gate, each held its extent whole twice over (a
+    leader reached 842 MiB during a 1 GiB PUT). A push now reads its extent from its file a piece at a time, hashed
+    in a first pass for its signature; a node takes at most two pushed extents at a time, and reserves a body's room
+    once its length is known. Nodes stay under 190 MiB in the smoke, and under 182 MiB with three 600 MiB uploads
+    of 200 MiB parts side by side, four rounds.
+- **Checked:**
+  - `tools/cluster_write_smoke.sh`, 29 checks: as before, and a chunked PUT 411 MissingContentLength as on `serve`; a
+    trailing SHA-256 (aws-chunked) through each node; 70 MB through each node, read back; a 600 MiB multipart upload
+    in 200 MiB parts; a 1 GiB PUT read back whole (SHA-256), the nodes under 256 MiB meanwhile; the leader killed
+    during a 1 GiB PUT: it fails, the old object stays whole, and sent again it is done and reads back whole;
+  - `ceesafec test` (673), the cluster S3 smoke (266), the TLS smoke (40), the stream smoke (17), the cluster smoke
+    (6), the stop smoke (28), the S3 smoke; three chaos runs of 60 s, all linearizable.
+- **Next:** slice 5, M59's exit review, then v0.13.0.

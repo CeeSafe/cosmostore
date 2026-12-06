@@ -535,8 +535,9 @@ server's token).
 
 A cluster of nodes replicates each shard over Raft (ADR-0056 to ADR-0061) and serves S3 through any node. A large
 object's extents are on a majority of its shard's replicas before its write is answered; a replica that missed some
-(down, or behind a snapshot) fetches them within seconds. A request's body is at most 64 MiB: a PUT of up to 64 MiB,
-and any object by multipart upload. A GET's answer is streamed, whole or ranged, of any size (ADR-0140 §6).
+(down, or behind a snapshot) fetches them within seconds. A PUT or a part is of up to 5 GiB, as on S3: its body is
+streamed to the shard's leader, which writes it as it comes, pushes its extents and then commits it under the shard's
+gate (ADR-0186). Other request bodies are at most 64 MiB. A GET's answer is streamed, whole or ranged, of any size (ADR-0140 §6).
 A copy between buckets of two shards reads its source through the destination's node, as the client: the source's
 bucket's policy decides it, as for a GET. A copy is of up to 5 GiB, as on S3. Its data is read, written and sent
 to the shard's other replicas outside the shard's one-write-at-a-time gate, and only its commit is under it, so a
@@ -640,8 +641,9 @@ tests (ADR-0142 §2).
   `--kms-key-file`, and a bucket's default (ADR-0046, ADR-0055). There is no KMS service behind SSE-KMS: its keys
   are a file. An encryption context and `aws:kms:dsse` are refused with `NotImplemented`, never ignored. Keys, metadata, sizes and an
   SSE-S3 object's ETag (its plaintext's MD5) are not encrypted; for those, encrypt the volume too.
-- A cluster takes no request body past 64 MiB (a GET's answer is streamed, of any size, and a copy reads its source
-  from any shard, ADR-0144), has no TLS, rate limits, audit log or backups on its S3 port (notifications came with ADR-0078 and
+- A cluster takes a PUT or a part of up to 5 GiB, streamed (ADR-0186), and other request bodies of up to 64 MiB (a
+  GET's answer is streamed, of any size, and a copy reads its source from any shard, ADR-0144); it has no rate
+  limits, audit log or backups on its S3 port (notifications came with ADR-0078 and
   encryption keys with ADR-0092), and takes one write at a time per shard; membership is the cluster file's (item 6).
 - No call to force a credentials reload or an upkeep round (both come within a round), nor to change an option
   without a restart.

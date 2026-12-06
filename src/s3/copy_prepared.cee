@@ -23,6 +23,42 @@ const COPY_VERSION_FIELD: StringView = "x-cosmo-copy-version";
 /// The source's version a plan found, in hex: in its answer, then in the copy's request, which fails when its source
 /// is another version by then, rather than answer a version it did not copy.
 const COPY_SOURCE_VERSION_FIELD: StringView = "x-cosmo-copy-source-version";
+/// A streamed write's commit (ADR-0186 §7): the `content-length` its client sent, which its signature may cover,
+/// set by the leader's node since the commit itself has no body.
+const SIGNED_LENGTH_FIELD: StringView = "x-cosmo-signed-length";
+
+/// A commit's request with its client's length, as it was signed, in place of its own (0): only with the commit's
+/// field, so a request that is not a commit keeps the length it came with.
+fn signedLengthOfCommit(req: borrow mut S3Request) -> Result<void, AllocError> {
+    if (headerOf(req, COPY_COMMIT_FIELD).isNull()) { return Ok(); }
+    var signed: Vector<u8>? = null;
+    for (i in 0..req.headers.length) {
+        if (req.headers[i].name.view() == SIGNED_LENGTH_FIELD.bytes()) {
+            signed = Some(copyBytes(req.headers[i].value.view())?);
+        }
+    }
+    let length = signed ?? { return Ok(); };
+    if (length.length == 0) { return Ok(); }
+    for (i in 0..req.headers.length) {
+        if (req.headers[i].name.view() == "content-length".bytes()) {
+            req.headers[i].value.clear();
+            req.headers[i].value.extend(length.view())?;
+            return Ok();
+        }
+    }
+    req.headers.push(HeaderPair { name: copyBytes("content-length".bytes())?, value: length })?;
+    return Ok();
+}
+
+/// Whether the HTTP request carries a field named `name` (lowercase).
+fn requestHasField(request: borrow Request, name: StringView) -> bool {
+    let fields = request.headers();
+    for (i in 0..fields.count()) {
+        if (Ascii.equalsIgnoringCase(fields.nameBytes(i), name)) { return true; }
+    }
+    return false;
+}
+
 /// How long a prepared copy is kept (ADR-0146 §2).
 const PREPARED_COPY_MS: i64 = 900000;
 
@@ -103,6 +139,11 @@ struct PreparedCopy {
     /// The copy's checksum and its algorithm's extras.
     checksum: Vector<u8>;
     extras: Vector<u8>;
+    /// A streamed write's (ADR-0186 §7): the checksum its client named and its value, and the algorithm stored, for
+    /// its answer (`sendStored`). A copy's: None, empty, and its own.
+    checksumKind: ChecksumAlgorithm;
+    computed: Vector<u8>;
+    storedAlgorithm: ChecksumAlgorithm;
     finished: FinishedObject;
     /// The destination's envelope, when it is sealed.
     envelope: Vector<u8>;
@@ -381,6 +422,134 @@ async fn commitPreparedPart(
     if (p.sourceVersioned) { versionHeader(exchange, "x-amz-copy-source-version-id", p.sourceVersionId)?; }
     if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), null)?; }
     return await sendCopyResult(exchange, "CopyPartResult", borrow md5, false, p.extras.view());
+}
+
+/// A streamed PutObject's second step (ADR-0186 §7): committed as a whole PUT's is, its conditions checked now;
+/// ServiceUnavailable when it is not here, so the write is sent again.
+async fn commitPreparedPut(
+    app: borrow S3App,
+    req: borrow S3Request,
+    exchange: borrow mut Exchange,
+    token: Slice<u8>,
+    condition: PutIf,
+    etags: Slice<u8>,
+    customer: [u8; 32]?,
+) -> Result<void, S3Fail> {
+    let p = await takePrepared(app, req, token, 0)? ?? { return Err(S3Fail.Code(S3Code.ServiceUnavailable)); };
+    let outcome = await commitPut(
+        app,
+        req.bucket.view(),
+        req.key.view(),
+        p.contentType.view(),
+        p.metadata.view(),
+        p.extras.view(),
+        borrow p.finished,
+        condition,
+        etags,
+    )?;
+    writtenVersionHeader(exchange, borrow outcome)?;
+    if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), customer)?; }
+    let body = ReceivedBody {
+        finished: p.finished,
+        checksumKind: p.checksumKind,
+        computed: p.computed,
+        storedAlgorithm: p.storedAlgorithm,
+        stored: p.checksum,
+    };
+    return await sendStored(exchange, borrow outcome.md5, 0, inDirectoryBucket(req.bucket.view()), borrow body);
+}
+
+/// A streamed UploadPart's second step, as `commitPreparedPut`.
+async fn commitPreparedUpload(
+    app: borrow S3App,
+    req: borrow S3Request,
+    exchange: borrow mut Exchange,
+    token: Slice<u8>,
+    number: u32,
+    id: [u8; 16],
+    customer: [u8; 32]?,
+) -> Result<void, S3Fail> {
+    let p = await takePrepared(app, req, token, number)? ?? { return Err(S3Fail.Code(S3Code.ServiceUnavailable)); };
+    if (p.uploadId[..] != id[..]) { return Err(S3Fail.Code(S3Code.ServiceUnavailable)); }
+    let md5 = await commitPart(
+        app,
+        req.bucket.view(),
+        req.key.view(),
+        id,
+        number,
+        p.checksum.view(),
+        borrow p.finished,
+    )?;
+    if (p.sealing) { sseAnswerOf(exchange, p.envelope.view(), customer)?; }
+    let body = ReceivedBody {
+        finished: p.finished,
+        checksumKind: p.checksumKind,
+        computed: p.computed,
+        storedAlgorithm: p.storedAlgorithm,
+        stored: p.checksum,
+    };
+    return await sendStored(exchange, borrow md5, 0, false, borrow body);
+}
+
+/// A streamed write's first step kept (ADR-0186 §7): the body received, its extents spared, its size reserved; let go
+/// at its commit, or when it expires.
+async fn keepPreparedWrite(
+    app: borrow S3App,
+    req: borrow S3Request,
+    exchange: borrow mut Exchange,
+    part: u32,
+    uploadId: [u8; 16],
+    contentType: String,
+    metadata: Vector<u8>,
+    extras: Vector<u8>,
+    body: ReceivedBody,
+    envelope: Vector<u8>,
+    sealing: bool,
+    spared: Vector<u64>,
+    reserved: u64,
+) -> Result<void, S3Fail> {
+    let made = copyBytes(req.bucket.bytes());
+    let named = copyBytes(req.key.bytes());
+    let bucket = match (made) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = await unspareCopyExtents(app, spared.view(), reserved);
+            return Err(S3Fail.Code(S3Code.InternalError));
+        }
+    };
+    let key = match (named) {
+        Ok(k) => k,
+        Err(_) => {
+            let _ = await unspareCopyExtents(app, spared.view(), reserved);
+            return Err(S3Fail.Code(S3Code.InternalError));
+        }
+    };
+    return await keepPrepared(
+        app,
+        PreparedCopy {
+            token: Vector<u8>.create(),
+            bucket: bucket,
+            key: key,
+            part: part,
+            uploadId: uploadId,
+            contentType: contentType,
+            metadata: metadata,
+            checksum: body.stored,
+            extras: extras,
+            checksumKind: body.checksumKind,
+            computed: body.computed,
+            storedAlgorithm: body.storedAlgorithm,
+            finished: body.finished,
+            envelope: envelope,
+            sealing: sealing,
+            sourceVersioned: false,
+            sourceVersionId: [0u8; 16],
+            extents: spared,
+            madeMillis: 0,
+            reserved: reserved,
+        },
+        exchange,
+    );
 }
 
 /// A prepared copy's token, made now, and its extents' ids for its answer.

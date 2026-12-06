@@ -30,7 +30,7 @@ another error, never accepted and ignored. [features.md](features.md) has the de
 | ListObjects v1/v2, ListObjectVersions | ✅ | ✅ | |
 | Checksums: CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, MD5 | ✅ | ✅ | Full-object and composite multipart |
 | User metadata, object tags, GetObjectAttributes | ✅ | ✅ | |
-| Max object size | 5 GiB per PUT; 5 TiB by multipart (10,000 parts) | ✅ | The same limits. On a cluster a part is at most 64 MiB, so an object there is up to 625 GiB. |
+| Max object size | 5 GiB per PUT; 5 TiB by multipart (10,000 parts) | ✅ | The same limits, on a cluster too: its PUTs and parts are streamed to their shard's leader (ADR-0186). |
 | Append writes (`x-amz-write-offset-bytes`) | ✅ (Express) | ❌ | |
 | S3 Select, Object Lambda | ✅ | ❌ | |
 | BitTorrent (`?torrent`) | Legacy | ❌ | |
