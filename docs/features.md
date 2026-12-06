@@ -202,9 +202,10 @@ Tables API through the AWS CLI, boto3, Go, JavaScript, Java and .NET.
 | **Graceful** | SIGTERM drains requests for 20 s while Raft goes on. A new leader is elected in 3–6 s. |
 
 **Limits:**
-- The S3 port takes TLS (`node --tls-cert --tls-key`, and `--http2`; ADR-0186). The peer port is plain HTTP; its
-  messages are signed with HMAC under the cluster secret.
-- There is no SSE-C, rate limits, audit log or online backups.
+- The S3 port takes TLS (`node --tls-cert --tls-key`, and `--http2`; ADR-0186), and the peer port too, with a CA of
+  the cluster's own (`peer-tls ca=` in the cluster file, `--peer-cert --peer-key`, `tools/cluster_ca.sh`). Either way
+  the peer messages are signed with HMAC under the cluster secret.
+- SSE-C needs both ports over TLS. There are no rate limits, audit log or online backups.
 - Request bodies are limited to 64 MiB; larger objects go by multipart upload.
 - Each shard takes one write at a time.
 - Buckets are not split across shards.

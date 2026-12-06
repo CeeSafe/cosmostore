@@ -40,6 +40,7 @@ recommended"), asked for by the owner ("Yes. Go ahead", after item 2); built (sl
    placement from the same file; a node holds a replica of each shard placed on it, in `<data>/shard-<2 hex>/`
    (ADR-0058's replica directory).
 3. **The peer port** is the node's `peer=` address, plain HTTP/1.1 for now: a private network, every request signed.
+   (ADR-0186 §2 adds TLS: `peer-tls ca=<pem>`.)
    TLS on it, with the cluster's own certificate authority, is a slice of its own; the signature does not depend on
    it.
 4. **Signed requests:** headers `x-cosmo-cluster` (the digest), `x-cosmo-node` (the sender), `x-cosmo-time` (Unix

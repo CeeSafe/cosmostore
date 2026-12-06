@@ -87,11 +87,11 @@ another error, never accepted and ignored. [features.md](features.md) has the de
 | SSE-KMS | ✅ | ◐ | Keys come from a local key file, not a KMS service. Encryption context supported. |
 | DSSE-KMS | ✅ | ❌ | |
 | S3 Bucket Keys | ✅ | ❌ | |
-| SSE-C | ✅ | ✅ | Over TLS only, so not on a cluster's S3 port |
+| SSE-C | ✅ | ✅ | Over TLS only: on a cluster, with both its S3 and peer ports over TLS |
 | Default bucket encryption | ✅ | ✅ | |
 | Master key rotation | ✅ (KMS) | ✅ | SSE-S3 keys are re-wrapped in the background, with no data rewritten |
 | KMS Encrypt/Decrypt API | ✅ | ◐ | Only those two calls, for Iceberg's KMS-wrapped table keys |
-| TLS | ✅ | ◐ | TLS 1.2/1.3 on `serve` and on a cluster's S3 port. A cluster's peer port is plain, its messages signed. |
+| TLS | ✅ | ✅ | TLS 1.2/1.3 on `serve`, and on a cluster's S3 and peer ports (the peer port with a CA of the cluster's own). |
 
 ## Events and replication
 

@@ -328,7 +328,7 @@ fn openNode(
         let n = borrow file.nodes[i];
         if (n.id == id) { continue; }
         var url = String.create();
-        let ok = url.append("http://").isOk() && appendPeerAddress(
+        let ok = url.append(peerScheme(borrow file)).isOk() && appendPeerAddress(
             mut url,
             n.peer,
         ).isOk() && url.append("/raft").isOk();
@@ -823,7 +823,7 @@ async fn sendForever(shared: borrow NodeShared, at: usize) -> Result<void, NodeF
     var options = ClientOptions.defaults();
     options.totalMs = 30000;
     options.retry = RetryPolicy.never();
-    let client = match (Client.create(options, null)) {
+    let client = match (Client.create(options, peerConnector(borrow shared.file))) {
         Ok(c) => c,
         Err(_) => { return Err(NodeFault.OutOfMemory); }
     };
@@ -1285,7 +1285,7 @@ fn keyTag(secret: Slice<u8>, key: borrow MasterKey) -> u64 {
 async fn everyStatus(shared: borrow NodeShared) -> Vector<Vector<u8>>? {
     var all = Vector<Vector<u8>>.create();
     for (i in 0..shared.file.nodes.length) {
-        var url = textOf("http://");
+        var url = textOf(peerScheme(borrow shared.file));
         if (appendPeerAddress(mut url, shared.file.nodes[i].peer).isErr() || url.append("/cluster/status").isErr()) {
             return null;
         }
@@ -1328,7 +1328,7 @@ async fn nodeIamSnapshot(shared: borrow NodeShared) -> IamSnapshot? {
     }
     for (i in 0..shared.file.nodes.length) {
         if (shared.file.nodes[i].id == shared.id) { continue; }
-        var url = textOf("http://");
+        var url = textOf(peerScheme(borrow shared.file));
         if (appendPeerAddress(mut url, shared.file.nodes[i].peer).isErr() || url.append("/cluster/iam").isErr()) {
             return null;
         }
@@ -1623,14 +1623,14 @@ struct InternalFront {
     listener: Listener;
 }
 
-/// The front's TLS (ADR-0186 §1): its acceptor, and the files it reloads from.
-struct FrontTls {
+/// A port's TLS, the front's (ADR-0186 §1) or the peer port's (§2): its acceptor, and the files it reloads from.
+struct PortTls {
     acceptor: TlsAcceptor;
     watch: CertWatch;
 }
 
-/// The front's certificate, reloaded whenever its files change (ADR-0019), every two seconds, until cancelled.
-async fn frontCertificateForever(acceptor: borrow TlsAcceptor, watch: borrow mut CertWatch) -> Result<void, NodeFault> {
+/// A port's certificate, reloaded whenever its files change (ADR-0019), every two seconds, until cancelled.
+async fn certificateForever(acceptor: borrow TlsAcceptor, watch: borrow mut CertWatch) -> Result<void, NodeFault> {
     let config = acceptor.configuration();
     while (true) {
         match (await Timer.sleep(2000)) {
@@ -1650,8 +1650,9 @@ async fn runNode(
     front: Server<FrontApp>?,
     frontAddress: SocketAddress,
     rotation: Rotation?,
-    frontTls: FrontTls?,
+    frontTls: PortTls?,
     loopbackFront: InternalFront?,
+    peerTls: PortTls?,
     signals: borrow ProcessSignals,
 ) -> Result<void, NodeFault> {
     let frontListener = match (front) {
@@ -1676,11 +1677,13 @@ async fn runNode(
     let _ = appendDecimal(mut number, node.id as u64);
     let _ = line.append(StringView.fromUtf8(number.view()) ?? "");
     let _ = line.append(
-        if (frontListener.isNull()) " of the cluster, its peer port open\n"
-            else if (frontTls.isSome()) " of the cluster, its peer and S3 ports open, S3 over TLS\n"
-            else " of the cluster, its peer and S3 ports open\n",
+        if (frontListener.isNull()) " of the cluster, its peer port open"
+            else if (frontTls.isSome()) " of the cluster, its peer and S3 ports open, S3 over TLS"
+            else " of the cluster, its peer and S3 ports open",
     );
+    let _ = line.append(if (peerTls.isSome()) ", the peer port over TLS\n" else "\n");
     var tls = frontTls;
+    var peerPort = peerTls;
     let _ = await AsyncConsole.write(line.view());
     let peers = node.peers.length;
     var servers = internals;
@@ -1698,12 +1701,27 @@ async fn runNode(
         Err(_) => { return Err(NodeFault.OutOfMemory); }
     };
     let scoped = await Async.scope(NodeFault.OutOfMemory, (s) => {
-        s.spawn(async move () => {
-            match (await server.run(listener, borrow plain, ConnectionLimits.defaults(), drain)) {
-                Ok(_) => { return Err(NodeFault.Net); }
-                Err(_) => { return Err(NodeFault.Net); }
+        match (borrow mut peerPort) {
+            Some(t) => {
+                let acceptor = borrow t.acceptor;
+                s.spawn(async move () => {
+                    match (await server.run(listener, acceptor, ConnectionLimits.defaults(), drain)) {
+                        Ok(_) => { return Err(NodeFault.Net); }
+                        Err(_) => { return Err(NodeFault.Net); }
+                    }
+                });
+                let watch = borrow mut t.watch;
+                s.spawn(async move () => await certificateForever(acceptor, watch));
             }
-        });
+            null => {
+                s.spawn(async move () => {
+                    match (await server.run(listener, borrow plain, ConnectionLimits.defaults(), drain)) {
+                        Ok(_) => { return Err(NodeFault.Net); }
+                        Err(_) => { return Err(NodeFault.Net); }
+                    }
+                });
+            }
+        }
         // The shards' S3 servers, and the front.
         while (true) {
             let inner = servers.pop() ?? { break; };
@@ -1733,7 +1751,7 @@ async fn runNode(
                                     return serverEnded(ran.isOk(), borrow d, borrow told);
                                 });
                                 let watch = borrow mut t.watch;
-                                s.spawn(async move () => await frontCertificateForever(acceptor, watch));
+                                s.spawn(async move () => await certificateForever(acceptor, watch));
                             }
                             null => {
                                 s.spawn(async move () => {
@@ -1963,7 +1981,7 @@ fn nodeCommand() -> i32 {
         Console.writeErrorLine("--tls-cert serves the node's S3 port: it needs --listen and --credentials");
         return 2;
     }
-    var frontTls: FrontTls? = null;
+    var frontTls: PortTls? = null;
     match (borrow args.tlsCert) {
         Some(cert) => {
             let key = match (borrow args.tlsKey) {
@@ -1984,7 +2002,46 @@ fn nodeCommand() -> i32 {
                     return 1;
                 }
             };
-            frontTls = Some(FrontTls { acceptor: acceptor, watch: certWatch(cert.view(), key, null) });
+            frontTls = Some(PortTls { acceptor: acceptor, watch: certWatch(cert.view(), key, null) });
+        }
+        null => {}
+    }
+    // The peer port over TLS (ADR-0186 §2): with `peer-tls` in the cluster file, and only then, its certificate.
+    if (args.peerCert.isSome() != args.peerKey.isSome()) {
+        Console.writeErrorLine("--peer-cert and --peer-key go together");
+        return 2;
+    }
+    if (loaded.file.peerTls.isSome() && args.peerCert.isNull()) {
+        Console.writeErrorLine("the cluster file says peer-tls: give the node --peer-cert and --peer-key");
+        return 2;
+    }
+    if (loaded.file.peerTls.isNull() && args.peerCert.isSome()) {
+        Console.writeErrorLine("--peer-cert serves the peer port over TLS: the cluster file needs peer-tls ca=<pem>");
+        return 2;
+    }
+    var peerTls: PortTls? = null;
+    match (borrow args.peerCert) {
+        Some(cert) => {
+            let key = match (borrow args.peerKey) {
+                Some(k) => k.view(),
+                null => "",
+            };
+            let protocols = [Alpn.Http11];
+            let config = match (tlsConfigOffering(cert.view(), key, protocols[..])) {
+                Ok(c) => c,
+                Err(message) => {
+                    Console.writeErrorLine(message.view());
+                    return 2;
+                }
+            };
+            let acceptor = match (TlsAcceptor.create(config)) {
+                Ok(a) => a,
+                Err(_) => {
+                    Console.writeErrorLine("TLS: the acceptor could not be made");
+                    return 1;
+                }
+            };
+            peerTls = Some(PortTls { acceptor: acceptor, watch: certWatch(cert.view(), key, null) });
         }
         null => {}
     }
@@ -2064,6 +2121,7 @@ fn nodeCommand() -> i32 {
         tablesCompactions: args.tablesCompactions ?? 2,
         restoreHourMs: (args.restoreHourSeconds ?? 3600) * 1000,
         zoneId: Vector<u8>.create(),
+        secure: frontTls.isSome() && peerTls.isSome(),
     };
     // The node's own front, which its shards' servers ask for a copy's source on another shard (ADR-0144 §3) and its
     // deliveries use: the front itself when it is plain; over TLS, a plain copy of it on loopback (ADR-0186 §1), since
@@ -2458,6 +2516,7 @@ fn nodeCommand() -> i32 {
             rotation,
             frontTls,
             loopbackFront,
+            peerTls,
             borrow signals,
         ),
     )) {
@@ -2543,6 +2602,9 @@ struct ClusterArguments {
     tlsKey: String?;
     /// `--http2`: the front offers h2 by ALPN (ADR-0183); needs TLS.
     http2: bool;
+    /// The peer port's certificate chain and key, signed by the cluster file's `peer-tls` CA (ADR-0186 §2).
+    peerCert: String?;
+    peerKey: String?;
 }
 
 fn clusterArguments(from: usize) -> ClusterArguments? {
@@ -2579,6 +2641,8 @@ fn clusterArguments(from: usize) -> ClusterArguments? {
     var tlsCert: String? = null;
     var tlsKey: String? = null;
     var http2 = false;
+    var peerCert: String? = null;
+    var peerKey: String? = null;
     var at = from;
     while (true) {
         let option = Process.argument(at) ?? { break; };
@@ -2606,6 +2670,10 @@ fn clusterArguments(from: usize) -> ClusterArguments? {
             tlsCert = Some(textOf(value));
         } else if (option == "--tls-key") {
             tlsKey = Some(textOf(value));
+        } else if (option == "--peer-cert") {
+            peerCert = Some(textOf(value));
+        } else if (option == "--peer-key") {
+            peerKey = Some(textOf(value));
         } else if (option == "--credentials") {
             credentials = Some(textOf(value));
         } else if (option == "--users-file") {
@@ -2718,6 +2786,8 @@ fn clusterArguments(from: usize) -> ClusterArguments? {
                 tlsCert: tlsCert,
                 tlsKey: tlsKey,
                 http2: http2,
+                peerCert: peerCert,
+                peerKey: peerKey,
             }),
             null => null,
         },
@@ -2756,7 +2826,64 @@ fn loadCluster(path: StringView) -> Result<LoadedCluster, String> {
     var secret = Vector<u8>.create();
     let decoded = decodeBase64(trimmed.view(), mut secret).isOk() && secret.length == 32;
     if (!decoded) { return Err(textOf("cosmostore: the cluster's secret file is not base64 of 32 bytes")); }
-    return Ok(LoadedCluster { file: file, secret: secret });
+    var tlsFile = file;
+    match (borrow tlsFile.peerTlsCa) {
+        Some(ca) => { tlsFile.peerTls = Some(peerTlsOf(ca.view())?); }
+        null => {}
+    }
+    return Ok(LoadedCluster { file: tlsFile, secret: secret });
+}
+
+/// The connector of `peer-tls ca=<path>` (ADR-0186 §2): a TLS client trusting that CA alone, offering http/1.1, that
+/// checks each peer's certificate names the address it dials (an IP address in its subjectAltName).
+fn peerTlsOf(caPath: StringView) -> Result<Arc<TlsConnector>, String> {
+    let pem = readSmallFile(caPath, "the peer CA (peer-tls ca=)")?;
+    var config = match (TlsConfig.client()) {
+        Ok(c) => c,
+        Err(_) => { return Err(textOf("cosmostore: TLS: the peer client could not be made")); }
+    };
+    if (config.trustPem(pem.view()).isErr()) {
+        return Err(textOf("cosmostore: the peer CA (peer-tls ca=) is not a PEM certificate"));
+    }
+    let protocols = [Alpn.Http11];
+    if (config.setAlpn(protocols[..]).isErr()) { return Err(textOf("cosmostore: TLS: ALPN could not be set")); }
+    let connector = match (TlsConnector.create(config)) {
+        Ok(c) => c,
+        Err(_) => { return Err(textOf("cosmostore: TLS: the peer client could not be made")); }
+    };
+    return match (Arc<TlsConnector>.create(connector)) {
+        Ok(a) => Ok(a),
+        Err(_) => Err(textOf("out of memory")),
+    };
+}
+
+/// `https://` with `peer-tls`, else `http://`: how a peer's URL begins (ADR-0186 §2).
+fn peerScheme(file: borrow ClusterFile) -> StringView => if (file.peerTls.isSome()) "https://" else "http://";
+
+/// A peer client's connector: the cluster's one TLS connector, shared (ADR-0186 §2).
+struct PeerConnector {
+    tls: Arc<TlsConnector>;
+}
+
+impl Connector for PeerConnector {
+    async fn connect(
+        borrow this,
+        stream: web_transport.PlainStream,
+        host: StringView,
+        deadline: Deadline,
+    ) -> Result<Box<dyn Transport + Send>, NetError> => await this.tls.get().connect(stream, host, deadline);
+}
+
+/// The connector a client of peers is made with: null without `peer-tls`, as before.
+fn peerConnector(file: borrow ClusterFile) -> Box<dyn Connector + Send + Share>? {
+    let tls = borrow file.peerTls ?? { return null; };
+    return match (Box.create(PeerConnector { tls: tls.clone() })) {
+        Ok(b) => {
+            let boxed: Box<dyn Connector + Send + Share> = b;
+            Some(boxed)
+        }
+        Err(_) => null,
+    };
 }
 
 /// `cosmostore cluster-status --cluster-file <path> --node <id>`: asks the node, signed as the operator.
@@ -2776,7 +2903,7 @@ fn clusterStatusCommand() -> i32 {
             return 1;
         }
     };
-    var url = textOf("http://");
+    var url = textOf(peerScheme(borrow loaded.file));
     if (appendPeerAddress(mut url, peer).isErr() || url.append("/cluster/status").isErr()) { return 1; }
     var answer = Vector<u8>.create();
     let status = match (Async.run(askStatus(borrow loaded, url.view(), mut answer))) {
@@ -2802,7 +2929,7 @@ async fn compareNodeFiles(loaded: borrow LoadedCluster) -> Result<Vector<u8>, Al
     var nodes = Vector<NodeDigests>.create();
     for (i in 0..loaded.file.nodes.length) {
         let n = borrow loaded.file.nodes[i];
-        var url = textOf("http://");
+        var url = textOf(peerScheme(borrow loaded.file));
         appendPeerAddress(mut url, n.peer)?;
         url.append("/cluster/status")?;
         var answer = Vector<u8>.create();
@@ -2829,7 +2956,7 @@ async fn checkNotAVoter(loaded: borrow LoadedCluster, id: u32) -> Result<String?
         let n = borrow loaded.file.nodes[i];
         if (n.id == id) { continue; }
         others += 1;
-        var url = textOf("http://");
+        var url = textOf(peerScheme(borrow loaded.file));
         if (appendPeerAddress(mut url, n.peer).isErr() || url.append("/cluster/status").isErr()) {
             return Err(NodeFault.OutOfMemory);
         }
@@ -2886,7 +3013,7 @@ async fn askPathWith(
     var options = ClientOptions.defaults();
     options.totalMs = 10000;
     options.retry = RetryPolicy.never();
-    let client = match (Client.create(options, null)) {
+    let client = match (Client.create(options, peerConnector(file))) {
         Ok(c) => c,
         Err(_) => { return Err(NodeFault.OutOfMemory); }
     };

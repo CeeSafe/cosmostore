@@ -582,9 +582,12 @@ tests (ADR-0142 §2).
     (busy neighbours, a small VM); report it with the time, as M44 fixed one such cause (ADR-0153 slice 5).
   - `E`, `F`: the shard's own work (a large batch, a checkpoint or compaction): its disk is slow.
   - `A`, `B`: another request held the shard's locks.
-- **The peer port is plain HTTP** for now: every request is signed (HMAC-SHA256 under the secret, with a time and a
-  nonce), so a node takes only messages its peers sent, but the traffic itself can be read. Run the peer ports on a
-  private network until their TLS comes.
+- **The peer port** is plain HTTP unless the cluster file says `peer-tls ca=<pem>` (ADR-0186 §2). Every request is
+  signed (HMAC-SHA256 under the secret, with a time and a nonce), so a node takes only messages its peers sent; without
+  TLS the traffic itself can be read, so run plain peer ports on a private network. With TLS, a peer whose certificate
+  is not the cluster CA's, or does not name its `peer=` address, is not reached: the shards it holds show it as
+  unreachable in `cluster-status`. Check its certificate with `openssl s_client -connect <peer> -CAfile ca.pem
+  -verify_ip <address>`. Renew one with `tools/cluster_ca.sh <dir> <cluster-file> <id>`; the node reloads it.
 - **Clocks** must be within a minute of each other: a request more than 60 s off is refused.
 - **Scrub** (ADR-0063): every node checks its replicas' data once an hour (`--scrub-seconds` to change it) and puts a
   damaged copy right from another replica; the status's last line is `# scrub <checked> <damaged> <repaired>

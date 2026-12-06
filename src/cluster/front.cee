@@ -178,6 +178,9 @@ struct NodeS3Setup {
     restoreHourMs: u64;
     /// `--zone-id`: the zone of the cluster's directory buckets, the same on every node (ADR-0080 §8).
     zoneId: Vector<u8>;
+    /// Both the front and the peer port over TLS (ADR-0186 §2): a customer's key (SSE-C) crosses no link in the
+    /// clear, so the shards' S3 servers take it.
+    secure: bool;
 }
 
 /// What a shard's S3 server needs that the node gives it: its store, the node's credentials, STS's keys and roles.
@@ -224,7 +227,7 @@ fn clusterS3App(
         // "Some", for good: another leader's writes reach this store without passing here (ADR-0060).
         policyBuckets: AtomicU64.create(1),
         denyBuckets: AtomicU64.create(1),
-        secure: false,
+        secure: sts.secure,
         notifyTargets: notifyListOf(sts)?,
         sseKeys: sharedOr(sts.sseSets.asBorrow(), sts.sseKeys.view())?,
         stsKeys: sharedOr(sts.stsSets.asBorrow(), sts.keys.view())?,
@@ -333,8 +336,6 @@ async fn frontPause(ms: u64) -> bool {
     return (await Timer.sleep(ms)).isOk();
 }
 
-fn frontClient() -> Client? => frontClientWithin(30000);
-
 /// How long the front waits for a copy's answer (ADR-0146 §3): a copy answers only when it is done, and one of S3's
 /// 5 GiB takes minutes. Only its commit is under its shard's gate.
 const FRONT_COPY_MS: u64 = 1800000;
@@ -348,13 +349,13 @@ fn answerWaitOf(raw: borrow RawMessage) -> u64 {
     return 30000;
 }
 
-fn frontClientWithin(totalMs: u64) -> Client? {
+fn frontClientWithin(file: borrow ClusterFile, totalMs: u64) -> Client? {
     var options = ClientOptions.defaults();
     options.totalMs = totalMs;
     // A copy's first byte is its answer, at its end (ADR-0144 §4).
     if (totalMs > options.firstByteMs) { options.firstByteMs = totalMs; }
     options.retry = RetryPolicy.never();
-    return match (Client.create(options, null)) {
+    return match (Client.create(options, peerConnector(file))) {
         Ok(c) => Some(c),
         Err(_) => null,
     };
@@ -362,12 +363,12 @@ fn frontClientWithin(totalMs: u64) -> Client? {
 
 /// A client for an answer streamed (ADR-0140 §6): `idleMs` to its first byte, the wait each read of its body has
 /// (ADR-0142 §2), and no deadline for the whole, which takes as long as its client reads.
-fn streamClient(idleMs: u64) -> Client? {
+fn streamClient(file: borrow ClusterFile, idleMs: u64) -> Client? {
     var options = ClientOptions.defaults();
     options.firstByteMs = idleMs;
     options.totalMs = 0;
     options.retry = RetryPolicy.never();
-    return match (Client.create(options, null)) {
+    return match (Client.create(options, peerConnector(file))) {
         Ok(c) => Some(c),
         Err(_) => null,
     };
@@ -419,7 +420,8 @@ async fn openRaw(
     streamed: bool,
     totalMs: u64,
 ) -> Result<ShardStream, NodeFault> {
-    let made = if (streamed) streamClient(shared.streamIdleMs) else frontClientWithin(totalMs);
+    let made = if (streamed) streamClient(borrow shared.file, shared.streamIdleMs)
+        else frontClientWithin(borrow shared.file, totalMs);
     let client = made ?? { return Err(NodeFault.OutOfMemory); };
     let method = match (signedPath) {
         Some(_) => Method.Post,
@@ -976,7 +978,7 @@ async fn extentBytesOf(slot: borrow ShardSlot, id: u64) -> Vector<u8>? {
 fn peerUrl(shared: borrow NodeShared, node: u32, path: StringView) -> String? {
     return match (shared.file.node(node)) {
         Some(n) => {
-            var url = textOf("http://");
+            var url = textOf(peerScheme(borrow shared.file));
             if (appendPeerAddress(mut url, n.peer).isErr() || url.append(path).isErr()) { null } else { Some(url) }
         }
         null => null,
@@ -1230,7 +1232,7 @@ async fn routeRequest(shared: borrow NodeShared, shard: u32, raw: borrow RawMess
         if (target != 0) {
             match (shared.file.node(target)) {
                 Some(n) => {
-                    var url = textOf("http://");
+                    var url = textOf(peerScheme(borrow shared.file));
                     if (appendPeerAddress(mut url, n.peer).isErr() || url.append("/s3").isErr()) {
                         return Err(NodeFault.OutOfMemory);
                     }
@@ -2159,7 +2161,7 @@ async fn routeStreamed(
         if (target != 0) {
             match (shared.file.node(target)) {
                 Some(n) => {
-                    var url = textOf("http://");
+                    var url = textOf(peerScheme(borrow shared.file));
                     if (appendPeerAddress(mut url, n.peer).isErr() || url.append("/s3").isErr()) {
                         return Err(HandlerError.Internal);
                     }

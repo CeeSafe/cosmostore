@@ -304,9 +304,9 @@ Compared with AWS ([full comparison](docs/comparison.md)):
 - **Replication:** new objects only, with prefix filters only.
 
 **On a cluster:**
-- no TLS on the peer port (the S3 port takes `--tls-cert` and `--tls-key`, ADR-0186);
 - request bodies of at most 64 MiB (larger objects go by multipart upload);
-- no SSE-C, rate limits, audit log or online backups.
+- SSE-C only with both the S3 port and the peer port over TLS (ADR-0186);
+- no rate limits, audit log or online backups.
 
 **Platforms:** Linux and macOS. Windows is not supported.
 

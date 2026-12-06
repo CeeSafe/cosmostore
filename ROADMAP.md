@@ -8707,3 +8707,31 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     - an untrusting client, and plain HTTP, refused;
     - a certificate reloaded, and SIGTERM exiting 0;
   - `ceesafec test` (672), the cluster S3 smoke (266), the cluster smoke (6) and the stop smoke (28).
+
+### 6 Dec 2026: M59 slice 2, TLS on a cluster's peer port, and SSE-C (ADR-0186 §2, §4)
+
+- **Fixed after slice 1** (fc16d65): a node's shards read a copy's source on another shard through the node's own
+  front (ADR-0144 §3), and its deliveries to itself go there too, by `http://` to the front's address. With the front
+  over TLS every such copy failed (0 of 6 in the smoke). A TLS front now has a plain copy on loopback (127.0.0.1, an
+  ephemeral port) for the node's own requests, as the shards' S3 servers do.
+- **Done:**
+  - `peer-tls ca=<pem>` in the cluster file (so in its digest): every peer request (Raft batches, forwards, streamed
+    answers, status, IAM, claims, `cluster-status`, `cluster-join`/`leave`) dials `https://` with one TLS connector
+    that trusts that CA alone and checks the certificate names the `peer=` IP address it dialled;
+  - `node … --peer-cert <pem> --peer-key <pem>` serves the peer port over TLS (http/1.1), reloaded as the front's is;
+    refused without `peer-tls`, and `peer-tls` refused without them, before any shard opens; a CA that is not PEM
+    refused when the file is loaded;
+  - SSE-C taken on a cluster when both the front and the peer port are over TLS (the shards' S3 servers `secure`),
+    else refused as before;
+  - `tools/cluster_ca.sh <dir> <cluster-file> [id]`: the cluster's CA, and each node's certificate for its `peer=`
+    address (a renewal for one node);
+  - the start line says "the peer port over TLS"; docs (deployment, runbooks, features, comparison, README).
+- **Checked:**
+  - `tools/cluster_tls_smoke.sh`, now 40 checks: `tools/cluster_ca.sh`'s certificates; the refusals of bad peer
+    setups; all three nodes with both ports over TLS; the peer port's certificate verified for its IP address, a
+    client of the front's CA and plain HTTP refused there; SSE-C PUT and GET across nodes, and a GET without the key
+    refused; `cluster-status` over peer TLS; node 3 restarted with a certificate of the same CA naming 127.0.0.9,
+    refused by its peers;
+  - a parser test for `peer-tls` (its path, its digest, its refusals);
+  - `ceesafec test` (673), the cluster S3 smoke (266), the cluster smoke (6) and the stop smoke (28).
+- **Next:** slice 3, a write's body streamed from the front to its shard's leader (`/s3-stream`, ADR-0186 §5).
