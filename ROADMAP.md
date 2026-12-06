@@ -8436,3 +8436,18 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
     left; comments; key bytes reserved.
   - **Kept:** Java reading a deletion vector written here (no rewrite arises in the check's table).
 - Version 0.10.0.
+
+### 6 Dec 2026: M56 closed (ADR-0177 accepted)
+
+- **The owner:** "Yes, I accept ADR-0177 and close M56".
+- **Delivered:**
+  - **Iceberg 1.12's keyed deletion vectors read and applied** in merges, each Puffin file opened with its key and its
+    blob taken from the plaintext.
+  - **Delete rewrites in tables with wrapped keys** write deletion vectors keyed, as 1.12 does.
+  - **The check:** in CI, Java 1.12's engine deletes with a deletion vector, and Java reads the rows left after
+    compaction.
+- **Release:** `v0.10.0` (`ef8dffd`, `sha256:937c969f…`), tagged once CI is green. The boxes run 0.4.0; 0.5.0 to
+  0.10.0 go there only by the owner's choice, through the deployment repository.
+- **Still not done:** replication of encrypted tables; Java reading a deletion vector written here (no rewrite arises
+  in the check's table); 1.10's key-less deletion vectors, which no reader opens.
+- **Next:** the owner's choice of M57.

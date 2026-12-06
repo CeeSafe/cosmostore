@@ -1,7 +1,8 @@
 # ADR-0177: keyed deletion vectors (M56)
 
-**Status:** proposed, 5 Dec 2026; its defaults taken by the owner ("go with the defaults"). M56 is ADR-0176's item H
-(the owner: "H.").
+**Status:** accepted, 6 Dec 2026 (the owner: "Yes, I accept ADR-0177 and close M56"), as built below and after the
+M56 exit review (`docs/m56-exit-review.md`). Proposed on 5 Dec 2026; its defaults taken by the owner ("go with the
+defaults"). M56 is ADR-0176's item H (the owner: "H.").
 
 ## Context
 
