@@ -16,7 +16,7 @@ another error, never accepted and ignored. [features.md](features.md) has the de
 | **Durability** | Designed for 11 nines across three or more AZs | Every write synced before it is answered. On a cluster, a majority of replicas plus Reed-Solomon coding of cold data. Crash-tested by fault injection. |
 | **Small objects** | Every object costs a request and the minimums of its class | Objects ≤ 128 KiB stored inline in the journal with group commit: about 11k synced 4 KiB PUT/s on two cores |
 | **Accounts** | Many accounts, Organizations, cross-account access | One account with users, groups and roles |
-| **Implementation** | — | Memory-safe CeeSafe; no C of its own (OpenSSL 3 for TLS) |
+| **Implementation** | — | Memory-safe CeeSafe; no C of its own (OpenSSL 3.5 for TLS; ngtcp2 and nghttp3 for HTTP/3) |
 
 ## Core object API
 
@@ -137,7 +137,7 @@ another error, never accepted and ignored. [features.md](features.md) has the de
 | Backups | AWS Backup, versioning, replication | Online hard-link backups with `cosmostore restore`, off-box rsync, versioning and replication |
 | Integrity checks | Internal | `fsck`, and hourly scrub with repair on a cluster |
 | Upgrades | — | Rolling, forward-only, by pinned image digest |
-| Protocols | HTTP/1.1, HTTP/2 | HTTP/1.1 |
+| Protocols | HTTP/1.1 (S3's own endpoints) | HTTP/1.1 and HTTP/2: h2 over TLS with `serve --http2`, h2c by prior knowledge; HTTP/3 over QUIC with `serve --http3` |
 
 ## Choosing
 

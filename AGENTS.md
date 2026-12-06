@@ -123,9 +123,10 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
   limit (`ProcessLimits`, `IoError.TooManyOpenFiles`; ADR 0104, G32); 0.45.0 has `Aes256Gcm` for server-side
   encryption (ADR 0135, G33).
 - CosmoStore calls no C and has no `unsafe` (since CeeSafe 0.19). A CeeSafe limitation goes in `CEESAFE_GAPS.md`
-  (with evidence and a repro) for the CeeSafe repo, not around it with C or `unsafe`. The one C below it is
-  CeeSafe.Web's `web_tls` (OpenSSL 3 through its shim) for TLS, a dependency chosen in ADR-0016; building needs
-  OpenSSL 3 (Homebrew `openssl@3` on macOS).
+  (with evidence and a repro) for the CeeSafe repo, not around it with C or `unsafe`. The C below it is
+  CeeSafe.Web's `web_tls` (OpenSSL 3 through its shim) for TLS, a dependency chosen in ADR-0016, and, for HTTP/3
+  (ADR-0184), `web_quic` and `web_http3` over ngtcp2 and nghttp3, vendored by CeeSafeLibs; building needs OpenSSL 3.5
+  or later (Homebrew `openssl@3` on macOS). `deploy/linkmanifest.py` copies that C into a release.
 - CRC32C and MD5 are lib/std's; `src/storage/checksums/checksums.cee` pins the values the on-disk formats use.
 - The S3 layer (`src/s3/`, ADR-0008) uses CeeSafe.Web's packages, pinned by commit (ADR-0159). Async code must not
   block (N0295): store calls go through `Async.blocking`, and no `drop` may do I/O or take a lock.

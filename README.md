@@ -23,7 +23,8 @@ Testing:
 - So do 377 Ceph s3-tests, PyIceberg, Iceberg Java and Terraform.
 - Every write path is swept by a fault injector and a crash model.
 
-CosmoStore's own code is pure CeeSafe, with no C and no `unsafe`. The only C beneath it is OpenSSL 3, for TLS.
+CosmoStore's own code is pure CeeSafe, with no C and no `unsafe`. The C beneath it is OpenSSL 3.5 for TLS, and
+ngtcp2 and nghttp3 for HTTP/3.
 
 ## Documentation
 
@@ -52,7 +53,7 @@ docker run -d --init --name cosmostore -p 9000:9000 -v "$PWD/cosmo:/srv" \
   ghcr.io/ceesafe/cosmostore:0.11.0 serve /srv/data 0.0.0.0:9000 /srv/credentials
 ```
 
-From source (`ceesafec` 0.95.57 or later, a C compiler, OpenSSL 3):
+From source (`ceesafec` 0.95.57 or later, a C compiler, OpenSSL 3.5 or later):
 
 ```sh
 git clone https://github.com/CeeSafe/cosmostore.git && cd cosmostore
@@ -78,7 +79,7 @@ For a production setup with TLS, encryption, backups and alerts, see [docs/deplo
 ## How it works
 
 ```text
-            S3 / STS / IAM / S3 Tables / Iceberg REST  (CeeSafe.Web: async HTTP/1.1, TLS)
+            S3 / STS / IAM / S3 Tables / Iceberg REST  (CeeSafe.Web: async HTTP/1.1, HTTP/2 and HTTP/3, TLS)
                                    │
          auth (SigV4, policies) · routing · encryption · notifications outbox
                                    │
@@ -139,6 +140,8 @@ the optional `[domain]`, buckets are also addressed as `<bucket>.<domain>`.
 | Option | Default | Meaning |
 |---|---|---|
 | `--tls-cert <pem>` `--tls-key <pem>` | | TLS 1.2/1.3; both files reloaded when they change |
+| `--http2` | off | Offer HTTP/2 to TLS clients by ALPN (`h2`, then `http/1.1`); needs TLS. Cleartext HTTP/2 by prior knowledge (h2c) is always taken. |
+| `--http3` | off | Also serve HTTP/3 over QUIC on the same port (UDP), and name it in `alt-svc` on HTTP/1.1 and HTTP/2 answers; needs TLS and OpenSSL 3.5 or later |
 | `--users-file <file>` | | Users, their keys and identity policies; keys it does not name are refused |
 | `--sts-key-file <file>` | | Keys sealing STS session tokens (STS is off without it) |
 | `--roles-file <file>` | | Roles for AssumeRole (needs `--sts-key-file`) |
@@ -202,7 +205,7 @@ You need:
 - `ceesafec` 0.95.57 or later (`ceesafe.toml`; releases are built with exactly the compiler in
   `deploy/pins.env`);
 - git and a C compiler;
-- OpenSSL 3 (on macOS, Homebrew's `openssl@3`).
+- OpenSSL 3.5 or later (on macOS, Homebrew's `openssl@3`), which QUIC's TLS needs (ADR-0184).
 
 CeeSafe.Web is pinned by commit in `ceesafe.toml`, and `ceesafec` fetches it.
 
@@ -290,7 +293,6 @@ Compared with AWS ([full comparison](docs/comparison.md)):
 **Not supported:**
 - **Accounts and federation:** one account; no Organizations, SAML or web-identity federation.
 - **Signing:** no SigV2 or SigV4a.
-- **Protocol:** HTTP/1.1 only.
 - **Analytics and bulk services:** no S3 Select, Object Lambda, Batch Operations, Storage Lens, or the
   Intelligent-Tiering, analytics and metrics configurations.
 - **Encryption:** no DSSE-KMS and no bucket keys.

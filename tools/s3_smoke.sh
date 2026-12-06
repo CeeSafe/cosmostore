@@ -1197,7 +1197,7 @@ audit() { python3 -I -c 'import json,sys
 lines=[json.loads(l) for l in open("audit.log")]
 print(eval(sys.argv[1]))' "$1"; }
 sleep 1
-check "every line is a request" "$(audit 'all(set(l) >= {"time","id","remote","requester","method","path","query","result","micros"} for l in lines) and len(lines) > 400')" True
+check "every line is a request" "$(audit 'all(set(l) >= {"time","id","remote","requester","method","protocol","path","query","result","micros"} for l in lines) and len(lines) > 400')" True
 check "the key that signed" "$(audit 'len([l for l in lines if l["requester"] == "AKIASMOKETEST0000001" and l["method"] == "PUT" and l["path"] == "/smoke/a/small.txt" and l["result"] == "ok"]) > 0')" True
 check "the second key, while it was accepted" "$(audit 'len([l for l in lines if l["requester"] == "AKIASMOKETEST0000002" and l["result"] == "ok"])')" 3
 check "anonymous requests, refused and not" "$(audit 'sorted({l["result"] for l in lines if l["requester"] == "anonymous"} & {"ok", "AccessDenied"})')" "['AccessDenied', 'ok']"

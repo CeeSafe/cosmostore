@@ -6,6 +6,8 @@ import web_transport;
 import web_http;
 import web_server;
 import web_tls;
+import web_quic;
+import web_http3;
 
 /// Reads a small file (at most 1 MiB) whole, through `DurableFile` (all file I/O goes through it); `what` names it
 /// in the error.
@@ -791,14 +793,19 @@ fn s3Handler() -> Result<Box<dyn Handler<S3App> + Send + Share>, RouteError> {
     }
 }
 
-/// The server: every path and method goes to the one S3 handler, which reads the path itself (bucket, key).
-fn s3Server(app: S3App) -> Result<Server<S3App>, RouteError> {
+/// The limits of an S3 request, over HTTP/1.1, HTTP/2 and HTTP/3 alike.
+fn s3Limits() -> Limits {
     var limits = Limits.defaults();
     // A 5 GiB object, plus aws-chunked framing.
     limits.maxBodyBytes = 6442450944;
     // The write buffer stays CeeSafe.Web's 16 KiB: a body slice at least that large goes to the socket without a copy
     // (CeeSafe.Web ADR 0013 amendment 4), so a larger buffer no longer pays (ADR-0038).
-    var server = Server<S3App>.create(app, limits)?;
+    return limits;
+}
+
+/// The server: every path and method goes to the one S3 handler, which reads the path itself (bucket, key).
+fn s3Server(app: S3App) -> Result<Server<S3App>, RouteError> {
+    var server = Server<S3App>.create(app, s3Limits())?;
     server.router().get("/*path", s3Handler()?)?;
     server.router().put("/*path", s3Handler()?)?;
     server.router().post("/*path", s3Handler()?)?;
@@ -824,17 +831,31 @@ fn textOf(s: StringView) -> String {
     return t;
 }
 
-/// The TLS configuration from a PEM certificate chain (leaf first) and its key (ADR-0016). HTTP/1.1 only, as the S3
-/// layer serves.
-fn tlsConfig(certPath: StringView, keyPath: StringView) -> Result<TlsConfig, String> {
+/// The TLS configuration from a PEM certificate chain (leaf first) and its key (ADR-0016). ALPN offers `http/1.1`,
+/// and with `http2` (`serve --http2`, ADR-0183) `h2` first: CeeSafe.Web's `HttpService` then serves a connection that
+/// chose it over HTTP/2. A certificate reload keeps the list (it swaps the certificate in this configuration).
+fn tlsConfig(certPath: StringView, keyPath: StringView, http2: bool) -> Result<TlsConfig, String> {
+    // `Alpn.None` entries are skipped (web_tls), so one list serves both.
+    let protocols = [if (http2) Alpn.Http2 else Alpn.None, Alpn.Http11];
+    return tlsConfigOffering(certPath, keyPath, protocols[..]);
+}
+
+/// HTTP/3's TLS configuration (ADR-0184): the same certificate and key, offering `h3` alone. QUIC needs a context of its
+/// own (web_quic: a TCP listener's offers other protocols); a reload reloads both (`CertWatch.quic`).
+fn quicConfig(certPath: StringView, keyPath: StringView) -> Result<TlsConfig, String> {
+    let protocols = [Alpn.Http3];
+    return tlsConfigOffering(certPath, keyPath, protocols[..]);
+}
+
+/// A server's TLS configuration from a PEM certificate chain (leaf first) and its key, offering `protocols` by ALPN.
+fn tlsConfigOffering(certPath: StringView, keyPath: StringView, protocols: Slice<Alpn>) -> Result<TlsConfig, String> {
     let chain = readSmallFile(certPath, "TLS certificate")?;
     let key = readSmallFile(keyPath, "TLS key")?;
     var config = match (TlsConfig.server(chain.view(), key.view())) {
         Ok(c) => c,
         Err(_) => { return Err(textOf("the TLS certificate and key could not be used together")); }
     };
-    let protocols = [Alpn.Http11];
-    match (config.setAlpn(protocols[..])) {
+    match (config.setAlpn(protocols)) {
         Ok() => {}
         Err(_) => { return Err(textOf("TLS: ALPN could not be set")); }
     }
@@ -1127,6 +1148,21 @@ async fn serveTls(
     audit: borrow AuditWriter,
     signals: borrow ProcessSignals,
 ) -> Result<ServerReport, NetError> {
+    if (watch.quic.isSome()) {
+        return await serveTlsAndHttp3(
+            server,
+            address,
+            acceptor,
+            watch,
+            store,
+            gate,
+            everyMs,
+            targets,
+            rotation,
+            audit,
+            signals,
+        );
+    }
     let listener = listenOn(address)?;
     let drain = Drain.create()?;
     let stopper = drain.share();
@@ -1148,17 +1184,119 @@ async fn serveTls(
     return Ok(report);
 }
 
+/// TLS, with HTTP/3 beside it on the same port over UDP (`serve --http3`, ADR-0184): one application, the S3 handler,
+/// served by CeeSafe.Web's `HttpService` over TCP (HTTP/1.1, and HTTP/2 with `--http2`) and by `Http3Server` over QUIC.
+/// One drain stops both: on SIGTERM each HTTP/3 connection is sent GOAWAY and finishes what it has, as TCP's requests
+/// do, and the race ends when TCP's run has drained.
+async fn serveTlsAndHttp3(
+    server: Server<S3App>,
+    address: SocketAddress,
+    acceptor: borrow TlsAcceptor,
+    watch: borrow mut CertWatch,
+    store: borrow Arc<AsyncMutex<ObjectStore>>,
+    gate: borrow Arc<Backups>,
+    everyMs: u64,
+    targets: borrow Arc<Reloaded<NotifyTarget>>,
+    rotation: borrow mut Rotation,
+    audit: borrow AuditWriter,
+    signals: borrow ProcessSignals,
+) -> Result<ServerReport, NetError> {
+    // QUIC's context takes its own reference to the configuration's SSL_CTX, which `watch` keeps to reload it.
+    let quic = match (borrow watch.quic) {
+        Some(config) => match (QuicTls.of(config)) {
+            Ok(q) => q,
+            Err(_) => { return Err(NetError.OutOfMemory); }
+        },
+        null => { return Err(NetError.Closed); }
+    };
+    let tls = match (Arc<QuicTls>.create(quic)) {
+        Ok(t) => t,
+        Err(_) => { return Err(NetError.OutOfMemory); }
+    };
+    let listener = listenOn(address)?;
+    let socket = match (AsyncUdpSocket.bind(address, UdpOptions.defaults())) {
+        Ok(s) => s,
+        Err(e) => { return Err(NetErrors.fromIo(e)); }
+    };
+    let drain = Drain.create()?;
+    let stopper = drain.share();
+    let quicDrain = drain.share();
+    await notice(address, true);
+    let _ = await AsyncConsole.writeError("cosmostore: and HTTP/3 over UDP on the same port\n");
+    let app = applicationOf(server)?;
+    let service = HttpService.of(app.clone(), s3Limits());
+    let config = acceptor.configuration();
+    let raced = await Async.race(
+        async move () => await ConnectionServer.run(listener, acceptor, service, stopLimits(), drain),
+        async () => {
+            let rest = await Async.race(
+                async () => await serveHttp3(borrow socket, address, tls.clone(), app.clone(), borrow quicDrain),
+                async () => {
+                    let upkeep = await Async.race(
+                        async () =>
+                            await maintainReloadAndDeliver(
+                                store,
+                                gate,
+                                everyMs,
+                                config,
+                                watch,
+                                targets,
+                                rotation,
+                                audit,
+                            ),
+                        async () => await stopOnSignal(signals, borrow stopper),
+                    );
+                    return Ok(upkeep?.value);
+                },
+            );
+            return Ok(rest?.value);
+        },
+    );
+    let report = raced?.value;
+    if (stopper.isDraining()) { await finishStop(store, borrow report, audit, signals); }
+    return Ok(report);
+}
+
+/// HTTP/3 until cancelled (ADR-0184). If QUIC fails, that is logged and TCP's protocols go on: the race is TCP's to end.
+async fn serveHttp3(
+    socket: borrow AsyncUdpSocket,
+    local: SocketAddress,
+    tls: Arc<QuicTls>,
+    app: Arc<Box<dyn Application + Send + Share>>,
+    drain: borrow Drain,
+) -> Result<ServerReport, NetError> {
+    match (await Http3Server.serve(socket, local, tls, app, s3Limits(), drain, Http3Options.defaults())) {
+        Ok() => {}
+        Err(_) => {
+            if (!drain.isDraining()) {
+                let _ = await AsyncConsole.writeError(
+                    "cosmostore: HTTP/3 stopped (QUIC failed); HTTP/1.1 and HTTP/2 go on\n",
+                );
+            }
+        }
+    }
+    loop {
+        match (await Timer.sleep(3600000)) {
+            Ok() => {}
+            Err(e) => { return Err(NetErrors.fromAsync(e)); }
+        }
+    }
+}
+
 /// The certificate and key files of a TLS server, and when each was last seen modified.
 struct CertWatch {
     certPath: String;
     keyPath: String;
     certMillis: i64;
     keyMillis: i64;
+    /// HTTP/3's configuration (`serve --http3`, ADR-0184), reloaded with the TCP listener's from the same files.
+    quic: TlsConfig?;
 }
 
-fn certWatch(certPath: StringView, keyPath: StringView) -> CertWatch => CertWatch {
+fn certWatch(certPath: StringView, keyPath: StringView, quic: TlsConfig?) -> CertWatch => CertWatch {
     certPath: textOf(certPath),
     keyPath: textOf(keyPath),
+    quic: quic,
     certMillis: match (Fs.modifiedMillis(certPath)) {
         Ok(m) => m,
         Err(_) => 0,
@@ -1574,13 +1712,22 @@ fn checkAndReload(config: borrow TlsConfig, watch: borrow mut CertWatch) -> Relo
     };
     if (certMillis == watch.certMillis && keyMillis == watch.keyMillis) { return ReloadOutcome.Unchanged; }
     match (reloadCertificate(config, watch.certPath.view(), watch.keyPath.view())) {
-        Ok() => {
-            watch.certMillis = certMillis;
-            watch.keyMillis = keyMillis;
-            return ReloadOutcome.Reloaded;
-        }
+        Ok() => {}
         Err(message) => { return ReloadOutcome.Failed(message); }
     }
+    // HTTP/3's from the same files (ADR-0184). Tried again next round if it fails, as the TCP listener's reload is.
+    match (borrow watch.quic) {
+        Some(quic) => {
+            match (reloadCertificate(quic, watch.certPath.view(), watch.keyPath.view())) {
+                Ok() => {}
+                Err(message) => { return ReloadOutcome.Failed(message); }
+            }
+        }
+        null => {}
+    }
+    watch.certMillis = certMillis;
+    watch.keyMillis = keyMillis;
+    return ReloadOutcome.Reloaded;
 }
 
 fn reloadCertificate(config: borrow TlsConfig, certPath: StringView, keyPath: StringView) -> Result<void, String> {
@@ -1659,6 +1806,8 @@ fn serve() -> i32 {
     var usersAt: usize = 0;
     var perAddress: u64 = 0;
     var perKey: u64 = 0;
+    var http2 = false;
+    var http3 = false;
     var storeConfig = StoreConfig.defaults();
     storeConfig.reportOpen = true; // a line per phase of the open, with its time (ADR-0151 slice 1)
     var at: usize = 5;
@@ -1676,6 +1825,18 @@ fn serve() -> i32 {
     }
     while (true) {
         let option = Process.argument(at) ?? { break; };
+        // The one option without a value (ADR-0183): offer HTTP/2 to TLS clients by ALPN.
+        if (option == "--http2") {
+            http2 = true;
+            at += 1;
+            continue;
+        }
+        // And HTTP/3 on the same port, over UDP (ADR-0184).
+        if (option == "--http3") {
+            http3 = true;
+            at += 1;
+            continue;
+        }
         let value = Process.argument(at + 1) ?? "";
         if (value.length == 0) { usage(); }
         if (option == "--tls-cert") {
@@ -1797,6 +1958,11 @@ fn serve() -> i32 {
     }
     raiseOpenFileLimit();
     if ((certAt == 0) != (keyAt == 0)) { die("--tls-cert and --tls-key go together"); }
+    // In the clear, HTTP/2 by prior knowledge (h2c) is always taken; `--http2` is the TLS offer (ADR-0183).
+    if (http2 && certAt == 0) { die("--http2 offers h2 over TLS: it needs --tls-cert and --tls-key"); }
+    if (http3 && certAt == 0) { die("--http3 serves QUIC, which is TLS: it needs --tls-cert and --tls-key"); }
+    // QUIC's TLS needs OpenSSL 3.5's QUIC API (web_quic); an older one is refused here, not at the first connection.
+    if (http3 && !QuicLibrary.initialise()) { die("--http3 needs OpenSSL 3.5 or later (QUIC's TLS)"); }
     let address = listenAddress(portText) ?? { usage(); };
     let usersPath = Process.argument(usersAt) ?? "";
     let firstCredentials = match (readCredentialsWithUsers(credentialsPath, if (usersAt == 0) "" else usersPath)) {
@@ -2034,7 +2200,14 @@ fn serve() -> i32 {
     // TLS before the store opens, so a bad certificate costs no recovery.
     var tls: TlsConfig? = null;
     if (certAt > 0) {
-        tls = match (tlsConfig(Process.argument(certAt) ?? "", Process.argument(keyAt) ?? "")) {
+        tls = match (tlsConfig(Process.argument(certAt) ?? "", Process.argument(keyAt) ?? "", http2)) {
+            Ok(c) => c,
+            Err(message) => { die(message.view()); }
+        };
+    }
+    var quicTls: TlsConfig? = null;
+    if (http3) {
+        quicTls = match (quicConfig(Process.argument(certAt) ?? "", Process.argument(keyAt) ?? "")) {
             Ok(c) => c,
             Err(message) => { die(message.view()); }
         };
@@ -2175,10 +2348,13 @@ fn serve() -> i32 {
         },
         backups: backups,
     };
-    let server = match (s3Server(app)) {
+    var server = match (s3Server(app)) {
         Ok(s) => s,
         Err(_) => { die("cannot build the routes"); }
     };
+    // HTTP/1.1 and HTTP/2 answers name HTTP/3 on the same port (`alt-svc: h3=":<port>"`, RFC 7838), so a client
+    // that speaks it moves there (ADR-0184).
+    if (http3) { server.advertiseHttp3(addressPort(address)); }
     // SIGTERM and SIGINT stop the server gracefully from here on (ADR-0151 slice 2). During the open above, the
     // system's default applies: such a request ends the process (except as a container's PID 1: run it with an init).
     let signals = match (ProcessSignals.subscribe()) {
@@ -2191,7 +2367,7 @@ fn serve() -> i32 {
                 Ok(a) => a,
                 Err(_) => { die("TLS: the acceptor could not be made"); }
             };
-            var watch = certWatch(Process.argument(certAt) ?? "", Process.argument(keyAt) ?? "");
+            var watch = certWatch(Process.argument(certAt) ?? "", Process.argument(keyAt) ?? "", quicTls);
             Async.run(serveTls(
                 server,
                 address,

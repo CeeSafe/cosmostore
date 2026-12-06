@@ -153,7 +153,7 @@ Those that need a second account or POST object still fail.
 | Multipart | Create, UploadPart, UploadPartCopy (ranges), Complete (a retry gets its first answer), Abort, ListParts, ListMultipartUploads (with `delimiter`, ADR-0090 §3); uploads older than 7 days are aborted, and lifecycle rules may abort sooner | |
 | Copy and delete | CopyObject (COPY/REPLACE, `x-amz-copy-source-if-*`, If-Match / If-None-Match on the destination, a source `?versionId=`), DeleteObjects (one sync per batch, version ids, delete markers reported) | |
 | Addressing | path-style; virtual-host under a configured domain | |
-| Network | HTTP/1.1 on any address (`[address:]port`, 127.0.0.1 by default); TLS 1.2/1.3 with `--tls-cert`/`--tls-key`, reloaded when the files change | SNI, HTTP/2 |
+| Network | HTTP/1.1 and cleartext HTTP/2 by prior knowledge (h2c) on any address (`[address:]port`, 127.0.0.1 by default); TLS 1.2/1.3 with `--tls-cert`/`--tls-key`, reloaded when the files change; HTTP/2 over TLS by ALPN with `--http2` (ADR-0183: the Go SDK's matrix, rclone and curl checked over it); HTTP/3 over QUIC on the same port with `--http3`, advertised by `alt-svc` (ADR-0184: curl checked over it) | SNI |
 
 Anything else gets S3's `NotImplemented` (501) XML error. Design notes: ADR-0008 to ADR-0020 and ADR-0041 to ADR-0054 in `docs/adr/`.
 

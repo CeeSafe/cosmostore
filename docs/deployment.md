@@ -39,7 +39,7 @@ dependency commits and the SHA-256 of the generated C. Pin production by digest 
 You need:
 - `ceesafec` 0.95.57 or later (`ceesafe.toml`);
 - git and a C compiler;
-- OpenSSL 3 (on macOS, Homebrew's `openssl@3`).
+- OpenSSL 3.5 or later (on macOS, Homebrew's `openssl@3`), which QUIC's TLS needs (ADR-0184).
 
 CeeSafe.Web is pinned by commit in `ceesafe.toml`, and `ceesafec` fetches it.
 
@@ -56,7 +56,7 @@ out/cosmostore version
 `deploy/build.sh` makes what CI publishes. It requires exactly the compiler in `deploy/pins.env`, a clean tree and no
 `[patch]` table. It emits the C twice from `git archive HEAD` and requires the two outputs to be byte-identical. It
 then packs `out/release/cosmostore-<version>-<commit>.tar.gz` with the C, a `compile.sh`, the Dockerfiles and a
-`BUILD` file. On any Linux machine with gcc and OpenSSL 3 headers:
+`BUILD` file. On any Linux machine with gcc and OpenSSL 3.5 or later headers (Ubuntu 26.04's, say):
 
 ```sh
 tar xzf cosmostore-0.11.0-*.tar.gz && cd cosmostore-0.11.0-*/c && sh compile.sh   # CC and CFLAGS are honoured
@@ -175,7 +175,11 @@ What the options do:
   path-style. Give the domain and its wildcard a DNS record and a certificate. Add `--website-domain
   web.example.com` to serve static websites at `<bucket>.web.example.com`, and `--zone-id use1-az1` to name the zone
   of directory buckets.
-- **TLS** is 1.2/1.3 over HTTP/1.1. The server reloads renewed files (from certbot, for example) within a round.
+- **TLS** is 1.2/1.3. The server reloads renewed files (from certbot, for example) within a round. Add `--http2` to
+  offer HTTP/2 by ALPN: clients that offer `h2` (Go's SDK, rclone, curl) then multiplex their requests on one
+  connection, and the others stay on HTTP/1.1. Add `--http3` to serve HTTP/3 over QUIC on the same port: open it
+  for UDP as well as TCP (`-p 443:443/tcp -p 443:443/udp`). Browsers and curl move to it from the `alt-svc` header;
+  the AWS SDKs and CLI do not speak it. Behind a proxy, the proxy chooses the protocol on each side.
   Without TLS, requests are still authenticated, but their bytes can be read on the network. SSE-C is refused
   without TLS.
 - **The volume:** the store's directory needs a filesystem with working `fsync` (ext4, XFS, APFS). Writes stop

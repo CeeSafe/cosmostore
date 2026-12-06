@@ -8586,3 +8586,56 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - `out-of-memory = "panic"`, which would end the server where an allocation failure now fails one request.
 - **Checked:** `check`, `fmt --check`, 672 tests, the S3, TLS, backup and stop smokes, and the Java check (204 in the
   clear, 207 with `ENCRYPTED=1`). About 1,250 lines fewer.
+
+### 6 Dec 2026: documentation rewritten; CI on releases only
+
+- **The owner:** the documentation rewritten after exploring the code, with a comparison with AWS, deployment
+  examples and use cases. Then CI to run on `v*` tags only.
+- **Documents:**
+  - README.md rewritten;
+  - new: `docs/features.md`, `docs/comparison.md`, `docs/deployment.md` and `docs/use-cases.md`;
+  - `docs/compatibility.md` and `docs/runbooks.md` brought up to date.
+- **CI** (`970bbf6`): `ci.yml` runs when `release.yml` calls it for a pushed tag, or by hand. Its macOS check job
+  takes about 45 minutes, most of it the S3 smoke (12 min) and the cluster S3 smoke (10 min).
+
+### 6 Dec 2026: HTTP/2 over TLS (ADR-0183, proposed)
+
+- **The owner:** whether `~/dev/CeeSafeApps/httpserver` could lift the "HTTP/1.1 only" limit.
+  - It is not needed. CeeSafe.Web's `HttpService`, which `serve` already runs, picks HTTP/2 per connection.
+  - Cleartext h2c by prior knowledge already worked. Over TLS, only the ALPN list (`http/1.1` alone) kept `h2` out.
+- **Done:**
+  - `serve --http2` offers `h2`, then `http/1.1`. It needs TLS and is off by default.
+  - The audit log has a `protocol` field.
+  - The TLS smoke has HTTP/2 checks.
+  - The SDK matrix has a TLS mode (`SDK_TLS=1`, with `SDK_EXPECT_HTTP2=1`).
+- **Checked:**
+  - the Go SDK's matrix over TLS: 149 checks, every one of its 377 requests over HTTP/2;
+  - rclone: 21 checks, 98 of 98 over HTTP/2;
+  - the TLS smoke: 58 checks.
+- **Not done:** HTTP/3, and `--http2` by default. Both wait for the SDK matrix's TLS mode in CI.
+
+### 6 Dec 2026: HTTP/3 over QUIC (ADR-0184, proposed)
+
+- **The owner:** "continue to still open http/3". Told of the cost (ngtcp2 and nghttp3 in every build, OpenSSL 3.5),
+  they chose to build `serve --http3`.
+- **Done:**
+  - `serve --http3`: CeeSafe.Web's `Http3Server` on UDP at the same address and port, serving the same application
+    as TCP (`applicationOf`), with the same limits and drain. HTTP/1.1 and HTTP/2 answers carry `alt-svc`.
+  - It needs TLS and OpenSSL 3.5 or later, and is refused at start otherwise.
+  - The certificate reload reaches QUIC's TLS configuration too.
+  - `deploy/linkmanifest.py` carries the vendored C into a release (`c/vendor/<commit>/`, compiled one file at a
+    time by `compile.sh`).
+  - The TLS smoke has an HTTP/3 section, with Homebrew's curl, which CI now installs.
+- **Checked:**
+  - the TLS smoke: 74 checks, 16 of them new;
+  - a release's C compiled by its `compile.sh` on macOS, and that binary serving HTTP/3;
+  - the 83 package C files compiled by gcc in `ubuntu:26.04` (OpenSSL 3.5.5), on rq;
+  - on Linux, `serve --http2 --http3` built with ceesafec 0.95.57 in `ubuntu:26.04` on rq, and an HTTP/3 client on the
+    same host (aioquic, signing with botocore): create-bucket, a 12 MB PUT and GET, a range, 20 GETs at once,
+    ListObjectsV2 and DELETE; SIGTERM exits 0, and fsck is clean. aioquic itself is slow (8 s for the 12 MB GET, as
+    against a macOS server), so these are not timings;
+  - `ceesafec test` (672), the S3 smoke (972) and the stop smoke (28).
+- **A Mac across the internet** reached rq's HTTP/3 only now and then: a capture on rq showed the server answering
+  each datagram it received, and the client's datagrams after its Initial not arriving. That was the network path,
+  not the server.
+- **Not done:** 0-RTT, HTTP/3 on a cluster's port, and QUIC's options as `serve` options.

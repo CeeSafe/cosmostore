@@ -7,6 +7,8 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +25,26 @@ import (
 )
 
 var failed bool
+
+// With SDK_TLS=1 (tools/sdk/common.sh, ADR-0183) the server's certificate is from a throwaway CA, which the SDK trusts
+// through AWS_CA_BUNDLE: the checks' own requests (presigned URLs, websites) trust it too. DefaultTransport keeps
+// ForceAttemptHTTP2, so they negotiate h2 as the SDK's do.
+func init() {
+	bundle := os.Getenv("AWS_CA_BUNDLE")
+	if bundle == "" {
+		return
+	}
+	pem, err := os.ReadFile(bundle)
+	if err != nil {
+		panic(err)
+	}
+	pool, _ := x509.SystemCertPool()
+	if pool == nil {
+		pool = x509.NewCertPool()
+	}
+	pool.AppendCertsFromPEM(pem)
+	http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: pool}
+}
 
 func check(name string, got, want any) {
 	if fmt.Sprint(got) == fmt.Sprint(want) {

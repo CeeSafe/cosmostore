@@ -109,6 +109,8 @@ There is one account. Grants to other accounts, by email or by canonical id of a
 | **Key rotation** | Put a new SSE-S3 key first: upkeep re-wraps up to 1,000 versions a round under it (only the envelope changes, not the bytes, version id or ETag). An old key is refused removal while anything still needs it. | 0100 |
 | **KMS API** | `Encrypt` and `Decrypt` over the KMS keys, for Iceberg 1.12's KMS-wrapped table keys | 0173 |
 | **TLS** | TLS 1.2/1.3 on `serve`, certificates reloaded live | 0016 |
+| **HTTP/2** | Over TLS by ALPN with `serve --http2`, and in the clear by prior knowledge (h2c): many requests as streams of one connection, each request's protocol in the audit log | 0183 |
+| **HTTP/3** | Over QUIC on the same port (UDP) with `serve --http3`, named by `alt-svc` on HTTP/1.1 and HTTP/2 answers; the same handler and limits, the same drain on SIGTERM, the certificate reload reaching it | 0184 |
 
 Not encrypted: keys, metadata, sizes, and an SSE-S3 object's ETag. Encrypt the volume if those matter.
 
@@ -259,4 +261,4 @@ comes from inline records and group commit. CI gates p99 latency against each ch
   s3-tests subset, PyIceberg, Iceberg Java and Terraform.
 - **Soak:** 24 hours of churn with kills and restarts against a model of every key.
 - **No unsafe code:** CosmoStore is pure CeeSafe (memory-safe, ownership checked at compile time), with no C and
-  no `unsafe`. The only C beneath it is OpenSSL 3, for TLS.
+  no `unsafe`. The C beneath it is OpenSSL 3.5 for TLS, and ngtcp2 and nghttp3 (vendored) for HTTP/3.

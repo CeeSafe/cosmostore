@@ -106,6 +106,33 @@ Replace the certificate and key files in place (both, with the same names). The 
 and logs `TLS certificate reloaded`; if they do not load it keeps the old ones and says so (ADR-0019). New
 connections get the new certificate; open ones are not closed.
 
+## HTTP/2
+
+`serve … --tls-cert … --tls-key … --http2` offers HTTP/2 by ALPN, `h2` before `http/1.1` (ADR-0183). A client that
+offers `h2` (the Go SDK, rclone, curl) sends its requests as streams of one connection; one that does not (the AWS
+CLI, boto3, the JavaScript, Java and .NET SDKs) stays on HTTP/1.1, on the same port. In the clear, a client that
+opens with HTTP/2's preface (h2c, prior knowledge) is served over HTTP/2 with or without the option.
+
+- **Which clients use it:** the audit log's `protocol` field (`grep -c '"protocol":"HTTP/2"' audit.log`).
+- **To turn it off:** restart without `--http2`; clients fall back to HTTP/1.1 by themselves.
+- **Rate limits** count requests, so a client's streams count as its requests did over many connections.
+
+## HTTP/3
+
+`serve … --tls-cert … --tls-key … --http3` also serves HTTP/3 over QUIC, on UDP at the same address and port
+(ADR-0184), and logs `cosmostore: and HTTP/3 over UDP on the same port`. HTTP/1.1 and HTTP/2 answers carry
+`alt-svc: h3=":<port>"; ma=86400`, so a client that speaks HTTP/3 (browsers, curl with `--alt-svc`) moves there; the AWS
+SDKs and CLI, boto3 and rclone stay on TCP.
+
+- **The firewall** must pass UDP to the port. Without it, clients that tried HTTP/3 fall back to TCP after a timeout.
+- **OpenSSL 3.5 or later** is needed: an older one is refused at start (`--http3 needs OpenSSL 3.5 or later`).
+- **Certificate reloads** reach QUIC too: new handshakes over either present the new certificate.
+- **Stopping:** SIGTERM sends each HTTP/3 connection GOAWAY; its requests in flight finish within the same 20 s.
+- **If QUIC fails** while serving, `cosmostore: HTTP/3 stopped (QUIC failed); HTTP/1.1 and HTTP/2 go on` is logged
+  and TCP goes on. Restart to bring HTTP/3 back.
+- **Which clients use it:** `grep -c '"protocol":"HTTP/3"' audit.log`.
+- **To turn it off:** restart without `--http3`; the `alt-svc` header goes, and clients forget it within its day.
+
 ## Encryption keys
 
 - **The key file** (`serve --sse-key-file <file>`, ADR-0046 §4) has one `<key id> <base64 of 32 bytes>` per line;
@@ -208,7 +235,8 @@ Rules live on the bucket (`put-bucket-notification-configuration`, queue configu
 
 `--audit-log /var/log/cosmostore/audit.log` appends a line of JSON for every request: `time`, `id` (the
 `x-amz-request-id` the client saw), `remote`, `requester` (an access key, `anonymous`, or `-` for a request that
-was not authenticated), `method`, `path`, `query` (the parameters' names only), `result` and `micros`
+was not authenticated), `method`, `protocol` (`HTTP/1.1`, `HTTP/2` or `HTTP/3`, ADR-0183), `path`, `query` (the parameters'
+names only), `result` and `micros`
 (ADR-0051).
 
 - **Who deleted it?** `grep '"method":"DELETE"' audit.log | grep '"path":"/photos/cat.jpg"'`.
