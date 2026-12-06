@@ -8651,3 +8651,7 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The owner** chose to release HTTP/2 (ADR-0183) and HTTP/3 (ADR-0184) as v0.12.0. It is the first release to
   carry vendored C beyond web_tls's shim (ngtcp2 and nghttp3, under the release's `c/vendor/`), and the first CI run
   of the TLS smoke's HTTP/3 checks.
+- **Released:** tag `v0.12.0` at `86b2221`; run 47674633383 green (check, perf, publish). Image
+  `ghcr.io/ceesafe/cosmostore:0.12.0` (and `latest`), `sha256:ffe11abb26f1856e09bbdbdd77e45fd92712c901afad75c6610428d794c5a036`.
+  The TLS smoke's HTTP/3 checks ran in CI and passed. The release's compile, now with ngtcp2 and nghttp3, took 14
+  minutes of the publish job. Deploying it is the owner's call (zatca-deploy).
