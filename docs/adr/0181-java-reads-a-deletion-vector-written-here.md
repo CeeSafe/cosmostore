@@ -61,3 +61,17 @@
 - **The path from an existing table to an encrypted v3 one** (upgrade, then encryption) is checked end to end.
 - **Not covered:** a table whose `encryption.key-id` is set but which has no encrypted commit yet. Compaction treats
   it as plain, as Java's files in it are; Java encrypts its next commit.
+
+## As built
+
+- **The owner:** "go with the defaults".
+- **Slice 1** (`tools/iceberg_java12` WrappedCheck's `upgraded-*`, WrappedDeletes' `positions`;
+  `tools/iceberg_java_check.py`), as §1 to §3, with two changes found in building it:
+  - **The table is `encupgraded`:** the 1.10 check already has an `upgraded`.
+  - **Partition `a`'s data file is about 2 MB, and compaction runs at a 1 MB target,** as the plain check's `dvmerge`
+    does (ADR-0165): compaction rewrites any file with deletes it can take, applying them, so at 64 MB it merged `a`'s
+    file and left no delete to turn into a deletion vector.
+  - **Results:** Java reads the deletion vector compaction wrote, keyed, an `AGS1` stream, partition `a`'s data file
+    untouched, with the same rows and row ids. 203 checks pass in the clear (192 before), 206 with `ENCRYPTED=1` (195
+    before).
+- **Slice 2:** none. The check found nothing in the server to fix (§4), so no release follows (§5).

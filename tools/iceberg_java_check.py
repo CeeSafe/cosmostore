@@ -506,10 +506,11 @@ check("engenc32 after: its merged file's keys 32 bytes", small.get("key-length")
 # delete file Parquet AES_GCM_V1 under a key in its entry. Compaction reads them with those keys, applies them in its
 # merge, and writes everything encrypted. Java then reads the rows left, as Spark reads them: each delete file opened
 # with its key (Iceberg's generic reader opens one by its path alone, so it cannot).
-def wait_compaction(name):
+def wait_compaction(name, target_mb=64):
     tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name=name,
         type="icebergCompaction",
-        value={"status": "enabled", "settings": {"icebergCompaction": {"targetFileSizeMB": 64, "strategy": "binpack"}}})
+        value={"status": "enabled", "settings": {"icebergCompaction": {"targetFileSizeMB": target_mb,
+                                                                        "strategy": "binpack"}}})
     end = time.time() + 4 * day
     status = {}
     while time.time() < end:
@@ -639,6 +640,37 @@ check("wrapped after: every manifest an AES-GCM stream", sorted(set(after_w["man
 check("wrapped after: no object but data files, deletion vectors, manifests, lists and metadata", after_w["other"], [])
 check("wrapped: its deletion vectors AES-GCM streams, before and after", sorted(set(before_w["vector"] + after_w["vector"])),
       [b"AGS1"])
+
+# Java reads a deletion vector written here (ADR-0181): `encupgraded`, written by Java 1.12 as v2 in the clear with a
+# Parquet position delete file in partition `a`, then upgraded to v3, given its encryption key and appended to
+# encrypted. Compaction merges partition `b` and turns `a`'s delete file into a keyed deletion vector; Java reads the
+# same rows and row ids, the delete now a deletion vector with its key.
+made_up, _, _ = java12("upgraded-create")
+check("upgraded: Java 1.12 made a v2 table", made_up.get("format"), "2")
+tables.put_table_maintenance_configuration(tableBucketARN=arn, namespace="javans", name="encupgraded",
+                                           type="icebergCompaction", value={"status": "disabled"})
+wrote_up, wrote_up_rows, wrote_up_ids = java12("upgraded-write")
+want_up = sorted([i for i in range(10) if i not in (2, 4)] + [b + i for b in (100, 200, 300) for i in range(10)])
+check("upgraded: v3, encrypted since its upgrade, its snapshot's key named",
+      (wrote_up.get("format"), len(wrote_up.get("keks", "").split(",")), wrote_up.get("snapshot-key-named")),
+      ("3", 1, "true"))
+check("upgraded: its delete a Parquet position delete file, from before its key",
+      (wrote_up.get("delete-formats"), wrote_up.get("deletes-keyed")), ("PARQUET", "false"))
+check("upgraded: Java reads its rows less those deleted", sorted(wrote_up_ids), want_up)
+# At 1 MB, so that partition a's file of about 2 MB stays with its delete.
+status_up = wait_compaction("encupgraded", 1)
+check("upgraded: compaction succeeded", (status_up.get("status"), status_up.get("failureMessage", "")),
+      ("Successful", ""))
+read_up, read_up_rows, read_up_ids = java12("upgraded-read")
+check("upgraded after: its delete a deletion vector with its key",
+      (read_up.get("delete-formats"), read_up.get("deletes-keyed"), read_up.get("delete-files")),
+      ("PUFFIN", "true", "1"))
+check("upgraded after: partition a's data file as it was, b's merged",
+      (read_up.get("files-a"), read_up.get("files")), (wrote_up.get("files-a"), "2"))
+check("upgraded after: Java reads the same rows through the deletion vector", sorted(read_up_ids), want_up)
+check("upgraded after: each row its row id, as before", sorted(read_up_rows), sorted(wrote_up_rows))
+check("upgraded after: its new manifest list an AES-GCM stream", list_head(read_up.get("manifest-list", "")), b"AGS1")
+check("upgraded: its deletion vectors AES-GCM streams", sorted(set(heads("encupgraded")["vector"])), [b"AGS1"])
 
 # Maintenance of encrypted tables (ADR-0175): after their compaction, `engenc` (Iceberg 1.10's, keys in its entries) and
 # `wrapped` (1.12's, wrapped keys) have their old snapshots expired, the 1.12 table's keys of those snapshots removed

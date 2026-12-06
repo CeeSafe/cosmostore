@@ -57,6 +57,24 @@ public final class WrappedDeletes {
         return w.toDeleteFile();
     }
 
+    /**
+     * A Parquet position delete file of `positions` of `data`, in its partition (a v2 table's: Java 1.12 takes none in
+     * a v3 one), under a key of its own when the table is encrypted (ADR-0181).
+     */
+    public static DeleteFile positions(Table table, org.apache.iceberg.DataFile data, long... positions)
+            throws Exception {
+        org.apache.iceberg.deletes.PositionDeleteWriter<Record> w = writers(table).newPositionDeleteWriter(
+            files(table, FileFormat.PARQUET).newOutputFile(table.spec(), data.partition()), table.spec(),
+            data.partition());
+        try (w) {
+            for (long pos : positions) {
+                org.apache.iceberg.deletes.PositionDelete<Record> d = org.apache.iceberg.deletes.PositionDelete.create();
+                w.write(d.set(data.location(), pos));
+            }
+        }
+        return w.toDeleteFile();
+    }
+
     /** A deletion vector of `positions` of `data` (v3), as Java 1.12's engine writes one: its key in its entry. */
     public static DeleteFile vector(Table table, org.apache.iceberg.DataFile data, long... positions) throws Exception {
         org.apache.iceberg.deletes.BaseDVFileWriter w =

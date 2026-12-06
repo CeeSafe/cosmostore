@@ -8524,3 +8524,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Proposed instead:** a table Java writes as v2 in the clear, with a Parquet position delete file, then upgrades to
   v3, encrypts and appends to; compaction here turns the old delete into a keyed deletion vector, which Java reads.
 - **Waiting for:** the owner's go.
+
+### 6 Dec 2026: M58 slice 1: Java reads a deletion vector written here (ADR-0181)
+
+- **The owner:** "go with the defaults".
+- **The check:** Java 1.12 writes `encupgraded` as v2 in the clear with a Parquet position delete, upgrades it to v3,
+  encrypts it and appends; compaction here turns the delete into a keyed deletion vector, and Java reads the same rows
+  and row ids through it. 203 checks in the clear, 206 with `ENCRYPTED=1`.
+- **The server:** unchanged; nothing found to fix, so no release (ADR-0181 §5).
