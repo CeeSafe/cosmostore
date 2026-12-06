@@ -15,7 +15,7 @@ boilerplate; **P2** ergonomics.
 | G4 | P0 | std/files | No file size (`fstat`) and no `truncate` |
 | G5 | P0 | std/files | No `rename` |
 | G6 | P1 | std/async | `AsyncFiles` has the same gaps as G1-G5 (open/create/read/write only) |
-| G7 | P1 | language | `?` never converts error types; `Result` has no methods (`mapErr`, `isOk`) |
+| G7 | P1 | language | `?` never converts error types; `Result` has no methods (`mapErr`, `isOk`) **Fixed by CeeSafe 0.95.57** (checked 6 Dec 2026: `Result.map` and `mapErr`) |
 | G8 | P1 | std/collections | No ordered map; `String`/`Vector<u8>` are not `HashKey` (and the orphan rule stops users adding it) |
 | G9 | P1 | std/crypto | No CRC32C, SHA-256, HMAC-SHA256 or MD5 in std; no CRC/SIMD intrinsics |
 | G10 | P1 | std/time | No monotonic high-resolution clock (only `Clock.unixMillis`) |
@@ -29,7 +29,7 @@ boilerplate; **P2** ergonomics.
 | G18 | P2 | core | `Vector` has no `insert(at)`/`remove(at)` (needed for sorted vectors) |
 | G19 | P1 | language | No way to move a value out of a `borrow mut` place (no `replace`/`take`/`swap` of values) |
 | G20 | P2 | parser | `a as u64 < b` parses `<` as generic arguments (N0100 "expected '>'") |
-| G21 | P1 | language/std | No safe process-wide table: arrays of atomics are rejected (N0259) and `Mutex` has no constant constructor |
+| G21 | P1 | language/std | No safe process-wide table: arrays of atomics are rejected (N0259) and `Mutex` has no constant constructor **Fixed by CeeSafe 0.95.57** (checked 6 Dec 2026: arrays of atomics since 0.87.0, `Mutex.constant`) |
 | G22 | P2 | parser | No explicit dereference: `let id = *m.keyAt(0);` is N0102, even though spec §13.3 writes `*r` |
 | G23 | P2 | tooling | `ceesafe.toml` cannot require a compiler version, so an older ceesafec gives type errors instead of "needs 0.19.1". **Fixed in CeeSafe 0.20.0** (ADR 0076): CosmoStore's manifest says `ceesafec = ">=0.20.0"` |
 | G24 | P1 | std/files | No free-space query (`statvfs`, `GetDiskFreeSpaceExW`): a store cannot learn how much room its volume has **Fixed in CeeSafe 0.21.0** (ADR 0077: `Directory.space`, `Console.flush`); CosmoStore uses it since ADR-0040 (12 Nov 2026) |
@@ -45,7 +45,7 @@ boilerplate; **P2** ergonomics.
 | G34 | P3 | lib/std/checksums | `HmacSha256` keeps its key XOR 0x5C in `outerKey` (and the inner pad's state in `inner`) and has no `drop` that wipes them: an SSE-C key used for an ETag (ADR-0046 §6), or a data key deriving a part key, stays in freed memory **Fixed in CeeSafe 0.85.1** (ADR 0194 §2.1: a wiping `drop` on ADR 0197's wipe, and `clone()`) |
 | G35 | P2 | lib/std | No deflate or gzip (RFC 1951, 1952), nor the IEEE CRC-32 gzip uses **Fixed in CeeSafe 0.90.0** (ADR 0196 phase 1: `Deflate`, `Zlib`, `Gzip`, `Inflater`, `Deflater`); CosmoStore reads Avro and writes its inventory gzip with them, and its own inflater is gone |
 | G36 | P1 | tooling/test | The generated test runner nests each test a level deeper in C: past about 256 tests, clang refuses it without `--cflag -fbracket-depth=1024` **Fixed for the harness in CeeSafe 0.85.1** (ADR 0195 §2.1.4: a function per test); CosmoStore's CI drops the flag. The structurer's, for user code, is in 0.87.0 (ADR 0195 §2.1.1 to §2.1.3) |
-| G37 | P3 | language | No nested pattern through a reference payload: bind first, then match **Diagnostic fixed in CeeSafe 0.87.0** (ADR 0195 §2.2: no follow-on error, the two-step form named); the pattern itself stays |
+| G37 | P3 | language | No nested pattern through a reference payload: bind first, then match **Diagnostic fixed in CeeSafe 0.87.0** (ADR 0195 §2.2: no follow-on error, the two-step form named); **the pattern itself works in CeeSafe 0.95.57** (checked 6 Dec 2026: `Some(Node.Leaf(x))` through a borrowed optional) |
 | G38 | P3 | diagnostics | `class` is reserved but means nothing, and a field named so gets an unclear error **Fixed in CeeSafe 0.87.0** (ADR 0195 §2.3: `class` is a name) |
 | G39 | P2 | diagnostics/language | `borrow x` of an optional does not pass as `borrow T?`, and the error prints the same type twice (`.asBorrow()` does it) **Fixed in CeeSafe 0.87.0** (ADR 0195 §2.4: a borrowed optional is lent at a `borrow T?` parameter) |
 | G40 | P2 | lib/std | No zstd, snappy or deflate codecs: compaction that re-encodes Parquet and Avro waits on them **Deflate fixed in CeeSafe 0.90.0** (ADR 0196 phase 1); snappy and zstd are its phases 2 and 3 |
