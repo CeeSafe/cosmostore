@@ -26,9 +26,9 @@ pinned compiler, then runs the S3, stop and backup smokes inside that same image
 ([ADR-0159](adr/0159-pinned-published-release.md)).
 
 ```sh
-docker pull ghcr.io/ceesafe/cosmostore:0.11.0
-docker run --rm ghcr.io/ceesafe/cosmostore:0.11.0          # prints: cosmostore 0.11.0
-docker buildx imagetools inspect ghcr.io/ceesafe/cosmostore:0.11.0   # the digest to pin
+docker pull ghcr.io/ceesafe/cosmostore:0.12.0
+docker run --rm ghcr.io/ceesafe/cosmostore:0.12.0          # prints: cosmostore 0.12.0
+docker buildx imagetools inspect ghcr.io/ceesafe/cosmostore:0.12.0   # the digest to pin
 ```
 
 Each image records its provenance in `/usr/share/cosmostore/BUILD`: the commit, the compiler version, the pinned
@@ -59,7 +59,7 @@ then packs `out/release/cosmostore-<version>-<commit>.tar.gz` with the C, a `com
 `BUILD` file. On any Linux machine with gcc and OpenSSL 3.5 or later headers (Ubuntu 26.04's, say):
 
 ```sh
-tar xzf cosmostore-0.11.0-*.tar.gz && cd cosmostore-0.11.0-*/c && sh compile.sh   # CC and CFLAGS are honoured
+tar xzf cosmostore-0.12.0-*.tar.gz && cd cosmostore-0.12.0-*/c && sh compile.sh   # CC and CFLAGS are honoured
 ```
 
 ---
@@ -82,7 +82,7 @@ The same server with Docker:
 
 ```sh
 mkdir -p cosmo && printf 'devkey devsecret\n' > cosmo/credentials
-docker run --rm --init -p 9000:9000 -v "$PWD/cosmo:/srv" ghcr.io/ceesafe/cosmostore:0.11.0 \
+docker run --rm --init -p 9000:9000 -v "$PWD/cosmo:/srv" ghcr.io/ceesafe/cosmostore:0.12.0 \
   serve /srv/data 0.0.0.0:9000 /srv/credentials
 ```
 
@@ -232,7 +232,7 @@ The image's entrypoint is `/usr/local/bin/cosmostore`, and its stop signal is SI
 # compose.yaml
 services:
   cosmostore:
-    image: ghcr.io/ceesafe/cosmostore:0.11.0     # pin by digest in production: …@sha256:<digest>
+    image: ghcr.io/ceesafe/cosmostore:0.12.0     # pin by digest in production: …@sha256:<digest>
     container_name: cosmostore
     init: true                                    # reaps children and forwards SIGTERM
     stop_grace_period: 30s                        # longer than the 20 s drain
@@ -261,7 +261,7 @@ To run `fsck` on a stopped store:
 
 ```sh
 docker compose stop cosmostore
-docker run --rm -v /data/cosmostore:/data/cosmostore ghcr.io/ceesafe/cosmostore:0.11.0 fsck /data/cosmostore/data
+docker run --rm -v /data/cosmostore:/data/cosmostore ghcr.io/ceesafe/cosmostore:0.12.0 fsck /data/cosmostore/data
 docker compose start cosmostore
 ```
 

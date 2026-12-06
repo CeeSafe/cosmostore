@@ -8645,3 +8645,9 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **The owner:** "I accept ADR-183 and ADR-0184". `serve --http2` and `serve --http3` stand as built (`de18a6a`).
 - **Still open, from the two ADRs:** `--http2` by default once CI runs the SDK matrix's TLS mode; 0-RTT; HTTP/2 and
   HTTP/3 on a cluster's S3 port; QUIC's options as `serve` options.
+
+### 6 Dec 2026: v0.12.0
+
+- **The owner** chose to release HTTP/2 (ADR-0183) and HTTP/3 (ADR-0184) as v0.12.0. It is the first release to
+  carry vendored C beyond web_tls's shim (ngtcp2 and nghttp3, under the release's `c/vendor/`), and the first CI run
+  of the TLS smoke's HTTP/3 checks.
