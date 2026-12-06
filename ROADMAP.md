@@ -8655,3 +8655,16 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   `ghcr.io/ceesafe/cosmostore:0.12.0` (and `latest`), `sha256:ffe11abb26f1856e09bbdbdd77e45fd92712c901afad75c6610428d794c5a036`.
   The TLS smoke's HTTP/3 checks ran in CI and passed. The release's compile, now with ngtcp2 and nghttp3, took 14
   minutes of the publish job. Deploying it is the owner's call (zatca-deploy).
+
+### 6 Dec 2026: M59 proposed, S3 Select (ADR-0185)
+
+- **The owner** asked to build the AWS services CosmoStore lacks (S3 Select, Object Lambda, Batch Operations,
+  Storage Lens, the metrics, analytics and Intelligent-Tiering configurations, federation, Glue). Offered web-identity
+  federation, Batch Operations, the bucket configurations or S3 Select first, they chose S3 Select.
+- **ADR-0185 (proposed):**
+  - `SelectObjectContent` on `serve`, for CSV, JSON and Parquet in, CSV and JSON out, in AWS's event stream;
+  - S3 Select's SQL dialect, with its functions and whole-object aggregates;
+  - streamed, a record or a row group at a time, within AWS's limits;
+  - six slices, then version 0.13.0.
+- **Found:** lib/std has no bzip2 (G48), so BZIP2 input answers `NotImplemented` for now.
+- **Next:** the owner's go on ADR-0185.

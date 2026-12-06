@@ -849,6 +849,27 @@ encrypts.
 in constant-time CeeSafe elsewhere. CosmoStore requires 0.95.50 since then, and reads and writes Iceberg's 16-byte
 keys (ADR-0169).
 
+### G48: lib/std has no bzip2 decoder (P3, lib/std)
+
+**Found:** CosmoStore's M59 (ADR-0185), 6 Dec 2026, designing S3 Select, whose `InputSerialization` takes
+`CompressionType` `NONE`, `GZIP` or `BZIP2`.
+
+**What happens.**
+- lib/std has `Gzip`, `Deflate`, `Zstd` and `Snappy` (CeeSafe ADR 0196), but no `Bzip2`:
+
+  ```ceesafe
+  fn main() {
+      let r = Bzip2.decompress("x".bytes());
+  }
+  ```
+
+  `ceesafec check` (0.95.63): `error[N0200]: cannot find 'Bzip2' in this scope`.
+- CosmoStore calls no C, so S3 Select answers `NotImplemented` for a BZIP2 object.
+
+**Suggested.** A streaming `Bzip2` decoder in lib/std, beside `Gzip`: input in pieces, output in pieces, and a bound
+on what one block may expand to (900 KB blocks, but a run-length stage that can grow them). An encoder is not needed
+here.
+
 ## Not gaps (checked)
 
 Things that worked well and are worth keeping:
