@@ -1,6 +1,6 @@
 # CosmoStore features
 
-Everything CosmoStore 0.12.0 does, by area. Each section names the ADRs in [`adr/`](adr/) that design it. To compare
+Everything CosmoStore 0.13.0 does, by area. Each section names the ADRs in [`adr/`](adr/) that design it. To compare
 with AWS, see [comparison.md](comparison.md). To run it, see [deployment.md](deployment.md). For which clients are
 tested and how to set them, see [compatibility.md](compatibility.md).
 

@@ -1,6 +1,6 @@
 # ADR-0186: TLS on a cluster's ports, and writes past 64 MiB (M59)
 
-**Status:** proposed, 6 Dec 2026. Asked which gap to take next, after S3 Select was turned down (ADR-0185), the owner
+**Status:** accepted, 7 Dec 2026 (the owner accepted it, closed M59 and chose to release it as v0.13.0), as built, with the exit review's fixes (`docs/m59-exit-review.md`). Proposed 6 Dec 2026. Asked which gap to take next, after S3 Select was turned down (ADR-0185), the owner
 said: "Tackle cluster TLS and its 64 MiB body limit".
 
 ## Context
@@ -29,7 +29,7 @@ said: "Tackle cluster TLS and its 64 MiB body limit".
   - a `TlsConnector` for web_client, with a `TlsConfig.client()` that trusts given roots (`trustPem`);
   - web_client's `BodySource`, which streams a request body and sends trailer fields after it.
 
-## Decision (proposed)
+## Decision
 
 ### TLS
 

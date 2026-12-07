@@ -72,4 +72,4 @@ code and fixed.
 
   Each is checked by a unit test of its rule, and by reading the code.
 
-**Proposed:** that the owner accept ADR-0186 and close M59, and release v0.13.0.
+**Accepted** (7 Dec 2026): the owner accepted ADR-0186, closed M59 and chose to release it as v0.13.0.

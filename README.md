@@ -5,7 +5,7 @@ systems language that compiles to C. It is built to be especially fast for small
 large-object throughput or crash correctness. It runs as a single server or as a Raft-replicated, erasure-coded
 cluster.
 
-**Status:** version 0.12.0, December 2026. Milestones M0 to M58 of the [roadmap](ROADMAP.md) are closed. The single
+**Status:** version 0.13.0, December 2026. Milestones M0 to M59 of the [roadmap](ROADMAP.md) are closed. The single
 node runs in production. The cluster passes its chaos and linearizability tests, but its S3 and peer ports have no
 TLS yet.
 
@@ -50,7 +50,7 @@ With Docker:
 ```sh
 mkdir -p cosmo && echo "devkey devsecret" > cosmo/credentials
 docker run -d --init --name cosmostore -p 9000:9000 -v "$PWD/cosmo:/srv" \
-  ghcr.io/ceesafe/cosmostore:0.12.0 serve /srv/data 0.0.0.0:9000 /srv/credentials
+  ghcr.io/ceesafe/cosmostore:0.13.0 serve /srv/data 0.0.0.0:9000 /srv/credentials
 ```
 
 From source (`ceesafec` 0.95.57 or later, a C compiler, OpenSSL 3.5 or later):

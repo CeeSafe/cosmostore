@@ -8806,3 +8806,8 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **Checked:** 676 unit tests, with 3 new; every cluster smoke, the S3 smoke and the `serve` TLS smoke; three chaos
   runs, all linearizable.
 - **Next:** the owner's acceptance of ADR-0186 and M59's close, and v0.13.0 if they want it.
+
+### 7 Dec 2026: M59 closed; v0.13.0
+
+- **The owner** accepted ADR-0186, closed M59 and chose to release it as v0.13.0: TLS on a cluster's S3 and peer
+  ports, SSE-C on a cluster, and PUTs and parts of up to 5 GiB streamed to their shard's leader.
