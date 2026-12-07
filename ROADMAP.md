@@ -8818,3 +8818,15 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   write to it (`takesStreams`), and sends the write whole, the old way, to a node that answers 404. Recorded in
   `docs/m59-exit-review.md`. Checked: the stream smoke with the old node, 17 of 17; every node upgraded, the stream
   (17), TLS (40) and write (29) smokes; `ceesafec test`, 676.
+- **The toolchain moved, on the owner's word** ("Pin CeeSafe.Web and CeeSafe on the latest release"): ceesafec
+  0.95.65, the latest release (`ceesafe.toml`'s floor, CI's `CEESAFE_VERSION`, `deploy/pins.env` with its linux-x64
+  archive's SHA-256), and CeeSafe.Web `ceb684c`, its main of 6 Dec. Its latest tagged release, v0.6.0 (20 Nov), is
+  older than the `b14efab` pinned before, without HTTP/3 or `Incoming.stop`, so main is pinned. Nothing in
+  CosmoStore changed with them. Checked with both: `ceesafec check`, `fmt --check`, `test` (676); the S3, TLS, stop
+  and backup smokes; the cluster TLS (40), write (29) and stream (17, and 17 with node 2 on the old binary) smokes.
+- **v0.13.0 re-tagged twice**, on the owner's word, as nothing was published under it: first on the fix above, then
+  on the toolchain's move (that run, cancelled before its publish).
+- **A box's upgrade from 0.4.0, checked:** a store written by v0.4.0 (built from its tag with ceesafec 0.95.46),
+  served by 0.13.0: 201 keys listed as before, objects of 100 B, 5 MiB and 40 MiB (multipart) read back whole, a
+  deleted key, two versions and a tagging kept, a new write and a backup taken, all read again after a restart, and
+  `fsck` clean. The boxes' `serve` command and healthcheck (HTTP/1.0 `GET /`, a 403) answer as before.

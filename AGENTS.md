@@ -83,9 +83,11 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
   holding it has been synced (ADR-0001).
 - All file and directory I/O goes through `DurableFile`/`Fs` (`src/storage/io/durable.cee`), so the fault
   injector and crash model of ADR-0004 cover it. A durability change needs a fault sweep.
-- **Toolchain: ceesafec 0.95.57 or later**, which `ceesafe.toml` requires (`ceesafec = ">=0.95.57"`, CeeSafe ADR 0076):
+- **Toolchain: ceesafec 0.95.65 or later**, which `ceesafe.toml` requires (`ceesafec = ">=0.95.65"`, CeeSafe ADR 0076):
   an older compiler stops at that line.
-  - **What 0.95.57 gives CosmoStore:** the latest release, pinned for its language and tooling as they now stand (the
+  - **What 0.95.65 gives CosmoStore:** the latest release (7 Dec 2026), pinned with CeeSafe.Web's main of the same
+    week; CosmoStore builds, checks and tests with it unchanged.
+  - **What 0.95.57 gives CosmoStore:** the then latest release, pinned for its language and tooling as they now stand (the
     section above is the one `ceesafec new` writes with it): `~x`, tuples as results, `@derive(Equal)`, closures
     called from fields, `out-of-memory = "panic"`, and `ceesafe_check` over a package with its dependencies. CosmoStore
     builds, checks and tests with it unchanged; its code does not use these yet, and new code may.
@@ -110,12 +112,12 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
     - the master key's cells as `[AtomicU64; 4]` (G41, ADR 0198);
     - lib/std's `Crc32` and `Sha1` in place of its own (G26, ADR 0194).
   - **Also since 0.85.1:** `ceesafec test` needs no `-fbracket-depth` (G36, ADR 0195).
-  - **CI** installs the release `CEESAFE_VERSION` names (v0.95.57) in every job; `deploy/pins.env` pins a release's
+  - **CI** installs the release `CEESAFE_VERSION` names (v0.95.65) in every job; `deploy/pins.env` pins a release's
   compiler exactly, with its archive's SHA-256, and CI checks the two agree (ADR-0159).
-  - **CeeSafe.Web** is pinned by commit in `ceesafe.toml` (git dependencies, `b14efab`, its main, which needs
-  0.95.46), and `ceesafe.lock` holds its hash. Move the compiler and CeeSafe.Web together, after `ceesafec check`,
+  - **CeeSafe.Web** is pinned by commit in `ceesafe.toml` (git dependencies, `ceb684c`, its main of 6 Dec 2026;
+  its latest tagged release, v0.6.0, is older than what CosmoStore uses), and `ceesafe.lock` holds its hash. Move the compiler and CeeSafe.Web together, after `ceesafec check`,
   `test` and the smokes pass with them. Work across both repositories adds a `[patch]` to the local checkout while
-  it lasts; CI and `deploy/build.sh` refuse one. Earlier floors, for the record: 0.95.50 (until 6 Dec 2026), 0.95.46 (until 4 Dec 2026), 0.95.40 (until 2 Dec 2026), 0.95.1 (until 1 Dec 2026), 0.94.4 (24 Nov 2026, briefly), 0.94.0 (23 Nov 2026, briefly), 0.90.0, 0.87.0 and 0.85.1 (21 Nov 2026, briefly); 0.54.0 (CI's
+  it lasts; CI and `deploy/build.sh` refuse one. Earlier floors, for the record: 0.95.57 (until 7 Dec 2026), 0.95.50 (until 6 Dec 2026), 0.95.46 (until 4 Dec 2026), 0.95.40 (until 2 Dec 2026), 0.95.1 (until 1 Dec 2026), 0.94.4 (24 Nov 2026, briefly), 0.94.0 (23 Nov 2026, briefly), 0.90.0, 0.87.0 and 0.85.1 (21 Nov 2026, briefly); 0.54.0 (CI's
   v0.56.0 until 21 Nov 2026); 0.44 (`AsyncError.Closed`,
   CeeSafe ADR 0128; 0.27 made its route handlers `Send + Share`, ADR 0084); 0.30.0 adds `Crc32c` on the CPU's instruction (ADR 0089, G31);
   0.36.0 runs `Async.blocking` on a pool of reused threads (ADR 0094, G28); 0.38.0 resizes into zeroed memory, removes
