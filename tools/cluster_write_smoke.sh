@@ -204,7 +204,9 @@ while kill -0 "$putter" 2> /dev/null; do
 done
 for n in 1 2 3; do echo "     node $n: $((${before[$n]} / 1024)) MiB before, $((${peaks[$n]} / 1024)) MiB at most"; done
 wait "$putter"
-check "a 1 GiB PUT through node $other" "$?" 0
+put1g=$?
+check "a 1 GiB PUT through node $other" "$put1g" 0
+[ "$put1g" = 0 ] || sed 's/^/     /' put1g.out
 on "$leader" s3api get-object --bucket wbk --key s1g got.bin > /dev/null 2>&1
 check "its GET through node $leader, whole" "$(openssl dgst -sha256 got.bin | awk '{ print $NF }')" "$sum1g"
 rm -f got.bin

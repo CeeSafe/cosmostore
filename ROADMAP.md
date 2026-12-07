@@ -8811,3 +8811,10 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 
 - **The owner** accepted ADR-0186, closed M59 and chose to release it as v0.13.0: TLS on a cluster's S3 and peer
   ports, SSE-C on a cluster, and PUTs and parts of up to 5 GiB streamed to their shard's leader.
+
+- **The release run (47760850975) failed its check**, and published nothing: with node 2 not yet upgraded, a PUT over
+  64 KiB through an upgraded node, to a shard node 2 led, was streamed to `POST /s3-stream`, which the old node does
+  not have (404), and answered 503 every time. Now a front asks a node `POST /s3-leader` before its first streamed
+  write to it (`takesStreams`), and sends the write whole, the old way, to a node that answers 404. Recorded in
+  `docs/m59-exit-review.md`. Checked: the stream smoke with the old node, 17 of 17; every node upgraded, the stream
+  (17), TLS (40) and write (29) smokes; `ceesafec test`, 676.

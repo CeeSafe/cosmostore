@@ -73,3 +73,23 @@ code and fixed.
   Each is checked by a unit test of its rule, and by reading the code.
 
 **Accepted** (7 Dec 2026): the owner accepted ADR-0186, closed M59 and chose to release it as v0.13.0.
+
+### After acceptance: the release run's mixed-version check
+
+The v0.13.0 tag's release run (47760850975) failed its check, and published nothing. The stream smoke with node 2 on
+the pinned old binary (`OLD_BIN`, a node not yet upgraded) failed 5 of 17 checks: a 40 MiB PUT through an upgraded
+node, whose shard node 2 led, was never done. An upgraded front streamed it to `POST /s3-stream`, which the old node
+answers 404, and the front answered 503 SlowDown, every time it was sent again. In a rolling upgrade, every PUT over
+64 KiB to a shard led by an old node failed until that node was upgraded. CI runs only on tags, so slice 3, which
+began the streaming, was never checked this way; the smokes run by hand here all have every node upgraded.
+
+- **The fix:** before the first streamed write to a node, the front asks it `POST /s3-leader` (for shard 0), a path
+  of the same release (`takesStreams`). 200: it takes streams, and is kept as one. 404: a node not yet upgraded; the
+  write is read whole, up to 64 MiB as before, and sent the old way; asked again a minute after. Any other answer, or
+  none, is not kept, and the write is streamed (it fails as that node's failure, as before).
+- **Checked:** the stream smoke with node 2 on the old binary (`c9d2f0b`, built with ceesafec 0.95.1 and CeeSafe.Web
+  `ccda03a`, as CI builds it): 17 of 17; with every node upgraded: 17; the TLS smoke: 40; the write smoke: 29 (its
+  1 GiB PUT timed out twice at a load average of 50 to 67, other processes' compiles; it passed when the load fell
+  below 10); `ceesafec test`: 676.
+- **The other directions hold:** an old front sends a write whole through `/s3`, which an upgraded leader still
+  serves; extents stay at 64 MiB or less, which an old node's peer port still takes.

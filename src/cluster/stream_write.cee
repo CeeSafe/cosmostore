@@ -118,18 +118,70 @@ async fn readWholeBody(raw: borrow mut RawMessage, exchange: borrow mut Exchange
     return Ok(true);
 }
 
-/// A write for `shard`, its body not yet read: streamed to the shard's leader, this node or another (ADR-0186 §5).
-/// Answers the client.
+/// A write for `shard`, its body not yet read: streamed to the shard's leader, this node or another (ADR-0186 §5), and
+/// the client answered; false, the client not answered, when the leader is a node not yet upgraded, which takes the
+/// write only whole.
 async fn routeWrite(
     shared: borrow NodeShared,
     shard: u32,
     raw: borrow mut RawMessage,
     exchange: borrow mut Exchange,
-) -> Result<void, HandlerError> {
+) -> Result<bool, HandlerError> {
     let target = await leaderToStreamTo(shared, shard);
-    if (target == 0) { return await relay(exchange, streamSlowDown(), false); }
-    if (target == shared.id) { return await leadWriteHere(shared, shard, raw, exchange); }
-    return await streamWrite(shared, shard, target, raw, exchange);
+    if (target == 0) {
+        await relay(exchange, streamSlowDown(), false)?;
+        return Ok(true);
+    }
+    if (target == shared.id) {
+        await leadWriteHere(shared, shard, raw, exchange)?;
+        return Ok(true);
+    }
+    if (!(await takesStreams(shared, target))) { return Ok(false); }
+    await streamWrite(shared, shard, target, raw, exchange)?;
+    return Ok(true);
+}
+
+/// How long a node found not to take a streamed write is taken as one that does not, before it is asked again.
+const STREAMS_RECHECK_MS: u64 = 60000;
+
+/// Whether node `node` takes a streamed write (`STREAM_WRITE_PATH`): a node not yet upgraded, in a rolling upgrade,
+/// does not, and is sent the write whole, as before (the v0.13.0 release's mixed-version check). Known from its answer
+/// to `LEADER_ASK_PATH`, of the same release: 200, it does; 404, it has no such path. Any other answer, or none, is
+/// not kept, and the write is streamed (it fails as the node's failure).
+async fn takesStreams(shared: borrow NodeShared, node: u32) -> bool {
+    for (i in 0..shared.peers.length) {
+        if (shared.peers[i].node == node) {
+            let known = shared.peers[i].streams.load();
+            if (known == 1) { return true; }
+            let now = checkedTruncate<u64>(Clock.unixMillis()) ?? 2;
+            if (known > 1 && now < known + STREAMS_RECHECK_MS) { return false; }
+            let answer = await leaderAskStatus(shared, node);
+            if (answer == 200) {
+                shared.peers[i].streams.store(1);
+                return true;
+            }
+            if (answer == 404) {
+                shared.peers[i].streams.store(if (now > 1) now else 2);
+                return false;
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
+/// The status of node `node`'s answer to `LEADER_ASK_PATH` for shard 0; 0 when it does not answer.
+async fn leaderAskStatus(shared: borrow NodeShared, node: u32) -> u16 {
+    let n = shared.file.node(node) ?? { return 0; };
+    var url = textOf(peerScheme(borrow shared.file));
+    if (appendPeerAddress(mut url, n.peer).isErr() || url.append(LEADER_ASK_PATH).isErr()) { return 0; }
+    var body = Vector<u8>.create();
+    if (body.pushLE(0u32).isErr()) { return 0; }
+    let empty = RawMessage.empty();
+    return match (await exchangeRawWithin(shared, url.view(), borrow empty, Some(LEADER_ASK_PATH), body.view(), 5000)) {
+        Ok(reply) => reply.status,
+        Err(_) => 0,
+    };
 }
 
 /// The leader of `shard`, as this node knows it or as the shard's nodes say, waited for while there is none, for up to
