@@ -26,6 +26,74 @@ const COPY_SOURCE_VERSION_FIELD: StringView = "x-cosmo-copy-source-version";
 /// A streamed write's commit (ADR-0186 §7): the `content-length` its client sent, which its signature may cover,
 /// set by the leader's node since the commit itself has no body.
 const SIGNED_LENGTH_FIELD: StringView = "x-cosmo-signed-length";
+/// When a streamed write's first step began (Unix seconds), which its commit's client signature is checked as of (the
+/// M59 exit review's M3). Only a node sets it: a front drops a client's `x-cosmo-` fields.
+const SIGNED_AT_FIELD: StringView = "x-cosmo-signed-at";
+/// The oldest a commit's SIGNED_AT_FIELD may be: a 5 GiB body at 1 MB/s takes under 90 minutes.
+const SIGNED_AT_MAX_AGE: i64 = 43200;
+
+/// The time `req`'s signature is checked as of: a streamed write's commit's first step's, else `now`.
+fn signedAtOfCommit(req: borrow S3Request, now: i64) -> i64 {
+    if (headerOf(req, COPY_COMMIT_FIELD).isNull()) { return now; }
+    let field = headerOf(req, SIGNED_AT_FIELD) ?? { return now; };
+    let at = (StringView.fromUtf8(field) ?? "").parseInt<i64>() ?? { return now; };
+    return if (at <= now && now - at <= SIGNED_AT_MAX_AGE) at else now;
+}
+
+/// Whether a request with a step's field (a prepare or a commit) is a write that has steps (the M59 exit review's
+/// M1): a PUT of an object or a part, a copy's or a body's. Any other is refused, never done whole outside the gate.
+fn stepFits(req: borrow S3Request) -> bool {
+    if (headerOf(req, COPY_PREPARE_FIELD).isNull() && headerOf(req, COPY_COMMIT_FIELD).isNull()) { return true; }
+    if (req.methodText.view() != "PUT".bytes() || req.key.bytes().length == 0) { return false; }
+    var part = false;
+    var upload = false;
+    for (i in 0..req.query.length) {
+        let name = req.query[i].name.view();
+        if (name == "partNumber".bytes()) {
+            part = true;
+        } else if (name == "uploadId".bytes()) {
+            upload = true;
+        } else if (!(name.length >= 6 && Ascii.equalsIgnoringCase(name[0..6], "x-amz-"))) {
+            return false;
+        }
+    }
+    return part == upload;
+}
+
+/// A prepared write let go at once, by its token, when what follows its first step fails (the M59 exit review's N1):
+/// its reservation and its extents, rather than after PREPARED_COPY_MS. Nothing when its commit took it.
+async fn forgetPrepared(
+    prepared: borrow AsyncMutex<Vector<PreparedCopy>>,
+    store: borrow AsyncMutex<ObjectStore>,
+    token: Slice<u8>,
+) {
+    var reserved: u64 = 0;
+    var gone = Vector<u64>.create();
+    {
+        var guard = match (await prepared.lock()) {
+            Ok(g) => g,
+            Err(_) => { return; }
+        };
+        let list = guard.data();
+        for (i in 0..list.length) {
+            if (list[i].token.view() == token) {
+                let p = list.swapRemove(i);
+                reserved = p.reserved;
+                let _ = gone.extend(p.extents.view());
+                break;
+            }
+        }
+    }
+    if (gone.length == 0 && reserved == 0) { return; }
+    match (await store.lock()) {
+        Ok(g) => {
+            var guard = g;
+            guard.data().unspareExtents(gone.view());
+            guard.data().unreserve(reserved);
+        }
+        Err(_) => {}
+    }
+}
 
 /// A commit's request with its client's length, as it was signed, in place of its own (0): only with the commit's
 /// field, so a request that is not a commit keeps the length it came with.

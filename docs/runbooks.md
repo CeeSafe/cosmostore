@@ -584,7 +584,8 @@ tests (ADR-0142 §2).
   - `E`, `F`: the shard's own work (a large batch, a checkpoint or compaction): its disk is slow.
   - `A`, `B`: another request held the shard's locks.
 - **The peer port** is plain HTTP unless the cluster file says `peer-tls ca=<pem>` (ADR-0186 §2). Every request is
-  signed (HMAC-SHA256 under the secret, with a time and a nonce), so a node takes only messages its peers sent; without
+  signed (HMAC-SHA256 under the secret, with a time and a nonce), so a node takes only messages its peers sent (a
+  streamed write's head is signed before its body is written, and its body in a trailer before it is committed); without
   TLS the traffic itself can be read, so run plain peer ports on a private network. With TLS, a peer whose certificate
   is not the cluster CA's, or does not name its `peer=` address, is not reached: the shards it holds show it as
   unreachable in `cluster-status`. Check its certificate with `openssl s_client -connect <peer> -CAfile ca.pem

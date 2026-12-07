@@ -67,9 +67,9 @@ struct NodeShared {
     /// Writes streamed (ADR-0186 §6): sent by this front to a leader, taken by this node as one, and sent that did not
     /// reach an answer (answered 503 SlowDown).
     /// Two turns for a pushed extent's body, held whole while it is checked and installed (ADR-0186 §11): a node
-    /// takes at most two at a time, however many leaders push to it.
-    extentIntake: [AsyncMutex<u8>; 2];
-    extentTurn: AtomicU64;
+    /// takes at most two at a time, however many leaders push to it. A turn is a value in the channel, taken by
+    /// whichever push comes first (the M59 exit review's M5).
+    extentIntake: Channel<u8>;
     streamedSent: AtomicU64;
     streamedTaken: AtomicU64;
     streamedCut: AtomicU64;
@@ -377,11 +377,7 @@ fn openNode(
         stopEndsAt: AtomicU64.create(0),
         sent: AtomicU64.create(0),
         received: AtomicU64.create(0),
-        extentIntake: [
-            intakeTurn() ?? { return Err(textOf("out of memory")); },
-            intakeTurn() ?? { return Err(textOf("out of memory")); },
-        ],
-        extentTurn: AtomicU64.create(0),
+        extentIntake: intakeTurns() ?? { return Err(textOf("out of memory")); },
         streamedSent: AtomicU64.create(0),
         streamedTaken: AtomicU64.create(0),
         streamedCut: AtomicU64.create(0),
@@ -1076,31 +1072,6 @@ impl Handler<NodeApp> for PeerHandler {
             !isClaim && !isLeaderAsk) {
             return await exchange.send(Status.notFound(), "".bytes());
         }
-        // A pushed extent waits its turn before its body is read (ADR-0186 §11).
-        let turn = truncate<usize>(shared.extentTurn.fetchAdd(1) % 2);
-        var intake = if (isExtent) Some(match (await shared.extentIntake[turn].lock()) {
-            Ok(g) => g,
-            Err(_) => { return Err(HandlerError.Internal); }
-        }) else null;
-        // The body, whole: a batch is decoded only once its signature holds. Its room taken at once when its length is
-        // known, so a 64 MiB extent does not grow to 128 MiB by doubling (ADR-0186 §11).
-        var body = Vector<u8>.create();
-        match (exchange.remaining()) {
-            Some(n) => {
-                if (n <= NODE_MAX_BODY && body.reserve(truncate<usize>(n)).isErr()) {
-                    return Err(HandlerError.Internal);
-                }
-            }
-            null => {}
-        }
-        var buf = Vector<u8>.create();
-        if (buf.resize(65536, 0).isErr()) { return Err(HandlerError.Internal); }
-        while (true) {
-            let n = await exchange.read(mut buf.viewMut()[..])?;
-            if (n == 0) { break; }
-            if ((body.length + n) as u64 > NODE_MAX_BODY) { return await exchange.send(statusOf(413), "".bytes()); }
-            if (body.extend(buf.view()[0..n]).isErr()) { return Err(HandlerError.Internal); }
-        }
         let headers = PeerHeaders {
             cluster: headerCopy(request, "x-cosmo-cluster"),
             node: headerCopy(request, "x-cosmo-node"),
@@ -1121,6 +1092,34 @@ impl Handler<NodeApp> for PeerHandler {
         ).isErr()) {
             let _ = shared.refused.fetchAdd(1);
             return await exchange.send(statusOf(403), "".bytes());
+        }
+        // A pushed extent waits its turn once its headers hold, before its body is read or its room taken (ADR-0186
+        // §11, the M59 exit review's M5).
+        var intake: IntakeTurn? = null;
+        if (isExtent) {
+            match (await shared.extentIntake.recvAsync()) {
+                Ok(Some(_)) => { intake = Some(IntakeTurn { turns: shared.extentIntake.clone() }); }
+                _ => { return Err(HandlerError.Internal); }
+            }
+        }
+        // The body, whole: a batch is decoded only once its signature holds. Its room taken at once when its length is
+        // known, so a 64 MiB extent does not grow to 128 MiB by doubling (ADR-0186 §11).
+        var body = Vector<u8>.create();
+        match (exchange.remaining()) {
+            Some(n) => {
+                if (n <= NODE_MAX_BODY && body.reserve(truncate<usize>(n)).isErr()) {
+                    return Err(HandlerError.Internal);
+                }
+            }
+            null => {}
+        }
+        var buf = Vector<u8>.create();
+        if (buf.resize(65536, 0).isErr()) { return Err(HandlerError.Internal); }
+        while (true) {
+            let n = await exchange.read(mut buf.viewMut()[..])?;
+            if (n == 0) { break; }
+            if ((body.length + n) as u64 > NODE_MAX_BODY) { return await exchange.send(statusOf(413), "".bytes()); }
+            if (body.extend(buf.view()[0..n]).isErr()) { return Err(HandlerError.Internal); }
         }
         let bodyHash = await peerBodyHash(body.view());
         {
@@ -1665,11 +1664,25 @@ async fn reloadNodeKeysIfChanged(r: borrow mut Rotation, shared: borrow NodeShar
     }
 }
 
-/// One of a node's two turns for a pushed extent (ADR-0186 §11).
-fn intakeTurn() -> AsyncMutex<u8>? => match (AsyncMutex<u8>.create(0)) {
-    Ok(m) => Some(m),
-    Err(_) => null,
-};
+/// A node's two turns for a pushed extent (ADR-0186 §11).
+fn intakeTurns() -> Channel<u8>? {
+    let turns = match (Channel<u8>.create(2)) {
+        Ok(c) => c,
+        Err(_) => { return null; }
+    };
+    let _ = turns.trySend(1);
+    let _ = turns.trySend(1);
+    return Some(turns);
+}
+
+/// A pushed extent's turn, given back when it is dropped.
+struct IntakeTurn {
+    turns: Channel<u8>;
+
+    drop {
+        let _ = this.turns.trySend(1);
+    }
+}
 
 /// A TLS front's plain copy on loopback, for the node's own requests to it (ADR-0186 §1).
 struct InternalFront {
@@ -2544,13 +2557,13 @@ fn nodeCommand() -> i32 {
     var front: Server<FrontApp>? = null;
     var loopbackFront: InternalFront? = null;
     if (withS3) {
-        front = match (frontServer(FrontApp { shared: arc.clone() })) {
+        front = match (frontServer(FrontApp { shared: arc.clone(), tls: frontTls.isSome() })) {
             Ok(f) => Some(f),
             Err(_) => { return 1; }
         };
         match (internalFront) {
             Some(l) => {
-                loopbackFront = match (frontServer(FrontApp { shared: arc.clone() })) {
+                loopbackFront = match (frontServer(FrontApp { shared: arc.clone(), tls: false })) {
                     Ok(f) => Some(InternalFront { server: f, listener: l }),
                     Err(_) => { return 1; }
                 };

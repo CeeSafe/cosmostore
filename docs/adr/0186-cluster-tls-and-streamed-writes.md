@@ -89,8 +89,8 @@ said: "Tackle cluster TLS and its 64 MiB body limit".
    multipart upload. `NODE_MAX_BODY` stays for unstreamed peer requests (Raft batches, extents), which are bounded
    anyway.
 9. **When the leader changes mid-body,** the write fails with 503 `SlowDown`, and the client sends it again (every SDK
-   retries it). A write sent again with the same request id is done once. A forward that has started cannot be
-   rerouted: its body has gone.
+   retries it). A forward that has started cannot be rerouted: its body has gone. (A client's resend is a new
+   request, with a new id: a request id makes a forward that a front sends again done once, not a client's.)
 
 **As built, slice 4:**
 - **The commit's length.** A streamed write's commit carries no body, but its client's signature may cover its
@@ -108,6 +108,14 @@ said: "Tackle cluster TLS and its 64 MiB body limit".
   its 64 MiB extent whole, twice over: a leader reached 842 MiB during a 1 GiB PUT. A push now sends its extent from
   its file a piece at a time, hashed for its signature in a first pass, and a node takes at most two pushed extents
   at a time (each is held whole while it is checked and installed). The nodes stay under 190 MiB in the smoke.
+
+**After the exit review** (`docs/m59-exit-review.md`):
+- **The head is signed** in `x-cosmo-head-signature` (the prefix, as of `/s3-stream-head`), and checked, with its
+  nonce admitted, before the leader writes anything; the trailer signs the whole body, checked before the commit.
+- **Only a PutObject or an UploadPart is streamed;** a cluster's S3 server refuses a step's field on anything else.
+- **A commit's signature is checked as of its first step** (`x-cosmo-signed-at`, at most 12 hours old).
+- **SSE-C and `aws:SecureTransport` follow the client's own connection** (`x-cosmo-tls`, set by a TLS front), not
+  the node's.
 
 ### Checks
 

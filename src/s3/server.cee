@@ -149,6 +149,11 @@ fn giveBodyBuffer(app: borrow S3App, b: Vector<u8>) {
     if (b.length == BODY_STEP) { let _ = app.bodyBuffers.trySend(b); }
 }
 
+/// Whether `req` came over TLS end to end (ADR-0186 §4, the M59 exit review's M4): on `serve`, its own listener's; on
+/// a cluster, the client's connection to its node's front, as the front says (TLS_FIELD), and every link after it.
+fn secureOf(app: borrow S3App, req: borrow S3Request) -> bool =>
+    app.secure && (!app.cluster || headerOf(req, TLS_FIELD).isSome());
+
 fn statusOf(code: u16) -> StatusCode => StatusCode.of(code) ?? Status.internalServerError();
 
 /// Takes the store's lock; the guard releases it when dropped.
@@ -434,6 +439,7 @@ async fn serveS3(
     // A streamed write's commit comes without its body: the length its client signed is in a field of the cluster's
     // own, which only a node sets (ADR-0186 §7).
     if (app.cluster) { signedLengthOfCommit(mut req)?; }
+    if (app.cluster && !stepFits(borrow req)) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
     // S3 Tables (ADR-0083 §1): its paths are an S3 bucket's too, so the signature's service decides.
     if (signedForTables(borrow req)) { return await serveTables(app, borrow req, exchange, facts); }
     // An access point's alias, or `<name>-<account>` from its ARN's host, is its bucket (ADR-0076 §2).
@@ -496,7 +502,10 @@ async fn serveS3(
         }
         return await serveSts(app, borrow req, exchange, requestId);
     }
-    let now = Clock.unixMillis() / 1000;
+    // A streamed write's commit is checked as of its first step, which checked its signature as it began: by the time
+    // its body has come, it may be older than 15 minutes (the M59 exit review's M3).
+    let clock = Clock.unixMillis() / 1000;
+    let now = if (app.cluster) signedAtOfCommit(borrow req, clock) else clock;
     // A CreateSession token is checked with the signature it came with; one with none is refused, not passed over
     // (ADR-0080 §4).
     let sessionToken = headerOf(borrow req, EXPRESS_TOKEN_FIELD).isSome();
@@ -520,7 +529,9 @@ async fn serveS3(
             Some(code) => { return Err(S3Fail.Code(code)); }
             null => {}
         }
-        if (bringsCustomerKey(borrow req) && !app.secure) { return Err(S3Fail.Code(S3Code.InvalidRequest)); }
+        if (bringsCustomerKey(borrow req) && !secureOf(app, borrow req)) {
+            return Err(S3Fail.Code(S3Code.InvalidRequest));
+        }
     }
     // The key's rate limit, once it is known whose request it is (ADR-0053).
     match (auth.key) {

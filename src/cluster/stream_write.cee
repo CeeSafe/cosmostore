@@ -4,10 +4,14 @@
 // - **This node leads:** its body goes straight into the shard's S3 server's first step.
 // - **Another node leads:** `POST /s3-stream` on that node's peer port:
 //     body:     u32 shard, u32 n, the request's head (`encodeRaw`, its body empty: n bytes), then the client's body
-//     headers:  x-cosmo-cluster, x-cosmo-node, x-cosmo-time, x-cosmo-nonce (as any peer request), x-cosmo-shard
+//     headers:  x-cosmo-cluster, x-cosmo-node, x-cosmo-time, x-cosmo-nonce (as any peer request), x-cosmo-shard,
+//               and x-cosmo-head-signature, over the prefix (the shard and the head) as of `/s3-stream-head`
 //     trailer:  x-cosmo-signature, over the whole body's SHA-256, as any peer request's signature (ADR-0059 §4)
-//   The leader checks the headers before it reads the body and the signature after it, with the time the request
-//   began, and acts on the write only once the signature holds.
+//   The leader checks the headers before it reads the body; the prefix's signature, admitting the nonce, before it
+//   writes anything; and the trailer's after the body, with the time the request began. Only then does it commit.
+//   So a node takes no head it did not sign for, and no write is published unsigned (the M59 exit review's M2).
+// - **Only a PutObject or an UploadPart** is streamed (`streamableHead`): any other PUT, a bucket's configuration, a
+//   replica or a log delivery, is read whole and done under the gate (the M59 exit review's M1).
 // - **No leader known:** the front waits for one (it holds the shard), or asks the nodes the shard is placed on
 //   (`/s3-leader`), for up to FRONT_WAIT_MS.
 //
@@ -30,6 +34,10 @@ const STREAM_WRITE_MIN: u64 = 65536;
 const SHARD_FIELD: StringView = "x-cosmo-shard";
 /// The streamed write's signature, in its trailer.
 const STREAM_SIGNATURE_FIELD: StringView = "x-cosmo-signature";
+/// The signature of a streamed write's prefix (its shard and head), in a header field: as a peer request's, of the
+/// path STREAM_HEAD_PATH, so it is never one of a whole body's.
+const HEAD_SIGNATURE_FIELD: StringView = "x-cosmo-head-signature";
+const STREAM_HEAD_PATH: StringView = "/s3-stream-head";
 /// A front's question to a node the shard is placed on: which node leads it (u32 shard; the answer u32, 0 for none).
 const LEADER_ASK_PATH: StringView = "/s3-leader";
 /// The longest request head a streamed write's prefix may hold.
@@ -37,14 +45,56 @@ const STREAM_HEAD_MAX: usize = 1048576;
 /// The largest body the front and the peer port take: a PUT's 5 GiB, and its framing (aws-chunked).
 const STREAM_MAX_BODY: u64 = 5368709120 + 67108864;
 
-/// Whether the front streams this request's body (ADR-0186 §5): a PUT that is not a copy, its body longer than
-/// STREAM_WRITE_MIN or of unknown length (`remaining`, the exchange's declared length).
+/// Whether the front streams this request's body (ADR-0186 §5): a PutObject or an UploadPart (`streamableHead`), its
+/// body longer than STREAM_WRITE_MIN or of unknown length (`remaining`, the exchange's declared length).
 fn streamsBody(raw: borrow RawMessage, remaining: u64?) -> bool {
-    if (Methods.parse(raw.method.view()) != Method.Put || rawHasField(raw, "x-amz-copy-source")) { return false; }
+    if (!streamableHead(raw)) { return false; }
     return match (remaining) {
         Some(n) => n > STREAM_WRITE_MIN,
         null => true,
     };
+}
+
+/// Whether a request's head is a write that may be streamed (the M59 exit review's M1): a PUT of an object or a part,
+/// not a copy, its query a part's (or a presigned request's), with no field of the cluster's but those a front sets
+/// on every request. Any other PUT (a bucket's configuration, a replica, a log delivery) is read whole and done under
+/// the gate, as its handler does it whole.
+fn streamableHead(raw: borrow RawMessage) -> bool {
+    if (Methods.parse(raw.method.view()) != Method.Put || rawHasField(raw, "x-amz-copy-source")) { return false; }
+    for (i in 0..raw.names.length) {
+        let n = raw.names[i].view();
+        let cluster = n.length >= 8 && Ascii.equalsIgnoringCase(n[0..8], "x-cosmo-");
+        if (cluster && !Ascii.equalsIgnoringCase(n, "x-cosmo-request") && !Ascii.equalsIgnoringCase(n, PEER_FIELD) &&
+            !Ascii.equalsIgnoringCase(n, TLS_FIELD)) {
+            return false;
+        }
+    }
+    let t = raw.target.view();
+    let q = indexOfFrom(t, "?".bytes(), 0) ?? { return true; };
+    return writeQueryFits(t[q + 1..t.length]);
+}
+
+/// Whether a PUT's query is an object's or a part's: `partNumber` and `uploadId` both or neither, and otherwise only
+/// a presigned request's `X-Amz-` parameters.
+fn writeQueryFits(query: Slice<u8>) -> bool {
+    var part = false;
+    var upload = false;
+    var start = 0usize;
+    while (start < query.length) {
+        let end = indexOfFrom(query, "&".bytes(), start) ?? query.length;
+        let item = query[start..end];
+        let eq = indexOfFrom(item, "=".bytes(), 0) ?? item.length;
+        let name = item[0..eq];
+        if (name == "partNumber".bytes()) {
+            part = true;
+        } else if (name == "uploadId".bytes()) {
+            upload = true;
+        } else if (name.length > 0 && !(name.length >= 6 && Ascii.equalsIgnoringCase(name[0..6], "x-amz-"))) {
+            return false;
+        }
+        start = end + 1;
+    }
+    return part == upload;
 }
 
 /// Reads the client's body whole into `raw.body`: false when it is past FRONT_MAX_BODY.
@@ -287,7 +337,9 @@ async fn streamedFirst(
         }
     }
     // Refused (its signature, its digest, its admission): the answer as it is, nothing kept.
-    if (out.status != 200 || token.length == 0) { return Ok(StreamedStep.Answer(out)); }
+    if (out.status != 200) { return Ok(StreamedStep.Answer(out)); }
+    // A success with no token was not a first step: never answered as done, since nothing went through the gate.
+    if (token.length == 0) { return Ok(StreamedStep.Answer(frontError("InternalError", 500))); }
     return Ok(StreamedStep.Prepared(token, extents));
 }
 
@@ -299,6 +351,7 @@ async fn streamedCommit(
     raw: borrow RawMessage,
     token: Slice<u8>,
     extents: Slice<u64>,
+    preparedAt: i64,
 ) -> Result<RawMessage, NodeFault> {
     var length = Vector<u8>.create();
     match (declaredLength(raw)) {
@@ -307,10 +360,18 @@ async fn streamedCommit(
         }
         null => {}
     }
-    // Empty when the client declared none: the shard's S3 server then keeps the commit's own.
-    let signed = cloneRawWith(raw, SIGNED_LENGTH_FIELD, length.view())?;
+    var when = Vector<u8>.create();
+    if (appendDecimal(mut when, truncate<u64>(preparedAt)).isErr()) { return Err(NodeFault.OutOfMemory); }
+    // Empty when the client declared none: the shard's S3 server then keeps the commit's own. Its signature checked as
+    // of its first step (the M59 exit review's M3): a body that took more than 15 minutes still commits.
+    let lengthed = cloneRawWith(raw, SIGNED_LENGTH_FIELD, length.view())?;
+    let signed = cloneRawWith(borrow lengthed, SIGNED_AT_FIELD, when.view())?;
     let answered = await pushAndCommit(shared, at, borrow signed, token, extents);
-    await releaseOnLeader(borrow shared.slots[at], extents);
+    // Not committed (its push or its commit failed): its reservation and extents let go now, not in 15 minutes (the
+    // M59 exit review's N1). Nothing, when its commit took it.
+    let slot = borrow shared.slots[at];
+    await forgetPrepared(slot.prepared.get(), slot.store.get(), token);
+    await releaseOnLeader(slot, extents);
     return answered;
 }
 
@@ -365,6 +426,7 @@ async fn leadWriteHere(
         ended: false,
         failure: null,
     };
+    let preparedAt = Clock.unixMillis() / 1000;
     let step = await streamedFirst(shared, at, raw, mut source);
     let answer = match (step) {
         Ok(StreamedStep.Answer(a)) => a,
@@ -374,6 +436,7 @@ async fn leadWriteHere(
             raw,
             token.view(),
             extents.view(),
+            preparedAt,
         )) {
             Ok(a) => a,
             Err(_) => streamSlowDown(),
@@ -526,8 +589,33 @@ async fn streamWrite(
         Err(_) => { return Err(HandlerError.Internal); }
     };
     if (!unsignedPeerHeaders(mut request, borrow signing, shard)) { return Err(HandlerError.Internal); }
-    // After its last byte the leader pushes its extents and commits: a wait that grows with the body, at 10 MB/s.
-    let answerMs = answerWaitOf(raw) + (declaredLength(raw) ?? 0) / 10000;
+    // The prefix signed in a field, so the leader takes its head only from this node (the M59 exit review's M2).
+    var prefixHash = Sha256.create();
+    prefixHash.update(prefix.view());
+    let headHash = prefixHash.finish();
+    let headSignature = match (peerSignatureOfHash(
+        signing.secret.view(),
+        "POST",
+        STREAM_HEAD_PATH,
+        signing.digest[..],
+        signing.node,
+        signing.time,
+        signing.nonce[..],
+        headHash[..],
+    )) {
+        Ok(s) => s,
+        Err(_) => { return Err(HandlerError.Internal); }
+    };
+    var headHex = Vector<u8>.create();
+    if (appendHexBytes(mut headHex, headSignature[..]).isErr() || request.header(
+        HEAD_SIGNATURE_FIELD,
+        headHex.view(),
+    ).isErr()) {
+        return Err(HandlerError.Internal);
+    }
+    // After its last byte the leader pushes its extents and commits: a wait that grows with the body, at 10 MB/s; of
+    // its decoded length when it came chunked (the M59 exit review's N3).
+    let answerMs = answerWaitOf(raw) + (declaredLength(raw) ?? decodedLengthOf(raw) ?? 0) / 10000;
     let client = streamWriteClient(borrow shared.file, answerMs) ?? { return Err(HandlerError.Internal); };
     var body = ForwardBody {
         exchange: exchange,
@@ -574,6 +662,35 @@ async fn streamWrite(
     };
 }
 
+/// The length an aws-chunked body declares for its data (`x-amz-decoded-content-length`), if it does.
+fn decodedLengthOf(raw: borrow RawMessage) -> u64? {
+    let field = rawField(raw, "x-amz-decoded-content-length") ?? { return null; };
+    return (StringView.fromUtf8(field) ?? "").parseInt<u64>();
+}
+
+/// Whether a streamed write's trailer signature holds over `bodyHash`, as of `now`: its nonce was admitted with its
+/// prefix's signature, so it is not admitted again.
+fn trailerHolds(shared: borrow NodeShared, headers: borrow PeerHeaders, bodyHash: Slice<u8>, now: i64) -> bool {
+    let claim = match (peerPrecheck(borrow shared.file, shared.id, false, headers, now)) {
+        Ok(c) => c,
+        Err(_) => { return false; }
+    };
+    let expected = match (peerSignatureOfHash(
+        shared.secret.view(),
+        "POST",
+        STREAM_WRITE_PATH,
+        shared.file.digest[..],
+        claim.node,
+        claim.time,
+        claim.nonce[..],
+        bodyHash,
+    )) {
+        Ok(s) => s,
+        Err(_) => { return false; }
+    };
+    return ConstantTime.equal(expected[..], claim.given[..]);
+}
+
 /// A streamed write's headers: a peer request's, but its signature, which goes in the trailer; and its shard.
 fn unsignedPeerHeaders(request: borrow mut ClientRequest, s: borrow StreamSigning, shard: u32) -> bool {
     var cluster = Vector<u8>.create();
@@ -604,12 +721,8 @@ async fn takeStreamedWrite(
         node: headerCopy(request, "x-cosmo-node"),
         time: headerCopy(request, "x-cosmo-time"),
         nonce: headerCopy(request, "x-cosmo-nonce"),
-        signature: Vector<u8>.create(),
+        signature: headerCopy(request, HEAD_SIGNATURE_FIELD),
     };
-    // Its signature is still to come: the precheck sees a well-formed stand-in, and the real one is checked at the end.
-    for (i in 0..64) {
-        if (headers.signature.push('0').isErr()) { return Err(HandlerError.Internal); }
-    }
     if (peerPrecheck(borrow shared.file, shared.id, false, borrow headers, began).isErr()) {
         let _ = shared.refused.fetchAdd(1);
         return await exchange.send(statusOf(403), "".bytes());
@@ -642,10 +755,40 @@ async fn takeStreamedWrite(
             need = 8 + headLength;
         }
     }
+    // The prefix's signature, before anything is written: the head is its sender's, and the nonce admitted now, so a
+    // stream is taken once (the M59 exit review's M2).
+    var prefixHash = Sha256.create();
+    prefixHash.update(got.view()[0..8 + headLength]);
+    let headHash = prefixHash.finish();
+    var headChecked: Result<u32, PeerRefusal> = Err(PeerRefusal.Malformed);
+    {
+        var guard = match (await shared.nonces.lock()) {
+            Ok(g) => g,
+            Err(_) => { return Err(HandlerError.Internal); }
+        };
+        headChecked = checkPeerRequestOfHash(
+            borrow shared.file,
+            shared.secret.view(),
+            shared.id,
+            false,
+            "POST",
+            STREAM_HEAD_PATH,
+            borrow headers,
+            headHash[..],
+            began,
+            mut guard.data(),
+        );
+    }
+    if (headChecked.isErr()) {
+        let _ = shared.refused.fetchAdd(1);
+        return await exchange.send(statusOf(403), "".bytes());
+    }
     let raw = match (decodeRaw(got.view()[8..8 + headLength])) {
         Ok(r) => r,
         Err(_) => { return await exchange.send(Status.badRequest(), "".bytes()); }
     };
+    // Only what a front streams (the M59 exit review's M1).
+    if (!streamableHead(borrow raw)) { return await exchange.send(Status.badRequest(), "".bytes()); }
     var pending = Vector<u8>.create();
     if (pending.extend(got.view()[8 + headLength..got.length]).isErr()) { return Err(HandlerError.Internal); }
     var source = ExchangeSource {
@@ -658,6 +801,7 @@ async fn takeStreamedWrite(
         ended: false,
         failure: null,
     };
+    let preparedAt = Clock.unixMillis() / 1000;
     let step = await streamedFirst(shared, at, borrow raw, mut source);
     // All of the body, so that its signature can be checked, whatever came of the first step.
     let drained = await source.drain();
@@ -670,29 +814,14 @@ async fn takeStreamedWrite(
         }
     }
     headers.signature = signature;
-    var checked: Result<u32, PeerRefusal> = Err(PeerRefusal.Malformed);
-    if (drained.isOk()) {
-        var guard = match (await shared.nonces.lock()) {
-            Ok(g) => g,
-            Err(_) => { return Err(HandlerError.Internal); }
-        };
-        checked = checkPeerRequestOfHash(
-            borrow shared.file,
-            shared.secret.view(),
-            shared.id,
-            false,
-            "POST",
-            STREAM_WRITE_PATH,
-            borrow headers,
-            bodyHash[..],
-            began,
-            mut guard.data(),
-        );
-    }
-    if (checked.isErr()) {
-        // Nothing done: a prepared write's extents let go, and the prepared write itself expires.
+    let checked = drained.isOk() && trailerHolds(shared, borrow headers, bodyHash[..], began);
+    if (!checked) {
+        // Nothing done: a prepared write let go, its reservation and extents.
         match (borrow step) {
-            Ok(StreamedStep.Prepared(_, extents)) => { await releaseOnLeader(borrow shared.slots[at], extents.view()); }
+            Ok(StreamedStep.Prepared(token, _)) => {
+                let slot = borrow shared.slots[at];
+                await forgetPrepared(slot.prepared.get(), slot.store.get(), token.view());
+            }
             _ => {}
         }
         let _ = shared.refused.fetchAdd(1);
@@ -707,6 +836,7 @@ async fn takeStreamedWrite(
             borrow raw,
             token.view(),
             extents.view(),
+            preparedAt,
         )) {
             Ok(a) => a,
             Err(_) => { return Err(HandlerError.Internal); }

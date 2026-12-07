@@ -8789,3 +8789,20 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   - `ceesafec test` (673), the cluster S3 smoke (266), the TLS smoke (40), the stream smoke (17), the cluster smoke
     (6), the stop smoke (28), the S3 smoke; three chaos runs of 60 s, all linearizable.
 - **Next:** slice 5, M59's exit review, then v0.13.0.
+
+### 7 Dec 2026: M59 slice 5, the exit review (docs/m59-exit-review.md)
+
+- **The review:** an independent read of `c455dad..eca6f3d` found 5 defects that mattered and 6 nits. All 5 were
+  confirmed and fixed:
+  - M1, only a PutObject or an UploadPart is streamed: a chunked tagging, policy or replica PUT had run whole outside
+    the gate and been answered before it was synced;
+  - M2, a streamed head is signed (`x-cosmo-head-signature`) and checked, its nonce admitted, before anything is
+    written;
+  - M3, a commit's client signature is checked as of its first step (`x-cosmo-signed-at`), so an upload of more than
+    15 minutes commits;
+  - M4, SSE-C and `aws:SecureTransport` follow the client's own connection (`x-cosmo-tls`), not the node's;
+  - M5, a pushed extent's headers are checked before it takes an intake turn, which is whichever of two is free.
+- **The nits:** N1 to N3, N5 and N6 are fixed; N4 is recorded, not confirmed.
+- **Checked:** 676 unit tests, with 3 new; every cluster smoke, the S3 smoke and the `serve` TLS smoke; three chaos
+  runs, all linearizable.
+- **Next:** the owner's acceptance of ADR-0186 and M59's close, and v0.13.0 if they want it.

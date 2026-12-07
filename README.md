@@ -305,7 +305,7 @@ Compared with AWS ([full comparison](docs/comparison.md)):
 
 **On a cluster:**
 - a PUT of up to 5 GiB, and a part of up to 5 GiB, as on S3; other request bodies of at most 64 MiB;
-- SSE-C only with both the S3 port and the peer port over TLS (ADR-0186);
+- SSE-C only with both the S3 port and the peer port over TLS, from a client connected over TLS (ADR-0186);
 - no rate limits, audit log or online backups.
 
 **Platforms:** Linux and macOS. Windows is not supported.

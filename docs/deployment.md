@@ -452,7 +452,7 @@ leader.
 - **Clocks** must be within 60 s of each other (run NTP).
 - **The S3 port of a cluster takes TLS** as `serve` does: give each node `--tls-cert <pem> --tls-key <pem>` (its own
   certificate, naming the address clients use), and `--http2` to offer HTTP/2 by ALPN. The files are reloaded when
-  they change (ADR-0186). SSE-C is taken when both the S3 port and the peer port are over TLS, else refused, since
+  they change (ADR-0186). SSE-C is taken when both the S3 port and the peer port are over TLS and the client connected over TLS, else refused, since
   its keys would cross a plain link.
 - **Request bodies:** a PUT or a part of up to 5 GiB, as on S3, streamed to its shard's leader and written there as
   it arrives (ADR-0186): a node holds buffers, not bodies, and at most two pushed 64 MiB extents at a time. Other
