@@ -8830,3 +8830,8 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   served by 0.13.0: 201 keys listed as before, objects of 100 B, 5 MiB and 40 MiB (multipart) read back whole, a
   deleted key, two versions and a tagging kept, a new write and a backup taken, all read again after a restart, and
   `fsck` clean. The boxes' `serve` command and healthcheck (HTTP/1.0 `GET /`, a 403) answer as before.
+- **Released:** tag `v0.13.0` at `10b4eb4`; run 47798232098 green (check, perf, publish). Image
+  `ghcr.io/ceesafe/cosmostore:0.13.0` (and `latest`), `sha256:30dd1f6b92a2b40754cbde47cf4fefe474af2bee88f1778d5a1c017a9fb1bad9`.
+- **On both production boxes** (the owner: "Go ahead deploy v0.13.0"), from 0.4.0, each after a backup taken by
+  0.4.0: binfadel at 12:01Z (opened in 0.28 s, 128,410 objects) and hanan at 12:02Z (opened in 3.0 s, 1,116,208
+  objects); healthy after 6 s, no error in their logs. A rollback is the 0.4.0 image and that backup restored.
