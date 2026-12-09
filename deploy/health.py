@@ -21,7 +21,10 @@ mail the API does not take leaves the state as it was, so the next run sends it 
 itself failed (a bad config); a failing check is not a failing run.
 
 The config is KEY=VALUE lines (# comments, values optionally quoted):
-  BOX, PEER                   this box and the one whose copies it keeps
+  BOX, PEER                   this box and the one whose copies it keeps (PEER needed only with the copy check)
+  CHECKS_OFF                  checks not run on this box, comma-separated: e.g. `backup,copy` on a box that takes no
+                              backups and keeps no one's copies. Not run means no line, no mail, nothing on the bus;
+                              the weekly summary names them. The server check cannot be turned off.
   ADMIN                       the command that runs `cosmostore admin` (default: docker exec cosmostore cosmostore admin)
   ENDPOINT, CREDENTIALS       as ADMIN reaches the server
   DATA                        the volume to watch (default /data)
@@ -64,12 +67,21 @@ def read_config(path):
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
             conf[key.strip()] = value
-    for key in ["BOX", "PEER", "ENDPOINT", "CREDENTIALS", "MAIL_API", "MAIL_TOKEN", "MAIL_FROM", "MAIL_TO"]:
+    off = [c.strip() for c in conf.get("CHECKS_OFF", "").split(",") if c.strip()]
+    for check in off:
+        if check not in CHECKS:
+            sys.exit("health: CHECKS_OFF names %s, which is not a check (%s)" % (check, ", ".join(CHECKS)))
+    if "server" in off:
+        sys.exit("health: the server check cannot be turned off")
+    conf["CHECKS"] = [c for c in CHECKS if c not in off]
+    needed = ["BOX", "ENDPOINT", "CREDENTIALS", "MAIL_API", "MAIL_TOKEN", "MAIL_FROM", "MAIL_TO"]
+    for key in needed + (["PEER"] if "copy" in conf["CHECKS"] else []):
         if not conf.get(key):
             sys.exit("health: the config needs %s" % key)
     conf.setdefault("ADMIN", "docker exec cosmostore cosmostore admin")
     conf.setdefault("DATA", "/data")
-    conf.setdefault("COPIES_DIR", "/data/cosmostore-copies/" + conf["PEER"])
+    if conf.get("PEER"):
+        conf.setdefault("COPIES_DIR", "/data/cosmostore-copies/" + conf["PEER"])
     conf.setdefault("BACKUP_UNIT", "cosmostore-backup.service")
     conf.setdefault("STATE_DIR", "/var/lib/cosmostore-health")
     conf.setdefault("LOGS", "docker logs --since {since} cosmostore")
@@ -158,7 +170,7 @@ def check_all(conf, state, now):
     try:
         check_into(conf, state, now, results)
     except Exception as e:  # noqa: a guard, by design
-        for check in CHECKS:
+        for check in conf["CHECKS"]:
             results.setdefault(check, ("unknown", "the check raised %s: %s" % (type(e).__name__, e)))
     results.setdefault("logsRead", None)
     return results
@@ -176,34 +188,10 @@ def check_into(conf, state, now, results):
     else:
         results["journal"] = ("ok", "the journal has not failed")
 
-    max_backup = number(conf, "BACKUP_MAX_HOURS", 26) * 3600
-    unit = backup_unit_result(conf)
-    if stats is None:
-        results["backup"] = ("unknown", "the server does not answer")
-    elif not stats.get("backupDir"):
-        results["backup"] = ("fail", "the server takes no backups (no --backup-dir)")
-    elif stats.get("lastBackupError"):
-        results["backup"] = ("fail", "the server: " + str(stats["lastBackupError"]))
-    elif not stats.get("lastBackup"):
-        results["backup"] = ("fail", "no backup yet")
-    else:
-        last = stats["lastBackup"]
-        age = now - last.get("takenMillis", 0) / 1000.0
-        if age > max_backup:
-            results["backup"] = ("fail", "the last backup, %s, is %s old" % (last.get("name"), hours(age)))
-        elif not unit.startswith("success"):
-            results["backup"] = ("fail", "the last backup run ended in %s (journalctl -u %s)" % (unit, conf["BACKUP_UNIT"]))
-        else:
-            results["backup"] = ("ok", "the last backup, %s, is %s old" % (last.get("name"), hours(age)))
-
-    max_copy = number(conf, "COPY_MAX_HOURS", 26) * 3600
-    copy = newest_copy(conf)
-    if copy is None:
-        results["copy"] = ("fail", "no complete copy from %s in %s" % (conf["PEER"], conf["COPIES_DIR"]))
-    elif now - copy[1] > max_copy:
-        results["copy"] = ("fail", "the newest copy from %s, %s, is %s old" % (conf["PEER"], copy[0], hours(now - copy[1])))
-    else:
-        results["copy"] = ("ok", "the newest copy from %s, %s, is %s old" % (conf["PEER"], copy[0], hours(now - copy[1])))
+    if "backup" in conf["CHECKS"]:
+        check_backup(conf, stats, now, results)
+    if "copy" in conf["CHECKS"]:
+        check_copy(conf, now, results)
 
     try:
         v = os.statvfs(conf["DATA"])
@@ -237,6 +225,39 @@ def check_into(conf, state, now, results):
     # The next run reads from when this one began to read: a line is never lost, at most read twice.
     results["logsRead"] = started
     return results
+
+
+def check_backup(conf, stats, now, results):
+    max_backup = number(conf, "BACKUP_MAX_HOURS", 26) * 3600
+    unit = backup_unit_result(conf)
+    if stats is None:
+        results["backup"] = ("unknown", "the server does not answer")
+    elif not stats.get("backupDir"):
+        results["backup"] = ("fail", "the server takes no backups (no --backup-dir)")
+    elif stats.get("lastBackupError"):
+        results["backup"] = ("fail", "the server: " + str(stats["lastBackupError"]))
+    elif not stats.get("lastBackup"):
+        results["backup"] = ("fail", "no backup yet")
+    else:
+        last = stats["lastBackup"]
+        age = now - last.get("takenMillis", 0) / 1000.0
+        if age > max_backup:
+            results["backup"] = ("fail", "the last backup, %s, is %s old" % (last.get("name"), hours(age)))
+        elif not unit.startswith("success"):
+            results["backup"] = ("fail", "the last backup run ended in %s (journalctl -u %s)" % (unit, conf["BACKUP_UNIT"]))
+        else:
+            results["backup"] = ("ok", "the last backup, %s, is %s old" % (last.get("name"), hours(age)))
+
+
+def check_copy(conf, now, results):
+    max_copy = number(conf, "COPY_MAX_HOURS", 26) * 3600
+    copy = newest_copy(conf)
+    if copy is None:
+        results["copy"] = ("fail", "no complete copy from %s in %s" % (conf["PEER"], conf["COPIES_DIR"]))
+    elif now - copy[1] > max_copy:
+        results["copy"] = ("fail", "the newest copy from %s, %s, is %s old" % (conf["PEER"], copy[0], hours(now - copy[1])))
+    else:
+        results["copy"] = ("ok", "the newest copy from %s, %s, is %s old" % (conf["PEER"], copy[0], hours(now - copy[1])))
 
 
 def send_mail(conf, subject, body):
@@ -292,7 +313,7 @@ def record(conf, results, now):
     months) it is renamed health.jsonl.1, which the publisher finishes by its inode before it starts the new file.
     The log check's line is an event ("event": true): bad lines seen in this run, not a state that later clears."""
     lines = []
-    for check in CHECKS:
+    for check in conf["CHECKS"]:
         status, detail = results[check]
         line = {"subject": "cosmostore.%s.health.%s" % (conf["BOX"], check), "box": conf["BOX"], "check": check,
                 "status": status, "detail": detail, "at": iso(now)}
@@ -332,7 +353,7 @@ def checks(conf):
     remind = number(conf, "REMIND_HOURS", 24) * 3600
     # A check that cannot be told for REMIND_HOURS is mailed as failing (the M49 exit review): an alert that cannot
     # run is itself a problem.
-    for check in CHECKS:
+    for check in conf["CHECKS"]:
         status, detail = results[check]
         entry = state["checks"].get(check, {"status": "ok"})
         if status == "unknown":
@@ -350,12 +371,12 @@ def checks(conf):
             else:
                 state.setdefault("logQuiet", {})[name] = quiet + len(lines)
     try:
-        record(conf, {c: (results[c][0], log_detail(results[c][1])) for c in CHECKS}, now)
+        record(conf, {c: (results[c][0], log_detail(results[c][1])) for c in conf["CHECKS"]}, now)
     except OSError as e:
         # The record is not the alert: a full disk must still be mailed (the M49 exit review).
         print("health: the JSON lines were not kept: %s" % e)
     failing, cleared, reminders = [], [], []
-    for check in CHECKS:
+    for check in conf["CHECKS"]:
         status, detail = results[check]
         if status == "unknown":
             continue
@@ -394,14 +415,14 @@ def checks(conf):
             word = "cleared" if check in cleared else ("still failing" if check in reminders else "FAILING")
             body.append("%s: %s\n  %s" % (check, word, detail.replace("\n", "\n  ")))
         body += ["", "Every check now:"]
-        for check in CHECKS:
+        for check in conf["CHECKS"]:
             status, detail = results[check]
             body.append("  %-8s %-7s %s" % (check, status, log_detail(detail).split("\n")[0]))
         if not send_mail(conf, subject, "\n".join(body) + "\n"):
             # Nothing recorded: the next run finds the same changes and mails them, the log's lines too. The run
             # fails, so the timer's unit shows it (the M49 exit review).
             return 1
-    for check in CHECKS:
+    for check in conf["CHECKS"]:
         status, detail = results[check]
         entry = state["checks"].get(check, {"status": "ok"})
         if status == "unknown":
@@ -431,10 +452,10 @@ def summary(conf):
     now = now_of(conf)
     state = load_state(conf)
     results = check_all(conf, dict(state, logsSince=iso(now - 7 * 86400)), now)
-    failing = [c for c in CHECKS if results[c][0] == "fail"]
+    failing = [c for c in conf["CHECKS"] if results[c][0] == "fail"]
     subject = "[cosmostore %s] weekly: %s" % (conf["BOX"], "all well" if not failing else "FAILING: " + ", ".join(failing))
     body = ["cosmostore on %s, the week to %s." % (conf["BOX"], iso(now)), ""]
-    for check in CHECKS:
+    for check in conf["CHECKS"]:
         status, detail = results[check]
         body.append("%-8s %-7s %s" % (check, status, log_detail(detail).replace("\n", "\n" + " " * 17)))
     try:
@@ -443,14 +464,18 @@ def summary(conf):
         body += ["", "Backups here:"] + ["  %s (%s extents)" % (b.get("name"), b.get("extents")) for b in backups]
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
         body += ["", "Backups here: the server did not list them."]
-    try:
-        copies = sorted(n for n in os.listdir(conf["COPIES_DIR"]) if COPY_NAME.match(n))
-        body += ["", "Copies from %s here:" % conf["PEER"]]
-        for n in copies:
-            taken = datetime.datetime.strptime(n[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
-            body.append("  %s (%s old)" % (n, hours(now - taken.timestamp())))
-    except OSError:
-        body += ["", "Copies from %s: none here." % conf["PEER"]]
+    if "copy" in conf["CHECKS"]:
+        try:
+            copies = sorted(n for n in os.listdir(conf["COPIES_DIR"]) if COPY_NAME.match(n))
+            body += ["", "Copies from %s here:" % conf["PEER"]]
+            for n in copies:
+                taken = datetime.datetime.strptime(n[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+                body.append("  %s (%s old)" % (n, hours(now - taken.timestamp())))
+        except OSError:
+            body += ["", "Copies from %s: none here." % conf["PEER"]]
+    off = [c for c in CHECKS if c not in conf["CHECKS"]]
+    if off:
+        body += ["", "Turned off on this box (CHECKS_OFF): %s." % ", ".join(off)]
     return 0 if send_mail(conf, subject, "\n".join(body) + "\n") else 1
 
 

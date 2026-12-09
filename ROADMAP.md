@@ -8843,3 +8843,12 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
   ignore them as they do SIGHUP (`isStop`: only SIGTERM and SIGINT stop), so a stray `kill -USR1` neither kills nor
   drains a server. Checked: `ceesafec check`, `fmt --check`, `test` (677, one new); the S3 (972), stop (30, two new:
   SIGUSR1 and SIGUSR2 ignored, still serving) and TLS (74) smokes.
+
+### 9 Dec 2026: health checks that a box can turn off (for kinan)
+
+- **kinan joined the boxes** (zatca-deploy 9b21613, by the cee-proxy session): cosmostore 0.13.0 in place of
+  CosmoS3, and, on the owner's word, no off-box backup for now. `deploy/health.py` would then fail its backup and copy
+  checks from the first run, and remind every 24 h.
+- **`CHECKS_OFF`** in `health.conf` (e.g. `backup,copy`) turns checks off on a box: not run, no JSON line, no mail,
+  nothing on the alert bus; the weekly summary names them. `PEER` is needed only with the copy check. The server
+  check cannot be turned off, and a name that is not a check is refused. `health_test.sh`: 41 passed (7 new).

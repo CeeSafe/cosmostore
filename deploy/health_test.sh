@@ -229,6 +229,31 @@ check "the weekly summary" "$(lastsubject)" "[cosmostore testbox] weekly: all we
 check "listing the backups and the copies" \
     "$(tail -1 "$work/mails.jsonl" | python3 -c 'import json,sys; b=json.load(sys.stdin)["TextBody"]; print("Backups here:" in b, "Copies from peerbox here:" in b)')" "True True"
 
+# A box with no backups and no peer (kinan): CHECKS_OFF=backup,copy, no PEER. 27 h on, when both would fail, it
+# mails nothing and sends four lines; the summary names the two it does not run.
+conf "NOW=$((now + 27 * 3600))" "CHECKS_OFF=backup, copy" "STATE_DIR=$work/state-off"
+sed -i.bak -e '/^PEER=/d' -e '/^COPIES_DIR=/d' "$work/health.conf"
+before=$(mails)
+health
+check "backup and copy off, no PEER: the run succeeds" "$?" 0
+check "and mails nothing, though both would fail" "$(mails)" "$before"
+check "four lines, none for backup or copy" \
+    "$(wc -l < "$work/state-off/health.jsonl" | tr -d ' ') $(grep -c '"check": "\(backup\|copy\)"' "$work/state-off/health.jsonl")" "4 0"
+health --summary
+check "its summary: all well, naming the two off, no copies" \
+    "$(tail -1 "$work/mails.jsonl" | python3 -c 'import json,sys; m=json.load(sys.stdin); b=m["TextBody"]; print(m["Subject"], "(CHECKS_OFF): backup, copy." in b, "Copies from" in b, "\nbackup " in b)')" \
+    "[cosmostore testbox] weekly: all well True False False"
+conf "NOW=$now" "STATE_DIR=$work/state-off"
+sed -i.bak -e '/^PEER=/d' "$work/health.conf"
+health
+check "no PEER with the copy check on: the config is refused" "$? $(grep -c 'needs PEER' "$work/run.out")" "1 1"
+conf "NOW=$now" "CHECKS_OFF=backups" "STATE_DIR=$work/state-off"
+health
+check "CHECKS_OFF naming no check: refused" "$? $(grep -c 'not a check' "$work/run.out")" "1 1"
+conf "NOW=$now" "CHECKS_OFF=server" "STATE_DIR=$work/state-off"
+health
+check "the server check cannot be turned off" "$?" 1
+
 kill "$server"; wait "$server" 2> /dev/null; server=
 echo "health test: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

@@ -510,6 +510,9 @@ server's token).
   - **disk:** `/data` has at least 15 % free;
   - **log:** no `journal failed`, `maintenance failed`, `backup failed`, `ended short` or `replica was refused` line
     since the last run.
+  - **A box without backups** (kinan, which takes none and keeps no one's copies, on the owner's word) has
+    `CHECKS_OFF=backup,copy` and no `PEER` in its config: those two are not run, mailed or sent to the bus, and its
+    weekly summary names them as turned off.
 - **The mail:**
   - `[cosmostore <box>] FAILING: <checks>` when a check fails, `still failing` every 24 h, `cleared` when it clears;
   - a bad log line is mailed once, with the lines;
