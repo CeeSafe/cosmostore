@@ -115,6 +115,12 @@ kill -HUP "$server"
 sleep 0.5
 check "SIGHUP: still serving" "$(aws s3api head-object --bucket stop --key small-1 > /dev/null 2>&1 && echo serving)" serving
 check "a line: SIGHUP ignored" "$(grep -c 'SIGHUP ignored' "$work/server.log")" 1
+# SIGUSR1 and SIGUSR2 too (since ceesafec 0.95.72 a subscription keeps them, CeeSafe ADR 0326; they used to end it).
+kill -USR1 "$server"
+kill -USR2 "$server"
+sleep 0.5
+check "SIGUSR1, SIGUSR2: still serving" "$(aws s3api head-object --bucket stop --key small-1 > /dev/null 2>&1 && echo serving)" serving
+check "lines: SIGUSR1 and SIGUSR2 ignored" "$(grep -c 'SIGUSR[12] ignored' "$work/server.log")" 2
 since=$(date +%s)
 kill -INT "$server"
 waitExit

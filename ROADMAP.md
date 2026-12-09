@@ -8835,3 +8835,11 @@ All are fixed here except the ones `docs/m19-exit-review.md` records.
 - **On both production boxes** (the owner: "Go ahead deploy v0.13.0"), from 0.4.0, each after a backup taken by
   0.4.0: binfadel at 12:01Z (opened in 0.28 s, 128,410 objects) and hanan at 12:02Z (opened in 3.0 s, 1,116,208
   objects); healthy after 6 s, no error in their logs. A rollback is the 0.4.0 image and that backup restored.
+- **The toolchain moved again, on the owner's word** ("pin the latest release of ceeproxy 0.1.16 and CeeSafe.Web's
+  latest"): ceesafec 0.95.72, the latest release (the floor, CI's `CEESAFE_VERSION`, `deploy/pins.env` with its
+  linux-x64 archive's SHA-256), and CeeSafe.Web `46dc373`, its main of 9 Dec (Web ADR 0032, HTTP/2 upload windows),
+  as cee-proxy 0.1.16 is built with. 0.95.72's `ProcessSignal` has `User1` and `User2` (CeeSafe ADR 0326): a
+  subscribed program now receives SIGUSR1 and SIGUSR2, which before ended it at once. `serve` and `node` note and
+  ignore them as they do SIGHUP (`isStop`: only SIGTERM and SIGINT stop), so a stray `kill -USR1` neither kills nor
+  drains a server. Checked: `ceesafec check`, `fmt --check`, `test` (677, one new); the S3 (972), stop (30, two new:
+  SIGUSR1 and SIGUSR2 ignored, still serving) and TLS (74) smokes.

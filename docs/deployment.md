@@ -37,7 +37,7 @@ dependency commits and the SHA-256 of the generated C. Pin production by digest 
 ### From source
 
 You need:
-- `ceesafec` 0.95.65 or later (`ceesafe.toml`);
+- `ceesafec` 0.95.72 or later (`ceesafe.toml`);
 - git and a C compiler;
 - OpenSSL 3.5 or later (on macOS, Homebrew's `openssl@3`), which QUIC's TLS needs (ADR-0184).
 

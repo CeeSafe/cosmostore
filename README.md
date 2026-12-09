@@ -53,7 +53,7 @@ docker run -d --init --name cosmostore -p 9000:9000 -v "$PWD/cosmo:/srv" \
   ghcr.io/ceesafe/cosmostore:0.13.0 serve /srv/data 0.0.0.0:9000 /srv/credentials
 ```
 
-From source (`ceesafec` 0.95.65 or later, a C compiler, OpenSSL 3.5 or later):
+From source (`ceesafec` 0.95.72 or later, a C compiler, OpenSSL 3.5 or later):
 
 ```sh
 git clone https://github.com/CeeSafe/cosmostore.git && cd cosmostore
@@ -202,7 +202,7 @@ Its other options:
 ## Building and testing
 
 You need:
-- `ceesafec` 0.95.65 or later (`ceesafe.toml`; releases are built with exactly the compiler in
+- `ceesafec` 0.95.72 or later (`ceesafe.toml`; releases are built with exactly the compiler in
   `deploy/pins.env`);
 - git and a C compiler;
 - OpenSSL 3.5 or later (on macOS, Homebrew's `openssl@3`), which QUIC's TLS needs (ADR-0184).
