@@ -123,6 +123,19 @@ check "all well: the run succeeds" "$?" 0
 check "and mails nothing" "$(mails)" 0
 check "it writes a JSON line per check, NATS subjects" \
     "$(grep -c '"subject": "cosmostore.testbox.health.' "$work/state/health.jsonl")" 6
+check "the log's line is an event" "$(grep -c '"check": "log".*"event": true' "$work/state/health.jsonl")" 1
+# The alert bus's publisher reads the file from its saved offset: it is only appended to, and past ROTATE_BYTES
+# renamed health.jsonl.1, so the inode tells the publisher which file its offset is in.
+inode=$(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino)' "$work/state/health.jsonl")
+health
+check "a second run appends: 12 lines, the same file" \
+    "$(wc -l < "$work/state/health.jsonl" | tr -d ' ') $(python3 -c 'import os,sys; print(os.stat(sys.argv[1]).st_ino == int(sys.argv[2]))' "$work/state/health.jsonl" "$inode")" \
+    "12 True"
+conf "NOW=$now" "ROTATE_BYTES=100"
+health
+check "past ROTATE_BYTES: the old lines in health.jsonl.1, 6 new ones" \
+    "$(wc -l < "$work/state/health.jsonl.1" | tr -d ' ') $(wc -l < "$work/state/health.jsonl" | tr -d ' ')" "12 6"
+conf "NOW=$now"
 
 # The server stops: one mail; a second run, none; it starts again: cleared.
 kill "$server"; wait "$server" 2> /dev/null

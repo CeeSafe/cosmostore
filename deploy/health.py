@@ -13,7 +13,8 @@ The checks:
   log      no bad line in the server's log since the last run; mailed once with the lines, never "cleared"
 
 Each result is also a JSON line, {"subject": "cosmostore.<box>.health.<check>", "box", "check", "status", "detail",
-"at"}, printed and appended to STATE_DIR/health.jsonl: the shape a NATS publisher would send (ADR-0163 §2).
+"at"} (the log's with "event": true), printed and appended to STATE_DIR/health.jsonl, which the alert bus's
+publisher on the box sends on (ADR-0163 §2; zatca-deploy ops/alerts).
 
 The mail goes through the mail server's transactional API (Postmark's: POST MAIL_API with X-Postmark-Server-Token). A
 mail the API does not take leaves the state as it was, so the next run sends it again. Exit status 0 unless the run
@@ -31,6 +32,7 @@ The config is KEY=VALUE lines (# comments, values optionally quoted):
   STATE_DIR                   default /var/lib/cosmostore-health
   LOGS                        the command that prints the server's log since {since} (RFC 3339)
                               (default: docker logs --since {since} cosmostore)
+  ROTATE_BYTES                health.jsonl is renamed health.jsonl.1 past this size (default 2 MB)
   SYSTEMCTL                   default systemctl (tests set a stand-in)
   NOW                         Unix seconds, for tests; default the clock
 """
@@ -285,23 +287,29 @@ def save_state(conf, state):
 
 
 def record(conf, results, now):
-    """The results as JSON lines: printed, and kept in STATE_DIR/health.jsonl (its last 2000 lines)."""
+    """The results as JSON lines: printed, and appended to STATE_DIR/health.jsonl, the file the alert bus's publisher
+    sends from its saved offset (zatca-deploy ops/alerts). Only ever appended to; past ROTATE_BYTES (2 MB, some two
+    months) it is renamed health.jsonl.1, which the publisher finishes by its inode before it starts the new file.
+    The log check's line is an event ("event": true): bad lines seen in this run, not a state that later clears."""
     lines = []
     for check in CHECKS:
         status, detail = results[check]
-        lines.append(json.dumps({"subject": "cosmostore.%s.health.%s" % (conf["BOX"], check), "box": conf["BOX"],
-                                 "check": check, "status": status, "detail": detail, "at": iso(now)}))
+        line = {"subject": "cosmostore.%s.health.%s" % (conf["BOX"], check), "box": conf["BOX"], "check": check,
+                "status": status, "detail": detail, "at": iso(now)}
+        if check == "log":
+            line["event"] = True
+        lines.append(json.dumps(line))
     for line in lines:
         print(line)
+    os.makedirs(conf["STATE_DIR"], mode=0o700, exist_ok=True)
     path = os.path.join(conf["STATE_DIR"], "health.jsonl")
     try:
-        with open(path) as f:
-            kept = f.read().splitlines()[-(2000 - len(lines)):]
+        if os.path.getsize(path) > number(conf, "ROTATE_BYTES", 2 * 1024 * 1024):
+            os.replace(path, path + ".1")
     except OSError:
-        kept = []
-    os.makedirs(conf["STATE_DIR"], mode=0o700, exist_ok=True)
-    with open(path, "w") as f:
-        f.write("\n".join(kept + lines) + "\n")
+        pass
+    with open(path, "a") as f:
+        f.write("".join(line + "\n" for line in lines))
 
 
 def log_detail(hits):
