@@ -31,7 +31,10 @@ The config is KEY=VALUE lines (# comments, values optionally quoted):
   COPIES_DIR                  default /data/cosmostore-copies/<PEER>
   BACKUP_UNIT                 default cosmostore-backup.service
   BACKUP_MAX_HOURS, COPY_MAX_HOURS (26), MIN_FREE_PERCENT (15), REMIND_HOURS (24)
-  MAIL_API, MAIL_TOKEN, MAIL_FROM, MAIL_TO
+  MAIL                        on (default) or off: off, the checks mail nothing and only their JSON lines tell, for a
+                              box whose alert bus notifier mails them (zatca-deploy ops/alerts). The weekly summary
+                              still mails.
+  MAIL_API, MAIL_TOKEN, MAIL_FROM, MAIL_TO   needed with MAIL=on, and for the summary
   STATE_DIR                   default /var/lib/cosmostore-health
   LOGS                        the command that prints the server's log since {since} (RFC 3339)
                               (default: docker logs --since {since} cosmostore)
@@ -52,6 +55,7 @@ BAD_LINES = [
 ]
 CLIENT_SIDE = ["a write to the client failed", "the last flush to the client failed"]
 CHECKS = ["server", "journal", "backup", "copy", "disk", "log"]
+MAIL_KEYS = ["MAIL_API", "MAIL_TOKEN", "MAIL_FROM", "MAIL_TO"]
 COPY_NAME = re.compile(r"^(\d{8}T\d{6}Z)-[0-9a-f]{16}$")
 
 
@@ -74,7 +78,10 @@ def read_config(path):
     if "server" in off:
         sys.exit("health: the server check cannot be turned off")
     conf["CHECKS"] = [c for c in CHECKS if c not in off]
-    needed = ["BOX", "ENDPOINT", "CREDENTIALS", "MAIL_API", "MAIL_TOKEN", "MAIL_FROM", "MAIL_TO"]
+    conf.setdefault("MAIL", "on")
+    if conf["MAIL"] not in ("on", "off"):
+        sys.exit("health: MAIL is on or off")
+    needed = ["BOX", "ENDPOINT", "CREDENTIALS"] + (MAIL_KEYS if conf["MAIL"] == "on" else [])
     for key in needed + (["PEER"] if "copy" in conf["CHECKS"] else []):
         if not conf.get(key):
             sys.exit("health: the config needs %s" % key)
@@ -398,7 +405,9 @@ def checks(conf):
         elif status == "ok" and before["status"] == "fail":
             cleared.append(check)
     changed = failing + reminders + cleared
-    if changed:
+    if changed and conf["MAIL"] == "off":
+        print("health: not mailed (MAIL=off): %s" % ", ".join(changed))
+    elif changed:
         parts = []
         if failing:
             parts.append("FAILING: " + ", ".join(failing))
@@ -449,6 +458,9 @@ def checks(conf):
 
 
 def summary(conf):
+    for key in MAIL_KEYS:
+        if not conf.get(key):
+            sys.exit("health: the summary needs %s" % key)
     now = now_of(conf)
     state = load_state(conf)
     results = check_all(conf, dict(state, logsSince=iso(now - 7 * 86400)), now)

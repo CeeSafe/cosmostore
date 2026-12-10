@@ -243,6 +243,20 @@ health --summary
 check "its summary: all well, naming the two off, no copies" \
     "$(tail -1 "$work/mails.jsonl" | python3 -c 'import json,sys; m=json.load(sys.stdin); b=m["TextBody"]; print(m["Subject"], "(CHECKS_OFF): backup, copy." in b, "Copies from" in b, "\nbackup " in b)')" \
     "[cosmostore testbox] weekly: all well True False False"
+# MAIL=off: the checks mail nothing, their lines still kept; the summary still mails. No MAIL_* needed for the checks.
+conf "NOW=$now" "MAIL=off" "STATE_DIR=$work/state-mailoff" "MIN_FREE_PERCENT=101"
+sed -i.bak -e '/^MAIL_/d' "$work/health.conf"
+before=$(mails)
+health
+check "MAIL=off without MAIL_*: the run succeeds" "$?" 0
+check "a failing check is not mailed" "$(mails)" "$before"
+check "but its line is kept" "$(grep -c '"check": "disk", "status": "fail"' "$work/state-mailoff/health.jsonl")" 1
+check "and the run says so" "$(grep -c 'not mailed (MAIL=off): disk' "$work/run.out")" 1
+health --summary
+check "the summary without MAIL_*: refused" "$? $(grep -c 'summary needs MAIL_API' "$work/run.out")" "1 1"
+conf "NOW=$now" "MAIL=sometimes" "STATE_DIR=$work/state-off"
+health
+check "MAIL neither on nor off: refused" "$? $(grep -c 'MAIL is on or off' "$work/run.out")" "1 1"
 conf "NOW=$now" "STATE_DIR=$work/state-off"
 sed -i.bak -e '/^PEER=/d' "$work/health.conf"
 health
