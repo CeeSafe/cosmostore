@@ -23,8 +23,8 @@ Testing:
 - So do 377 Ceph s3-tests, PyIceberg, Iceberg Java and Terraform.
 - Every write path is swept by a fault injector and a crash model.
 
-CosmoStore's own code is pure CeeSafe, with no C and no `unsafe`. The C beneath it is OpenSSL 3.5 for TLS, and
-ngtcp2 and nghttp3 for HTTP/3.
+CosmoStore's own code is pure CeeSafe, with no C and no `unsafe`. Its TLS is ceetls, also CeeSafe (ADR-0187); the C
+beneath it is ngtcp2 and nghttp3 for HTTP/3. It links no OpenSSL.
 
 ## Documentation
 
@@ -53,7 +53,7 @@ docker run -d --init --name cosmostore -p 9000:9000 -v "$PWD/cosmo:/srv" \
   ghcr.io/ceesafe/cosmostore:0.13.0 serve /srv/data 0.0.0.0:9000 /srv/credentials
 ```
 
-From source (`ceesafec` 0.95.72 or later, a C compiler, OpenSSL 3.5 or later):
+From source (`ceesafec` 0.95.77 or later and a C compiler):
 
 ```sh
 git clone https://github.com/CeeSafe/cosmostore.git && cd cosmostore
@@ -141,7 +141,7 @@ the optional `[domain]`, buckets are also addressed as `<bucket>.<domain>`.
 |---|---|---|
 | `--tls-cert <pem>` `--tls-key <pem>` | | TLS 1.2/1.3; both files reloaded when they change |
 | `--http2` | off | Offer HTTP/2 to TLS clients by ALPN (`h2`, then `http/1.1`); needs TLS. Cleartext HTTP/2 by prior knowledge (h2c) is always taken. |
-| `--http3` | off | Also serve HTTP/3 over QUIC on the same port (UDP), and name it in `alt-svc` on HTTP/1.1 and HTTP/2 answers; needs TLS and OpenSSL 3.5 or later |
+| `--http3` | off | Also serve HTTP/3 over QUIC on the same port (UDP), and name it in `alt-svc` on HTTP/1.1 and HTTP/2 answers; needs TLS |
 | `--users-file <file>` | | Users, their keys and identity policies; keys it does not name are refused |
 | `--sts-key-file <file>` | | Keys sealing STS session tokens (STS is off without it) |
 | `--roles-file <file>` | | Roles for AssumeRole (needs `--sts-key-file`) |
@@ -204,8 +204,7 @@ Its other options:
 You need:
 - `ceesafec` 0.95.72 or later (`ceesafe.toml`; releases are built with exactly the compiler in
   `deploy/pins.env`);
-- git and a C compiler;
-- OpenSSL 3.5 or later (on macOS, Homebrew's `openssl@3`), which QUIC's TLS needs (ADR-0184).
+- git and a C compiler (no OpenSSL: TLS is ceetls, ADR-0187).
 
 CeeSafe.Web is pinned by commit in `ceesafe.toml`, and `ceesafec` fetches it.
 

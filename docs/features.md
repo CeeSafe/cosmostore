@@ -263,4 +263,5 @@ comes from inline records and group commit. CI gates p99 latency against each ch
   s3-tests subset, PyIceberg, Iceberg Java and Terraform.
 - **Soak:** 24 hours of churn with kills and restarts against a model of every key.
 - **No unsafe code:** CosmoStore is pure CeeSafe (memory-safe, ownership checked at compile time), with no C and
-  no `unsafe`. The C beneath it is OpenSSL 3.5 for TLS, and ngtcp2 and nghttp3 (vendored) for HTTP/3.
+  no `unsafe`. Its TLS is ceetls, also CeeSafe (ADR-0187); the C beneath it is ngtcp2 and nghttp3 (vendored) for
+  HTTP/3. No OpenSSL.

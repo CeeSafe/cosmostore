@@ -470,6 +470,21 @@ deletes only what no reference names.
 
 ## Progress log
 
+### 11 Dec 2026: TLS on ceetls, no OpenSSL (ADR-0187)
+
+- **The owner accepted ADR-0187** ("Yes, accept ADR-0187"), after cee-proxy's move (its decision 0005). All of
+  CosmoStore's TLS is ceetls, pinned by commit (`f57159e`): `ceetls_web` for the S3 port, a cluster's ports and the
+  delivery client; `ceetls_quic` and `ceetls_http3` for `serve --http3`. `web_tls`, `web_quic` and `web_http3` leave
+  the build, and the binary links no OpenSSL; ngtcp2 (on ceetls's crypto) and nghttp3 stay as vendored C.
+- **With it:** ceesafec 0.95.77 (ceetls's floor) and CeeSafe.Web 63dbf26 (ceetls's pin). The delivery client's
+  configuration is made in `Async.blocking`, since ceetls's `trustSystem` reads the system's roots in CeeSafe (N0295
+  from eleven async callers otherwise). Release tooling without OpenSSL: `linkmanifest.py`, `build.sh`, the
+  Dockerfile (`ca-certificates` only), pins.env and CI.
+- **Checked** (macOS arm64): `ceesafec check --deny-warnings`, `fmt --check`, `test` (677); `tls_smoke.sh` (HTTP/3
+  included) and `cluster_tls_smoke.sh` (40); on Linux (rq), the release built with the pinned 0.95.77 and its image:
+  the binary links libc only, and the S3, stop, backup and TLS smokes pass. Not yet: a release, and a benchmark
+  against OpenSSL on Linux.
+
 ### 6 Nov 2026: M0/M1 storage-core slice
 
 Done (`ceesafec test`: 21 passed, 0 failed, no leaks; `--sweep alloc` shows no leaks or crashes, only the
