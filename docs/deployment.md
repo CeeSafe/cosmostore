@@ -38,8 +38,7 @@ dependency commits and the SHA-256 of the generated C. Pin production by digest 
 
 You need:
 - `ceesafec` 0.95.72 or later (`ceesafe.toml`);
-- git and a C compiler;
-- OpenSSL 3.5 or later (on macOS, Homebrew's `openssl@3`), which QUIC's TLS needs (ADR-0184).
+- git and a C compiler (no OpenSSL: TLS is ceetls, ADR-0187).
 
 CeeSafe.Web is pinned by commit in `ceesafe.toml`, and `ceesafec` fetches it.
 
@@ -56,7 +55,7 @@ out/cosmostore version
 `deploy/build.sh` makes what CI publishes. It requires exactly the compiler in `deploy/pins.env`, a clean tree and no
 `[patch]` table. It emits the C twice from `git archive HEAD` and requires the two outputs to be byte-identical. It
 then packs `out/release/cosmostore-<version>-<commit>.tar.gz` with the C, a `compile.sh`, the Dockerfiles and a
-`BUILD` file. On any Linux machine with gcc and OpenSSL 3.5 or later headers (Ubuntu 26.04's, say):
+`BUILD` file. On any Linux machine with gcc (Ubuntu 26.04's, say; no OpenSSL is needed since ADR-0187):
 
 ```sh
 tar xzf cosmostore-0.13.0-*.tar.gz && cd cosmostore-0.13.0-*/c && sh compile.sh   # CC and CFLAGS are honoured

@@ -16,7 +16,7 @@ another error, never accepted and ignored. [features.md](features.md) has the de
 | **Durability** | Designed for 11 nines across three or more AZs | Every write synced before it is answered. On a cluster, a majority of replicas plus Reed-Solomon coding of cold data. Crash-tested by fault injection. |
 | **Small objects** | Every object costs a request and the minimums of its class | Objects ≤ 128 KiB stored inline in the journal with group commit: about 11k synced 4 KiB PUT/s on two cores |
 | **Accounts** | Many accounts, Organizations, cross-account access | One account with users, groups and roles |
-| **Implementation** | — | Memory-safe CeeSafe; no C of its own (OpenSSL 3.5 for TLS; ngtcp2 and nghttp3 for HTTP/3) |
+| **Implementation** | — | Memory-safe CeeSafe; no C of its own; TLS in CeeSafe too (ceetls); ngtcp2 and nghttp3 for HTTP/3 |
 
 ## Core object API
 

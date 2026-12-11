@@ -83,8 +83,11 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
   holding it has been synced (ADR-0001).
 - All file and directory I/O goes through `DurableFile`/`Fs` (`src/storage/io/durable.cee`), so the fault
   injector and crash model of ADR-0004 cover it. A durability change needs a fault sweep.
-- **Toolchain: ceesafec 0.95.72 or later**, which `ceesafe.toml` requires (`ceesafec = ">=0.95.72"`, CeeSafe ADR 0076):
+- **Toolchain: ceesafec 0.95.77 or later**, which `ceesafe.toml` requires (`ceesafec = ">=0.95.77"`, CeeSafe ADR 0076):
   an older compiler stops at that line.
+  - **What 0.95.77 gives CosmoStore:** ceetls's floor (its carrying add, value barrier and whole product, CeeSafe ADRs
+    0332, 0324 and 0336): TLS on ceetls (ADR-0187, 11 Dec 2026), pinned with CeeSafe.Web 63dbf26 (the revision
+    ceetls shares web_core and web_transport with) and ceetls f57159e; no OpenSSL is linked.
   - **What 0.95.72 gives CosmoStore:** the latest release (9 Dec 2026), pinned with CeeSafe.Web's main of the same
     day (46dc373, Web ADR 0032: HTTP/2 upload windows), as cee-proxy 0.1.16 is; CosmoStore builds, checks and tests
     with it unchanged.
@@ -115,12 +118,12 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
     - the master key's cells as `[AtomicU64; 4]` (G41, ADR 0198);
     - lib/std's `Crc32` and `Sha1` in place of its own (G26, ADR 0194).
   - **Also since 0.85.1:** `ceesafec test` needs no `-fbracket-depth` (G36, ADR 0195).
-  - **CI** installs the release `CEESAFE_VERSION` names (v0.95.72) in every job; `deploy/pins.env` pins a release's
+  - **CI** installs the release `CEESAFE_VERSION` names (v0.95.77) in every job; `deploy/pins.env` pins a release's
   compiler exactly, with its archive's SHA-256, and CI checks the two agree (ADR-0159).
-  - **CeeSafe.Web** is pinned by commit in `ceesafe.toml` (git dependencies, `46dc373`, its main of 9 Dec 2026;
-  its latest tagged release, v0.6.0, is older than what CosmoStore uses), and `ceesafe.lock` holds its hash. Move the compiler and CeeSafe.Web together, after `ceesafec check`,
+  - **CeeSafe.Web** is pinned by commit in `ceesafe.toml` (git dependencies, `63dbf26`, as ceetls pins it, 11 Dec 2026;
+  its latest tagged release, v0.6.0, is older than what CosmoStore uses); ceetls is pinned by commit beside it (`f57159e`), and `ceesafe.lock` holds its hash. Move the compiler and CeeSafe.Web together, after `ceesafec check`,
   `test` and the smokes pass with them. Work across both repositories adds a `[patch]` to the local checkout while
-  it lasts; CI and `deploy/build.sh` refuse one. Earlier floors, for the record: 0.95.65 (until 9 Dec 2026), 0.95.57 (until 7 Dec 2026), 0.95.50 (until 6 Dec 2026), 0.95.46 (until 4 Dec 2026), 0.95.40 (until 2 Dec 2026), 0.95.1 (until 1 Dec 2026), 0.94.4 (24 Nov 2026, briefly), 0.94.0 (23 Nov 2026, briefly), 0.90.0, 0.87.0 and 0.85.1 (21 Nov 2026, briefly); 0.54.0 (CI's
+  it lasts; CI and `deploy/build.sh` refuse one. Earlier floors, for the record: 0.95.72 (until 11 Dec 2026), 0.95.65 (until 9 Dec 2026), 0.95.57 (until 7 Dec 2026), 0.95.50 (until 6 Dec 2026), 0.95.46 (until 4 Dec 2026), 0.95.40 (until 2 Dec 2026), 0.95.1 (until 1 Dec 2026), 0.94.4 (24 Nov 2026, briefly), 0.94.0 (23 Nov 2026, briefly), 0.90.0, 0.87.0 and 0.85.1 (21 Nov 2026, briefly); 0.54.0 (CI's
   v0.56.0 until 21 Nov 2026); 0.44 (`AsyncError.Closed`,
   CeeSafe ADR 0128; 0.27 made its route handlers `Send + Share`, ADR 0084); 0.30.0 adds `Crc32c` on the CPU's instruction (ADR 0089, G31);
   0.36.0 runs `Async.blocking` on a pool of reused threads (ADR 0094, G28); 0.38.0 resizes into zeroed memory, removes
@@ -128,10 +131,11 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
   limit (`ProcessLimits`, `IoError.TooManyOpenFiles`; ADR 0104, G32); 0.45.0 has `Aes256Gcm` for server-side
   encryption (ADR 0135, G33).
 - CosmoStore calls no C and has no `unsafe` (since CeeSafe 0.19). A CeeSafe limitation goes in `CEESAFE_GAPS.md`
-  (with evidence and a repro) for the CeeSafe repo, not around it with C or `unsafe`. The C below it is
-  CeeSafe.Web's `web_tls` (OpenSSL 3 through its shim) for TLS, a dependency chosen in ADR-0016, and, for HTTP/3
-  (ADR-0184), `web_quic` and `web_http3` over ngtcp2 and nghttp3, vendored by CeeSafeLibs; building needs OpenSSL 3.5
-  or later (Homebrew `openssl@3` on macOS). `deploy/linkmanifest.py` copies that C into a release.
+  (with evidence and a repro) for the CeeSafe repo, not around it with C or `unsafe`. TLS is ceetls (ADR-0187,
+  replacing ADR-0016's `web_tls` and OpenSSL): `ceetls_web` for TCP, and for HTTP/3 (ADR-0184) `ceetls_quic` and
+  `ceetls_http3`, pinned by commit. The only C below CosmoStore is ngtcp2 (on ceetls's crypto) and nghttp3, vendored;
+  no OpenSSL is linked. `deploy/linkmanifest.py` copies that C into a release. ceetls's `trustSystem` reads files:
+  call it on a blocking thread, never in async code (N0295; `deliveryConfig`).
 - CRC32C and MD5 are lib/std's; `src/storage/checksums/checksums.cee` pins the values the on-disk formats use.
 - The S3 layer (`src/s3/`, ADR-0008) uses CeeSafe.Web's packages, pinned by commit (ADR-0159). Async code must not
   block (N0295): store calls go through `Async.blocking`, and no `drop` may do I/O or take a lock.

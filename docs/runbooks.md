@@ -125,7 +125,7 @@ opens with HTTP/2's preface (h2c, prior knowledge) is served over HTTP/2 with or
 SDKs and CLI, boto3 and rclone stay on TCP.
 
 - **The firewall** must pass UDP to the port. Without it, clients that tried HTTP/3 fall back to TCP after a timeout.
-- **OpenSSL 3.5 or later** is needed: an older one is refused at start (`--http3 needs OpenSSL 3.5 or later`).
+- **QUIC's TLS** is ceetls (ADR-0187), built in: no OpenSSL is needed.
 - **Certificate reloads** reach QUIC too: new handshakes over either present the new certificate.
 - **Stopping:** SIGTERM sends each HTTP/3 connection GOAWAY; its requests in flight finish within the same 20 s.
 - **If QUIC fails** while serving, `cosmostore: HTTP/3 stopped (QUIC failed); HTTP/1.1 and HTTP/2 go on` is logged

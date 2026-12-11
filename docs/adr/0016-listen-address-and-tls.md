@@ -1,6 +1,6 @@
 # ADR-0016: Listen address and TLS
 
-**Status:** accepted for M3 slice 9 (`src/s3/serve.cee`, `tools/tls_smoke.sh`), 8 Nov 2026
+**Status:** accepted for M3 slice 9 (`src/s3/serve.cee`, `tools/tls_smoke.sh`), 8 Nov 2026. Its TLS library (`web_tls`, OpenSSL) is replaced by ceetls since ADR-0187 (11 Dec 2026); the listen address and TLS options stand.
 
 ## Context
 

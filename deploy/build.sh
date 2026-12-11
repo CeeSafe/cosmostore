@@ -53,7 +53,7 @@ emit() {
         echo "build.sh: the build changed ceesafe.lock; run ceesafec fetch and commit the lock" >&2
         exit 1
     fi
-    # web_tls's shim and the vendored QUIC and HTTP/3 C (ADR-0184), named by ceesafe_link.txt with this machine's
+    # the vendored QUIC and HTTP/3 C (ADR-0184; ngtcp2 on ceetls's crypto, ADR-0187), named by ceesafe_link.txt with this machine's
     # paths: copied into c/ (c/vendor/ for the vendored), and compile.sh written
     python3 "$here/linkmanifest.py" "$1/out/c" > /dev/null
 }
@@ -91,7 +91,7 @@ cp "$here/Dockerfile" "$here/Dockerfile.check" "$pkg/"
     awk -F'"' '/^source = "git\+/ { url = substr($2, 5) } /^commit = / { print url, $2 }' "$tree/ceesafe.lock" |
         LC_ALL=C sort -u
     echo "c-sha256 $one (the C as emitted on $(uname -s) $(uname -m))"
-    echo "compile sh compile.sh in c/ (gcc, OpenSSL 3.5 or later)"
+    echo "compile sh compile.sh in c/ (gcc; no OpenSSL, ADR-0187)"
 } > "$pkg/BUILD"
 # without macOS's extended attributes, which GNU tar warns about
 if tar --version 2> /dev/null | grep -q bsdtar; then xattrs=--no-xattrs; else xattrs=; fi

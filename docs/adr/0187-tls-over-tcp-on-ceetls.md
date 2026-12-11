@@ -1,6 +1,7 @@
 # ADR-0187: TLS on ceetls, HTTP/3 included: no OpenSSL
 
-**Status:** proposed, 11 Dec 2026, from a trial (below). The owner asked for a study of how to move CosmoStore to ceetls,
+**Status:** accepted, 11 Dec 2026 (the owner: "Yes, accept ADR-0187"), as built on the `ceetls-trial` branch with the
+release tooling below. Proposed 11 Dec 2026, from a trial. The owner asked for a study of how to move CosmoStore to ceetls,
 after cee-proxy moved (cee-proxy decision 0005, accepted 11 Dec 2026: "use ceetls in production"; HTTP/3 followed
 the same day: "Move HTTP/3 to ceetls").
 
@@ -70,10 +71,24 @@ Results (macOS arm64, ceesafec 0.95.77):
   so this proposal keeps ceetls's default (required) unless the owner wants cee-proxy's choice.
 - Suites: TLS 1.3, and ECDHE with AES-GCM or ChaCha20 for TLS 1.2, which `web_tls` allowed too.
 
-## Still to do before acceptance
+## Landed with it
+
+- `deploy/pins.env` and CI's `CEESAFE_VERSION`: 0.95.77 (linux-x64 archive `0590909f…2eeb`, as cee-proxy pins it).
+- `deploy/linkmanifest.py`: `compile.sh` links no `-lssl -lcrypto`; ceetls's licences (`LICENSE-APACHE`,
+  `LICENSE-MIT`) are copied with its vendored ngtcp2. `deploy/build.sh`'s BUILD says "gcc; no OpenSSL".
+- `deploy/Dockerfile`: the builder installs gcc and libc's headers only; the runtime only `ca-certificates`, which
+  ceetls's `trustSystem` reads for webhooks and replication.
+- CI keeps Homebrew's `openssl@3` for the openssl CLI the smokes make test certificates with.
+- **Checked on Linux** (rq, x86-64, 11 Dec): `deploy/build.sh` with the pinned 0.95.77 emits the same C as on macOS
+  (c-sha256 `f40eb3c7…`); compiled in the Dockerfile's builder, the binary links libc only (`ldd`); the runtime image
+  is 122 MB. In it the release's smokes pass (S3, stop 30/30, backup 22/22) and `tls_smoke.sh`. The image still holds
+  libssl, as a dependency of `ca-certificates`, unused. The tests with the pinned 0.95.77: 677/677 (one run had one
+  failure that did not repeat; ceetls's session saw `snapshotsFaultsCrash` time out under `--jobs 6` the same day).
+- README, docs (deployment, features, runbooks, comparison) and AGENTS.md's toolchain section no longer name OpenSSL.
+  ADR-0016 and ADR-0184 stay as history: this ADR replaces their choice of OpenSSL.
+
+## Still to do
 
 - A benchmark against OpenSSL on Linux (binfadel, as cee-proxy's `ceetls_ab`): handshakes, PUT/GET over HTTP/1.1
-  and h2.
-- The Linux build in the release image (deploy/Dockerfile without libssl, deploy/build.sh and linkmanifest.py without
-  OpenSSL) and CI on the new pins (brew's openssl@3 no longer needed but for curl's HTTP/3).
-- ROADMAP.md, CLAUDE.md's toolchain section and ADR-0016's note on TLS, when it lands.
+  and h2. Not a condition of acceptance; the owner took cee-proxy's measurements as the evidence.
+- The release itself (a v* tag, CI on Linux, the image) waits for the owner's word.
