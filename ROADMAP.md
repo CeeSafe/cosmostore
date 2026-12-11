@@ -470,6 +470,13 @@ deletes only what no reference names.
 
 ## Progress log
 
+### 11 Dec 2026: version 0.14.0, for release: TLS on ceetls (the owner: release, then deploy)
+
+- The version moves to 0.14.0 for the ceetls change below: the owner chose "Release, then deploy" on 11 Dec. No
+  storage format changes; an upgrade from 0.13.0 is a restart. Also since 0.13.0: SIGUSR1 and SIGUSR2 ignored
+  (ceesafec 0.95.72), CeeSafe.Web 63dbf26's body limit held on HTTP/2 and HTTP/3 too (Web #76), and deploy/health.py's
+  CHECKS_OFF and MAIL=off.
+
 ### 11 Dec 2026: TLS on ceetls, no OpenSSL (ADR-0187)
 
 - **The owner accepted ADR-0187** ("Yes, accept ADR-0187"), after cee-proxy's move (its decision 0005). All of
