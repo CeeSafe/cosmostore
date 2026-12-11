@@ -6,6 +6,7 @@ import web_transport;
 import web_http;
 import web_server;
 import web_tls;
+import ceetls_web;
 import web_quic;
 import web_http3;
 
@@ -834,7 +835,7 @@ fn textOf(s: StringView) -> String {
 /// The TLS configuration from a PEM certificate chain (leaf first) and its key (ADR-0016). ALPN offers `http/1.1`,
 /// and with `http2` (`serve --http2`, ADR-0183) `h2` first: CeeSafe.Web's `HttpService` then serves a connection that
 /// chose it over HTTP/2. A certificate reload keeps the list (it swaps the certificate in this configuration).
-fn tlsConfig(certPath: StringView, keyPath: StringView, http2: bool) -> Result<TlsConfig, String> {
+fn tlsConfig(certPath: StringView, keyPath: StringView, http2: bool) -> Result<ceetls_web.TlsConfig, String> {
     // `Alpn.None` entries are skipped (web_tls), so one list serves both.
     let protocols = [if (http2) Alpn.Http2 else Alpn.None, Alpn.Http11];
     return tlsConfigOffering(certPath, keyPath, protocols[..]);
@@ -842,16 +843,30 @@ fn tlsConfig(certPath: StringView, keyPath: StringView, http2: bool) -> Result<T
 
 /// HTTP/3's TLS configuration (ADR-0184): the same certificate and key, offering `h3` alone. QUIC needs a context of its
 /// own (web_quic: a TCP listener's offers other protocols); a reload reloads both (`CertWatch.quic`).
-fn quicConfig(certPath: StringView, keyPath: StringView) -> Result<TlsConfig, String> {
+fn quicConfig(certPath: StringView, keyPath: StringView) -> Result<web_tls.TlsConfig, String> {
+    let chain = readSmallFile(certPath, "TLS certificate")?;
+    let key = readSmallFile(keyPath, "TLS key")?;
+    var config = match (web_tls.TlsConfig.server(chain.view(), key.view())) {
+        Ok(c) => c,
+        Err(_) => { return Err(textOf("the TLS certificate and key could not be used together")); }
+    };
     let protocols = [Alpn.Http3];
-    return tlsConfigOffering(certPath, keyPath, protocols[..]);
+    match (config.setAlpn(protocols[..])) {
+        Ok() => {}
+        Err(_) => { return Err(textOf("TLS: ALPN could not be set")); }
+    }
+    return Ok(config);
 }
 
 /// A server's TLS configuration from a PEM certificate chain (leaf first) and its key, offering `protocols` by ALPN.
-fn tlsConfigOffering(certPath: StringView, keyPath: StringView, protocols: Slice<Alpn>) -> Result<TlsConfig, String> {
+fn tlsConfigOffering(
+    certPath: StringView,
+    keyPath: StringView,
+    protocols: Slice<Alpn>,
+) -> Result<ceetls_web.TlsConfig, String> {
     let chain = readSmallFile(certPath, "TLS certificate")?;
     let key = readSmallFile(keyPath, "TLS key")?;
-    var config = match (TlsConfig.server(chain.view(), key.view())) {
+    var config = match (ceetls_web.TlsConfig.server(chain.view(), key.view())) {
         Ok(c) => c,
         Err(_) => { return Err(textOf("the TLS certificate and key could not be used together")); }
     };
@@ -1131,7 +1146,7 @@ async fn maintainReloadAndDeliver(
     store: borrow Arc<AsyncMutex<ObjectStore>>,
     gate: borrow Arc<Backups>,
     everyMs: u64,
-    config: borrow TlsConfig,
+    config: borrow ceetls_web.TlsConfig,
     watch: borrow mut CertWatch,
     targets: borrow Arc<Reloaded<NotifyTarget>>,
     rotation: borrow mut Rotation,
@@ -1148,7 +1163,7 @@ async fn maintainReloadAndDeliver(
 async fn serveTls(
     server: Server<S3App>,
     address: SocketAddress,
-    acceptor: borrow TlsAcceptor,
+    acceptor: borrow ceetls_web.TlsAcceptor,
     watch: borrow mut CertWatch,
     store: borrow Arc<AsyncMutex<ObjectStore>>,
     gate: borrow Arc<Backups>,
@@ -1201,7 +1216,7 @@ async fn serveTls(
 async fn serveTlsAndHttp3(
     server: Server<S3App>,
     address: SocketAddress,
-    acceptor: borrow TlsAcceptor,
+    acceptor: borrow ceetls_web.TlsAcceptor,
     watch: borrow mut CertWatch,
     store: borrow Arc<AsyncMutex<ObjectStore>>,
     gate: borrow Arc<Backups>,
@@ -1300,10 +1315,10 @@ struct CertWatch {
     certMillis: i64;
     keyMillis: i64;
     /// HTTP/3's configuration (`serve --http3`, ADR-0184), reloaded with the TCP listener's from the same files.
-    quic: TlsConfig?;
+    quic: web_tls.TlsConfig?;
 }
 
-fn certWatch(certPath: StringView, keyPath: StringView, quic: TlsConfig?) -> CertWatch => CertWatch {
+fn certWatch(certPath: StringView, keyPath: StringView, quic: web_tls.TlsConfig?) -> CertWatch => CertWatch {
     certPath: textOf(certPath),
     keyPath: textOf(keyPath),
     quic: quic,
@@ -1346,7 +1361,7 @@ async fn maintainAndReload(
     store: borrow Arc<AsyncMutex<ObjectStore>>,
     gate: borrow Arc<Backups>,
     everyMs: u64,
-    config: borrow TlsConfig,
+    config: borrow ceetls_web.TlsConfig,
     watch: borrow mut CertWatch,
     rotation: borrow mut Rotation,
 ) -> Result<ServerReport, NetError> {
@@ -1692,7 +1707,7 @@ async fn abandonJob(store: borrow Arc<AsyncMutex<ObjectStore>>, job: borrow mut 
 /// Reloads the certificate if its file or its key's changed since the last good load, on a worker thread (the stat and
 /// the reads block). New connections get the new certificate; open connections keep theirs. A failed reload (a
 /// certificate written before its key, say) keeps the old certificate, is logged, and is tried again next time.
-async fn reloadIfChanged(config: borrow TlsConfig, watch: borrow mut CertWatch) {
+async fn reloadIfChanged(config: borrow ceetls_web.TlsConfig, watch: borrow mut CertWatch) {
     let outcome = await Async.blocking(() => checkAndReload(config, watch));
     match (outcome) {
         ReloadOutcome.Unchanged => {}
@@ -1711,7 +1726,7 @@ enum ReloadOutcome {
     Failed(String),
 }
 
-fn checkAndReload(config: borrow TlsConfig, watch: borrow mut CertWatch) -> ReloadOutcome {
+fn checkAndReload(config: borrow ceetls_web.TlsConfig, watch: borrow mut CertWatch) -> ReloadOutcome {
     let certMillis = match (Fs.modifiedMillis(watch.certPath.view())) {
         Ok(m) => m,
         Err(_) => watch.certMillis,
@@ -1728,7 +1743,7 @@ fn checkAndReload(config: borrow TlsConfig, watch: borrow mut CertWatch) -> Relo
     // HTTP/3's from the same files (ADR-0184). Tried again next round if it fails, as the TCP listener's reload is.
     match (borrow watch.quic) {
         Some(quic) => {
-            match (reloadCertificate(quic, watch.certPath.view(), watch.keyPath.view())) {
+            match (reloadQuicCertificate(quic, watch.certPath.view(), watch.keyPath.view())) {
                 Ok() => {}
                 Err(message) => { return ReloadOutcome.Failed(message); }
             }
@@ -1740,7 +1755,11 @@ fn checkAndReload(config: borrow TlsConfig, watch: borrow mut CertWatch) -> Relo
     return ReloadOutcome.Reloaded;
 }
 
-fn reloadCertificate(config: borrow TlsConfig, certPath: StringView, keyPath: StringView) -> Result<void, String> {
+fn reloadCertificate(
+    config: borrow ceetls_web.TlsConfig,
+    certPath: StringView,
+    keyPath: StringView,
+) -> Result<void, String> {
     let chain = readSmallFile(certPath, "TLS certificate")?;
     let key = readSmallFile(keyPath, "TLS key")?;
     return match (config.reload(chain.view(), key.view())) {
@@ -1748,6 +1767,20 @@ fn reloadCertificate(config: borrow TlsConfig, certPath: StringView, keyPath: St
         Err(_) => Err(textOf("the TLS certificate and key could not be used together")),
     };
 }
+/// HTTP/3's reload: its configuration is web_tls's (QUIC stays on OpenSSL), the TCP listener's ceetls's.
+fn reloadQuicCertificate(
+    config: borrow web_tls.TlsConfig,
+    certPath: StringView,
+    keyPath: StringView,
+) -> Result<void, String> {
+    let chain = readSmallFile(certPath, "TLS certificate")?;
+    let key = readSmallFile(keyPath, "TLS key")?;
+    return match (config.reload(chain.view(), key.view())) {
+        Ok() => Ok(),
+        Err(_) => Err(textOf("the TLS certificate and key could not be used together")),
+    };
+}
+
 /// `cosmostore: serving S3 on <address>:<port>`, a line.
 fn servingNotice(address: SocketAddress, tls: bool) -> Result<Vector<u8>, AllocError> {
     var notice = Vector<u8>.create();
@@ -2208,14 +2241,14 @@ fn serve() -> i32 {
         secure: certAt > 0,
     };
     // TLS before the store opens, so a bad certificate costs no recovery.
-    var tls: TlsConfig? = null;
+    var tls: ceetls_web.TlsConfig? = null;
     if (certAt > 0) {
         tls = match (tlsConfig(Process.argument(certAt) ?? "", Process.argument(keyAt) ?? "", http2)) {
             Ok(c) => c,
             Err(message) => { die(message.view()); }
         };
     }
-    var quicTls: TlsConfig? = null;
+    var quicTls: web_tls.TlsConfig? = null;
     if (http3) {
         quicTls = match (quicConfig(Process.argument(certAt) ?? "", Process.argument(keyAt) ?? "")) {
             Ok(c) => c,
@@ -2373,7 +2406,7 @@ fn serve() -> i32 {
     };
     let result = match (tls) {
         Some(config) => {
-            let acceptor = match (TlsAcceptor.create(config)) {
+            let acceptor = match (ceetls_web.TlsAcceptor.create(config)) {
                 Ok(a) => a,
                 Err(_) => { die("TLS: the acceptor could not be made"); }
             };
