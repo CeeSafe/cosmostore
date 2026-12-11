@@ -21,7 +21,7 @@ the same day: "Move HTTP/3 to ceetls").
 
 ## Decision (proposed)
 
-1. **ceetls in place of OpenSSL for all of CosmoStore's TLS**, pinned by commit as cee-proxy pins it (ceetls f86f388):
+1. **ceetls in place of OpenSSL for all of CosmoStore's TLS**, pinned by commit (ceetls ed78ca7, its main of 11 Dec; cee-proxy pins f86f388):
    - `ceetls_web` in place of `web_tls`: the S3 port, a cluster's ports, the delivery client;
    - `ceetls_quic` and `ceetls_http3` in place of `web_quic` and `web_http3`, for `serve --http3`. The two QUIC stacks
      cannot share a binary (the same ngtcp2 symbols), so they move together; ceetls PR #29 (f86f388) makes a server's
